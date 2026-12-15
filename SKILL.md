@@ -1,6 +1,6 @@
 ---
 name: rbxsim
-description: Studio-free parallel Roblox testing, rapid proto scaffolding, pre-Studio quality gate (gate), hot-reloading browser inspector (serve --watch), --overlay patch verification, profiling, multi-device input/UI audits, and headless PNG/MP4 capture.
+description: Studio-free parallel Roblox testing, rapid proto scaffolding, pre-Studio quality gate (gate), hot-reloading browser inspector (serve --watch), --overlay patch verification, profiling, multi-device input/UI audits, and headless PNG/MP4 capture, inspect JSON state, patch diff, and remote fuzzing.
 ---
 
 # rbxsim Skill
@@ -24,14 +24,27 @@ Use `rbxsim` (`C:\Users\pwen\.local\bin\rbxsim.cmd`, or `lune run C:\Users\pwen\
    - `--scenario file.luau` runs a scenario (same `ctx` as `rbxsim test`) after boot, before the UI audit and captures; a thrown error or `return false` makes `GATE: FAIL` (`scenario = { ok, error }` in `--json`).
    - `--no-telemetry` omits the `t= f= errs=` pill from captured PNGs (it sits top-left; short form below 900px wide).
 
+3. **Look, compare, attack (no screenshots needed):**
+   - `rbxsim inspect <project> --act "clickText:Buy; wait:0.5" --json` — GUI rects, workspace models/bounds, players + leaderstats, remote traffic, errors. Exits 1 if an `--act` step or `assert:` fails.
+   - `rbxsim diff <project> --overlay <staged> --capture-dir <dir>/_preview` — baseline vs patched: errors, UI issues, structure and pixels (`baseline.png`, `patched.png`, `diff.png`). Exits 1 on a regression.
+   - `rbxsim fuzz <project> --exploit-remotes --seed 1` — hostile remote arguments, button clicks, player churn. Exits 1 on a crash; rerun with the same seed to reproduce.
+
+## `--act` DSL and Fault Injection
+
+- `--act "<token>; <token>"` (repeatable) on `inspect`, `gate`, `capture`. Tokens: `wait:S`, `step:N`, `clickGui:path`, `clickText:sub`, `click:x,y`, `tap:x,y`, `key:K`, `keyDown:K`, `keyUp:K`, `gamepad:K`, `mode:desktop|touch|gamepad`, `viewport:WxH`, `addPlayer[:Name]`, `removePlayer:NameOrIdx`, `eval:luau` (client), `evalServer:luau`, `assert:expr` (server), `assertClient:expr`, `snap:png`.
+- `--latency <ms>` delays replication; `--fail-datastore <pattern>` makes matching DataStores error (unguarded code fails the run); `--fail-assets <pattern>` fails matching asset requests.
+
 ## All CLI Commands
 
-- `rbxsim selftest` — Run all unit & integration specs (`tests/run_all.luau`). `RBXSIM_SPEC=gui_and_visual` (comma list allowed: `core,engine,multiplayer,gui_and_visual`) runs a subset; `tests/render_zbuffer.py` is the fast renderer z-buffer check and also runs from `gui_and_visual`.
+- `rbxsim selftest` — Run all unit & integration specs (`tests/run_all.luau`). `RBXSIM_SPEC=gui_and_visual` (comma list allowed: `core,engine,multiplayer,gui_and_visual,agent_tools`) runs a subset; `tests/render_zbuffer.py` is the fast renderer z-buffer check and also runs from `gui_and_visual`.
 - `rbxsim proto <dir> [--template basic|arena|tycoon] [--port N] [--force]` — Scaffold a playable Rojo prototype that already passes `rbxsim gate --analyze --strict-ui`.
-- `rbxsim gate <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]... [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N] [--scenario FILE] [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--json]` — One-command pre-Studio quality gate.
+- `rbxsim gate <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]... [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N] [--scenario FILE] [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--act STR]... [--latency MS] [--fail-datastore PAT] [--json]` — One-command pre-Studio quality gate.
+- `rbxsim inspect <project> [--seconds S] [--act STR]... [--filter TEXT] [--max-gui N] [--json]` — Boot and dump GUI, workspace, players, remotes and diagnostics.
+- `rbxsim diff <project> --overlay DIR... [--seconds S] [--capture-dir DIR] [--json]` — Baseline vs patched comparison.
+- `rbxsim fuzz <project> [--seed N] [--steps N] [--exploit-remotes] [--no-churn] [--json]` — Seeded UI/remote/player-churn fuzzer.
 - `rbxsim boot <project> [flags]` — Boot Server + N Clients (`--players N`), advance `--seconds S` at `--fps N`, and fail on runtime errors (`--json`, `--overlay`, `--profile`, `--fail-assets`, `--audit-resolutions 1280x720,844x390`). Unknown options exit 2 (`unknown option --x`); a bad `WxH` exits 1.
 - `rbxsim test <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]... [--profile] [--allow-errors] [--json]` — Run a deterministic scenario script (`--allow-errors` keeps runtime script errors from failing the run). Scenarios receive `ctx = { SimWorld, projectPath, rbxsimRoot, args, sim, boot, capture, render }`.
-- `rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution WxH] [--overlay DIR]... [--script scenario.luau] [--overview] [--png out.png | --out out.png] [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry]` — Render PNG, contact sheet, or H.264 MP4 via `renderer/render.py` + `ffmpeg`. `--view` picks `server` or `client:N`, `--resolution` sets the viewport, `--script` runs a scenario before capturing, `--overview` frames the whole 3D scene, `--debug-ui` draws GUI bounding boxes, `--no-telemetry` drops the status pill.
+- `rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution WxH] [--overlay DIR]... [--script scenario.luau] [--overview] [--png out.png | --out out.png] [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--act STR]...` — Render PNG, contact sheet, or H.264 MP4 via `renderer/render.py` + `ffmpeg`. `--view` picks `server` or `client:N`, `--resolution` sets the viewport, `--script` runs a scenario before capturing, `--overview` frames the whole 3D scene, `--debug-ui` draws GUI bounding boxes, `--no-telemetry` drops the status pill.
 - `rbxsim serve <project> [--port 0] [--players N] [--overlay DIR]... [--no-watch]` — Launch live browser Inspector & Luau console with automatic file-change hot-reload.
 - `rbxsim eval <project> [--dm server|client] (--code "..." | -f file.luau | --file file.luau) [--seconds S]` — Boot, advance `S` seconds, evaluate Luau inside the selected VM, and print the result.
 
@@ -62,6 +75,10 @@ When a game calls a Roblox property, signal, or service method that `rbxsim` doe
 | Situation | Use | Why |
 |---|---|---|
 | Queued threads waiting for a repo `src/` write lock | `rbxsim gate <proj> --overlay <staged> --analyze --strict-ui` | Tests staged `.luau` edits without modifying live `src/` or locking Studio (`--analyze-scope touched` ignores untouched baseline errors). |
+| "What is on screen / in the world right now?" after some clicks | `rbxsim inspect <proj> --act "..." --json` | Text answer with rects, bounds, leaderstats and remote counts; cheaper than screenshots. |
+| Checking a staged patch for regressions | `rbxsim diff <proj> --overlay <staged> --capture-dir _preview` | Compares against the untouched baseline, so only what the patch changed counts. |
+| Remote exploit / crash hardening | `rbxsim fuzz <proj> --exploit-remotes` | Finds unguarded `OnServerEvent` handlers and button callbacks. |
+| Slow network or DataStore outage handling | `--latency <ms>` / `--fail-datastore <pattern>` | Injects the fault deterministically; Studio cannot do this repeatably. |
 | HUD / Store / Mobile layout & safe-rail QA | `rbxsim gate --strict-ui --capture-dir _preview` or `rbxsim serve` | Audits `Desktop 1280x720`, `Compact 800x450`, `Phone 667x375` (`Mobile 844x390` in viewer) in seconds without Play Solo boot. |
 | Gameplay loops, economy, DataStore, remotes, 403 faults | `rbxsim test` / `gate --scenario` / `--fail-assets` | Deterministic Server + N Clients replication, `RemoteEvent`/`RemoteFunction`, `Humanoid`, `PivotTo`, `WeldConstraint`/`Motor6D`, raycasts, `desktop`/`touch`/`gamepad` input. |
 | Rapid mechanic prototyping & live config balancing | `rbxsim proto <dir> --template arena\|basic\|tycoon` + `serve` | 1s Rojo scaffold + instant `--watch` reload (syntax errors keep last working frame) + live `Tune` tab (`Copy as Luau`). |

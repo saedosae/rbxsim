@@ -28,6 +28,12 @@ local SPECS = {
 			return require("./gui_and_visual.spec")
 		end,
 	},
+	{
+		name = "agent_tools",
+		load = function()
+			return require("./agent_tools.spec")
+		end,
+	},
 }
 
 ---------------------------------------------------------------------------

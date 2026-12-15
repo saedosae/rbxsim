@@ -1255,9 +1255,37 @@ def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def diff_images(path_a, path_b, out_path=None, threshold=4):
+    """Pixel-diff two PNGs. Returns a JSON-safe summary dict."""
+    a = Image.open(path_a).convert("RGBA")
+    b = Image.open(path_b).convert("RGBA")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    arr_a = np.array(a)
+    arr_b = np.array(b)
+    diff_mask = np.max(np.abs(arr_a.astype(np.int16) - arr_b.astype(np.int16)), axis=2) > threshold
+    changed_pixels = int(diff_mask.sum())
+    total_pixels = int(arr_a.shape[0] * arr_a.shape[1])
+    changed_percent = round(100.0 * changed_pixels / max(1, total_pixels), 4)
+    if out_path:
+        dark = (arr_a // 2).astype(np.uint8)
+        dark[:, :, 3] = 255
+        dark[diff_mask] = (255, 40, 200, 255)
+        Image.fromarray(dark, "RGBA").save(out_path)
+    return {
+        "changedPixels": changed_pixels,
+        "totalPixels": total_pixels,
+        "changedPercent": changed_percent,
+        "out": out_path,
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="rbxsim headless visual renderer")
-    p.add_argument("--input", required=True, help="snapshot .json or .jsonl sequence")
+    p.add_argument("--input", help="snapshot .json or .jsonl sequence")
+    p.add_argument("--diff", nargs=2, metavar=("PNG_A", "PNG_B"), help="visual pixel-diff two PNGs (prints JSON)")
+    p.add_argument("--threshold", type=int, default=4, help="pixel diff threshold (0-255)")
+    p.add_argument("--out", help="output PNG for --diff (alias for --png)")
     p.add_argument("--png", help="render a single frame to this PNG")
     p.add_argument("--sheet", help="render a contact-sheet grid of frames")
     p.add_argument("--mp4", help="render all frames to H.264 MP4 via ffmpeg")
@@ -1270,6 +1298,15 @@ def main(argv=None):
     p.add_argument("--debug-ui", action="store_true", help="draw UI debug overlays")
     p.add_argument("--no-telemetry", action="store_true", help="omit the t/frame/errors pill")
     args = p.parse_args(argv)
+
+    if not args.diff and not args.input:
+        p.error("either --input or --diff is required")
+
+    if args.diff:
+        out_path = args.out or args.png
+        result = diff_images(args.diff[0], args.diff[1], out_path=out_path, threshold=args.threshold)
+        print(json.dumps(result))
+        return 0
 
     snaps = load_snapshots(args.input)
     if not snaps:

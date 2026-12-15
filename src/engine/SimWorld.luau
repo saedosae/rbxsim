@@ -348,6 +348,9 @@ function World.boot(path,opts)
 	for k,v in opts.failAssets or {} do
 		if type(k)=="number" then self.assetFaults[tostring(v)]="permission denied" else self.assetFaults[k]=v end
 	end
+	for k,v in opts.failDataStore or {} do
+		if type(k)=="number" then self.storeFaults[tostring(v)]="datastore unavailable" else self.storeFaults[k]=v end
+	end
 	self.scheduler=Scheduler.new({onError=function(err,trace,label)
 		local info=if type(label)=="table" then label else {}
 		record(self,info.vm or self.server,info.script,"error",err,trace)
@@ -767,16 +770,17 @@ local function since(items,t)
 	for _,entry in items do if entry.t>=t then table.insert(out,entry) end end
 	return out
 end
+function Client:setViewport(viewport)
+	local size=D.fromRoblox(viewport)
+	self.ctx.viewport,self.viewport=size,size
+	self.workspace.CurrentCamera.ViewportSize=size
+	self.layout:invalidate()
+end
 function World:setViewport(width,height)
 	local size=if D.typeof(width)=="Vector2" then D.fromRoblox(width) else V2.new(width,height)
 	self.opts.viewport=size
-	local function resize(vm)
-		vm.ctx.viewport,vm.viewport=size,size
-		vm.workspace.CurrentCamera.ViewportSize=size
-		vm.layout:invalidate()
-	end
-	resize(self.server)
-	for _,client in self.clients do resize(client) end
+	self.server:setViewport(size)
+	for _,client in self.clients do client:setViewport(size) end
 end
 function World:getRemoteLog(t) return self:getRemoteTraffic(t) end
 function World:getErrors() return table.clone(self.errors) end

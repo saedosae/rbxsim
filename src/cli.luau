@@ -56,7 +56,7 @@ local rbxsimRoot = findRoot()
 -- Argument parsing
 ---------------------------------------------------------------------------
 
-local REPEATABLE = { overlay = true, ["fail-assets"] = true }
+local REPEATABLE = { overlay = true, ["fail-assets"] = true, ["fail-datastore"] = true, act = true }
 local BOOLEAN = {
 	profile = true,
 	json = true,
@@ -70,6 +70,8 @@ local BOOLEAN = {
 	force = true,
 	["no-telemetry"] = true,
 	overview = true,
+	["exploit-remotes"] = true,
+	["no-churn"] = true,
 }
 local VALUE_OPTS = {
 	players = true,
@@ -98,6 +100,13 @@ local VALUE_OPTS = {
 	["audit-resolutions"] = true,
 	overlay = true,
 	["fail-assets"] = true,
+	["fail-datastore"] = true,
+	act = true,
+	latency = true,
+	filter = true,
+	steps = true,
+	seed = true,
+	["max-gui"] = true,
 }
 local SHORT = { h = "help", f = "file" }
 
@@ -159,6 +168,13 @@ Usage:
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
                            [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--overview]
+  rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
+                           [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]...
+                           [--filter TEXT] [--max-gui N] [--json]
+  rbxsim diff    <project> --overlay DIR... [--players N] [--seconds S] [--fps N] [--latency MS]
+                           [--scenario FILE] [--act STR]... [--resolutions WxH,WxH] [--capture-dir DIR] [--json]
+  rbxsim fuzz    <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--seed N]
+                           [--steps N] [--exploit-remotes] [--no-churn] [--json]
   rbxsim serve   <project> [--port N] [--players N] [--overlay DIR]... [--no-watch]
   rbxsim eval    <project> [--dm server|client] [--code "..." | -f file.luau] [--seconds S]
   rbxsim --help
@@ -169,6 +185,10 @@ gate --scenario runs a scenario (same context as `test`) after boot, before the 
 
 Scenario scripts receive one argument, a table:
   { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts), render(snapshotPath, opts) }
+
+--act STR runs AI-agent actions (button presses / remote fuzzing) via engine/AgentTools after boot; repeatable.
+--latency MS injects per-step latency (ms). --fail-datastore PAT fails DataStore reads/writes matching PAT (repeatable).
+inspect / diff / fuzz are the AI-agent power suite and require engine/AgentTools (created alongside the CLI).
 ]]
 
 ---------------------------------------------------------------------------
@@ -225,6 +245,12 @@ local function bootOptions(parsed, extra: any?): any
 	if parsed.opts.resolution then
 		local w, h = parseResolution(parsed.opts.resolution)
 		opts.viewport = Vector2.new(w, h)
+	end
+	if parsed.opts.latency then
+		opts.latencySeconds = toNumber(parsed.opts.latency, 0) / 1000
+	end
+	if parsed.lists["fail-datastore"] and #parsed.lists["fail-datastore"] > 0 then
+		opts.failDataStore = table.clone(parsed.lists["fail-datastore"])
 	end
 	if extra then
 		for k, v in extra do
@@ -431,6 +457,19 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 	return r
 end
 
+-- Loads the AI-agent tool suite (engine/AgentTools). Sibling Worker 1 creates it.
+local function loadAgentTools(): any
+	return require("./engine/AgentTools")
+end
+
+-- Runs --act action scripts against `sim` via AgentTools.runActions; nil when no --act given.
+local function applyActions(sim: any, parsed, fps: number): any?
+	if #(parsed.lists.act or {}) > 0 then
+		return loadAgentTools().runActions(sim, parsed.lists.act, { fps = fps, capture = captureOne })
+	end
+	return nil
+end
+
 ---------------------------------------------------------------------------
 -- Commands
 ---------------------------------------------------------------------------
@@ -592,6 +631,11 @@ function commands.capture(parsed): number
 		if not okScript then
 			error(errScript, 0)
 		end
+	end
+	local actRes = applyActions(sim, parsed, fps)
+	if actRes and not actRes.ok then
+		print("act: FAIL " .. tostring(actRes.error or "unknown error"))
+		return 1
 	end
 
 	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d.jsonl", os.time())
@@ -1092,6 +1136,7 @@ function commands.gate(parsed): number
 		local okRun, res = runScenario(scenarioPath, scenarioContext(SimWorld, projectPath, parsed, sim))
 		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 	end
+	local actResult = applyActions(sim, parsed, fps)
 
 	local audits = {}
 	local totalUiIssues = 0
@@ -1144,6 +1189,7 @@ function commands.gate(parsed): number
 
 	local failed = (parsed.opts.analyze == true and not analyzeResult.ok)
 		or (scenarioResult ~= nil and not scenarioResult.ok)
+		or (actResult ~= nil and not actResult.ok)
 		or #summary.errors > 0
 		or (strictUi and totalUiIssues > 0)
 
@@ -1156,6 +1202,7 @@ function commands.gate(parsed): number
 			players = players,
 			analyze = analyzeReport(analyzeResult, analyzeMax),
 			scenario = scenarioResult,
+			act = actResult,
 			errors = summary.errors,
 			hangingWaits = #waits,
 			profile = prof,
@@ -1207,6 +1254,9 @@ function commands.gate(parsed): number
 		end
 		if scenarioResult then
 			print("  scenario: " .. if scenarioResult.ok then "PASS" else "FAIL: " .. tostring(scenarioResult.error))
+		end
+		if actResult then
+			print("  act: " .. if actResult.ok then "PASS" else "FAIL: " .. tostring(actResult.error or "unknown error"))
 		end
 		print(string.format(
 			"  runtime: errors=%d | hangingWaits=%d | assets=%d (%d failed)",
@@ -1291,6 +1341,196 @@ function commands.eval(parsed): number
 	end
 	print("error: " .. err)
 	return 1
+end
+
+function commands.inspect(parsed): number
+	local projectPath = parsed.positional[2]
+	if not projectPath then
+		error("usage: rbxsim inspect <projectPath> [options]")
+	end
+	local SimWorld = loadSimWorld()
+	local fps = toNumber(parsed.opts.fps, 30)
+	local seconds = toNumber(parsed.opts.seconds, 2)
+	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
+	stepFor(sim, seconds, fps)
+
+	local scenarioResult = nil
+	if parsed.opts.scenario then
+		local okRun, res = runScenario(parsed.opts.scenario, scenarioContext(SimWorld, projectPath, parsed, sim))
+		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
+	end
+	local actResult = applyActions(sim, parsed, fps)
+
+	local data = loadAgentTools().inspect(sim, {
+		filter = parsed.opts.filter,
+		maxGui = toNumber(parsed.opts["max-gui"], 80),
+	}) or {}
+	data.ok = (actResult == nil or actResult.ok) and (scenarioResult == nil or scenarioResult.ok)
+	if actResult then
+		data.act = actResult
+	end
+	if scenarioResult then
+		data.scenario = scenarioResult
+	end
+
+	pcall(function()
+		sim:destroy()
+	end)
+
+	if parsed.opts.json then
+		emitJson(data)
+	else
+		print("[rbxsim inspect] " .. projectPath)
+		print(serde.encode("json", data, false))
+	end
+
+	local failed = (actResult ~= nil and not actResult.ok) or (scenarioResult ~= nil and not scenarioResult.ok)
+	return if failed then 1 else 0
+end
+
+function commands.diff(parsed): number
+	local projectPath = parsed.positional[2]
+	if not projectPath then
+		error("usage: rbxsim diff <projectPath> [options]")
+	end
+	if not parsed.lists.overlay or #parsed.lists.overlay == 0 then
+		error("usage: rbxsim diff <projectPath> --overlay <dir>...")
+	end
+	local SimWorld = loadSimWorld()
+	local fps = toNumber(parsed.opts.fps, 30)
+	local seconds = toNumber(parsed.opts.seconds, 2)
+
+	local baseParsed = {
+		opts = parsed.opts,
+		lists = {
+			["fail-assets"] = parsed.lists["fail-assets"],
+			["fail-datastore"] = parsed.lists["fail-datastore"],
+		},
+		positional = parsed.positional,
+	}
+
+	local function bootAndRun(p)
+		local sim = bootWorld(SimWorld, projectPath, bootOptions(p, { fps = fps }))
+		stepFor(sim, seconds, fps)
+		local scenarioResult = nil
+		if p.opts.scenario then
+			local okRun, res = runScenario(p.opts.scenario, scenarioContext(SimWorld, projectPath, p, sim))
+			scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
+		end
+		local actResult = applyActions(sim, p, fps)
+		return sim, scenarioResult, actResult
+	end
+
+	local baseSim = bootAndRun(baseParsed)
+	local patchSim, patchScenario, patchAct = bootAndRun(parsed)
+
+	local d = loadAgentTools().diff(baseSim, patchSim, {
+		resolutions = parsed.opts.resolutions,
+	}) or {}
+	d.regressions = d.regressions or {}
+	if patchScenario and not patchScenario.ok then
+		table.insert(d.regressions, "scenario: " .. tostring(patchScenario.error))
+		d.ok = false
+	end
+	if patchAct and not patchAct.ok then
+		table.insert(d.regressions, "act: " .. tostring(patchAct.error or "unknown error"))
+		d.ok = false
+	end
+
+	local captureDir = parsed.opts["capture-dir"]
+	if captureDir then
+		local outDir = string.gsub(normalize(captureDir), "/+$", "")
+		if not fs.isDir(outDir) then
+			fs.writeDir(outDir)
+		end
+		local basePng = outDir .. "/baseline.png"
+		local patchPng = outDir .. "/patched.png"
+		local diffPng = outDir .. "/diff.png"
+		local rBase = captureOne(baseSim, basePng, { view = "client:1" })
+		local rPatch = captureOne(patchSim, patchPng, { view = "client:1" })
+		if rBase.ok and rPatch.ok then
+			local okExec, execRes = pcall(process.exec, findPython(), { rbxsimRoot .. "/renderer/render.py", "--diff", basePng, patchPng, "--out", diffPng })
+			if okExec and execRes.ok then
+				local okJson, visual = pcall(serde.decode, "json", execRes.stdout)
+				if okJson and type(visual) == "table" then
+					d.visualDiff = visual
+				end
+			end
+		end
+	end
+
+	pcall(function()
+		baseSim:destroy()
+	end)
+	pcall(function()
+		patchSim:destroy()
+	end)
+
+	if parsed.opts.json then
+		emitJson(d)
+	else
+		print(string.format("[rbxsim diff] %s", projectPath))
+		print(string.format("  ok: %s", if d.ok then "true" else "false"))
+		print(string.format("  regressions: %d", #d.regressions))
+		for _, r in d.regressions do
+			print("    - " .. tostring(r))
+		end
+		if d.visualDiff then
+			print(string.format(
+				"  visualDiff: changed=%s/%s (%s%%)",
+				tostring(d.visualDiff.changedPixels),
+				tostring(d.visualDiff.totalPixels),
+				tostring(d.visualDiff.changedPercent)
+			))
+		end
+	end
+	return if d.ok then 0 else 1
+end
+
+function commands.fuzz(parsed): number
+	local projectPath = parsed.positional[2]
+	if not projectPath then
+		error("usage: rbxsim fuzz <projectPath> [options]")
+	end
+	local SimWorld = loadSimWorld()
+	local fps = toNumber(parsed.opts.fps, 30)
+	local seconds = toNumber(parsed.opts.seconds, 2)
+	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
+	stepFor(sim, seconds, fps)
+
+	local res = loadAgentTools().fuzz(sim, {
+		seed = toNumber(parsed.opts.seed, 1),
+		steps = toNumber(parsed.opts.steps, 15),
+		exploitRemotes = parsed.opts["exploit-remotes"] == true,
+		churnPlayers = parsed.opts["no-churn"] ~= true,
+	})
+
+	pcall(function()
+		sim:destroy()
+	end)
+
+	if parsed.opts.json then
+		emitJson(res)
+	else
+		print(string.format("[rbxsim fuzz] %s", projectPath))
+		print(string.format("  ok: %s", if res.ok then "true" else "false"))
+		print(string.format(
+			"  seed=%s | actionsRun=%s | buttonsClicked=%s | remotesFuzzed=%s",
+			tostring(res.seed),
+			tostring(res.actionsRun),
+			tostring(res.buttonsClicked),
+			tostring(res.remotesFuzzed)
+		))
+		if res.crashes and #res.crashes > 0 then
+			for _, c in res.crashes do
+				print("  CRASH: " .. tostring(c))
+			end
+		end
+		if res.playerChurnErrors and res.playerChurnErrors > 0 then
+			print(string.format("  playerChurnErrors: %s", tostring(res.playerChurnErrors)))
+		end
+	end
+	return if res.ok then 0 else 1
 end
 
 ---------------------------------------------------------------------------

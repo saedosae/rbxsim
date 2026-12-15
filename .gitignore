@@ -3,3 +3,5 @@ renderer/__pycache__/
 *.pyc
 *.log
 *.tmp
+_preview/
+__pycache__/
