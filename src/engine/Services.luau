@@ -1,0 +1,522 @@
+local r=require("@lune/roblox")
+local serde=require("@lune/serde")
+local Instance=require("../core/Instance")
+local Signal=require("../core/Signal")
+local D=require("../core/Datatypes")
+local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,r.Enum
+local Services={}
+local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext"
+
+local function create(ctx,class,parent,name)
+	local obj=Instance.new(class,ctx)
+	obj.Name=name or class
+	obj.Parent=parent
+	return obj
+end
+local function events(obj,names)
+	for name in names:gmatch("%S+") do obj.__signals[name]=Signal.new(name,obj.__ctx.scheduler) end
+end
+local function copy(t)
+	if type(t)~="table" then return t end
+	local out={}
+	for k,v in t do out[k]=copy(v) end
+	return out
+end
+local function pages(items,size)
+	local first=1
+	size=math.max(1,size or 50)
+	local page={IsFinished=#items<=size}
+	function page:GetCurrentPage()
+		local out={}
+		for i=first,math.min(first+size-1,#items) do table.insert(out,items[i]) end
+		return out
+	end
+	function page:AdvanceToNextPageAsync()
+		if self.IsFinished then return end
+		first+=size
+		self.IsFinished=first+size>#items
+	end
+	return page
+end
+local function fault(faults,name)
+	for pattern,msg in faults do
+		if name:find(pattern,1,true) then return tostring(msg) end
+		local ok,matched=pcall(string.match,name,pattern)
+		if ok and matched then return tostring(msg) end
+	end
+end
+
+local function storage(s,world)
+	local function store(kind,name,scope)
+		local id=kind.."/"..name.."/"..(scope or "global")
+		if world.stores[id] then return world.stores[id] end
+		local data,expiry,sortKeys={},{},{}
+		local obj={Name=name}
+		world.stores[id]=obj
+		local function check(key)
+			local problem=fault(world.storeFaults,name)
+			if problem then error(problem,3) end
+			if expiry[key] and expiry[key]<=world.scheduler.now then data[key],expiry[key],sortKeys[key]=nil,nil,nil end
+		end
+		local memory=kind=="SortedMap" or kind=="HashMap"
+		function obj:GetAsync(key)
+			check(key)
+			return copy(data[key]),sortKeys[key]
+		end
+		function obj:SetAsync(key,value,ttl,sortKey)
+			check(key)
+			data[key]=copy(value)
+			if memory then
+				expiry[key]=ttl and world.scheduler.now+ttl
+				sortKeys[key]=sortKey
+			end
+			return tostring(world.scheduler.now)
+		end
+		function obj:UpdateAsync(key,transform,ttl)
+			local value,sortKey=transform(self:GetAsync(key))
+			if value~=nil then self:SetAsync(key,value,ttl,sortKey) end
+			return value,sortKey
+		end
+		function obj:IncrementAsync(key,delta)
+			return self:UpdateAsync(key,function(old) return (old or 0)+(delta or 1) end)
+		end
+		function obj:RemoveAsync(key)
+			local old=self:GetAsync(key)
+			data[key],expiry[key],sortKeys[key]=nil,nil,nil
+			return old
+		end
+		function obj:ListKeysAsync(prefix,size)
+			check("")
+			local items={}
+			for k in data do
+				check(k)
+				if data[k]~=nil and tostring(k):sub(1,#(prefix or ""))==(prefix or "") then table.insert(items,{KeyName=k}) end
+			end
+			table.sort(items,function(a,b) return a.KeyName<b.KeyName end)
+			return pages(items,size)
+		end
+		local function ordered(asc,min,max)
+			check("")
+			local items={}
+			for key,v in data do
+				check(key)
+				local rank=if memory then sortKeys[key] or key else v
+				if data[key]~=nil and (not min or rank>=min) and (not max or rank<=max) then
+					table.insert(items,{key=key,value=copy(v),sortKey=sortKeys[key]})
+				end
+			end
+			table.sort(items,function(a,b)
+				local x,y=a.sortKey or (if memory then a.key else a.value),b.sortKey or (if memory then b.key else b.value)
+				if x==y then return a.key<b.key end
+				return if asc then x<y else x>y
+			end)
+			return items
+		end
+		function obj:GetSortedAsync(asc,size,min,max) return pages(ordered(asc,min,max),size) end
+		function obj:GetRangeAsync(direction,count,lower,upper)
+			local out={}
+			for _,entry in ordered(tostring(direction):find("Descending")==nil) do
+				local key=entry.sortKey or entry.key
+				if (not lower or key>(lower.sortKey or lower.key)) and (not upper or key<(upper.sortKey or upper.key)) then
+					table.insert(out,entry)
+					if #out>=count then break end
+				end
+			end
+			return out
+		end
+		function obj:ListItemsAsync(size) return pages(ordered(true),size) end
+		return obj
+	end
+	for _,kind in {"DataStore","OrderedDataStore","SortedMap","HashMap"} do
+		local target=if kind:find("DataStore") then s.DataStoreService else s.MemoryStoreService
+		target["Get"..kind]=function(_,name,scope) return store(kind,name,scope) end
+	end
+	function s.DataStoreService:GetGlobalDataStore() return store("DataStore","global") end
+	function s.DataStoreService:setDataStoreFault(pattern,msg) world.storeFaults[pattern]=msg end
+	function s.MemoryStoreService:GetQueue(name,invisibility)
+		local key="queue/"..name
+		if world.stores[key] then return world.stores[key] end
+		local queue,items,token={},{},0
+		world.stores[key]=queue
+		function queue:AddAsync(value,ttl,priority)
+			local i=#items+1
+			while i>1 and items[i-1].priority<(priority or 0) do i-=1 end
+			table.insert(items,i,{value=copy(value),expires=world.scheduler.now+ttl,priority=priority or 0,visible=0})
+		end
+		function queue:ReadAsync(count,all)
+			local now=world.scheduler.now
+			local picked,out={},{}
+			for i=#items,1,-1 do if items[i].expires<=now then table.remove(items,i) end end
+			for _,item in items do
+				if item.visible<=now then table.insert(picked,item) end
+				if #picked==count then break end
+			end
+			if all and #picked<count then return {} end
+			token+=1
+			for _,item in picked do
+				item.visible,item.id=now+(invisibility or 30),tostring(token)
+				table.insert(out,copy(item.value))
+			end
+			return out,tostring(token)
+		end
+		function queue:RemoveAsync(id)
+			for i=#items,1,-1 do if items[i].id==id then table.remove(items,i) end end
+		end
+		return queue
+	end
+end
+
+function Services.asset(ctx,api,id,batch)
+	local w=ctx.world
+	local name=tostring(id)
+	local err=fault(w.assetFaults,name)
+	if err and err~="AssetDelivery403InvalidPermission" then err="AssetDelivery403InvalidPermission: "..err end
+	w.profiler.assetCalls+=1
+	table.insert(w.assetLog,{t=w.scheduler.now,vm=ctx.vmId,api=api,assetId=name,batchSize=batch or 1,ok=not err,error=err})
+	if err then error(err,3) end
+end
+local function assets(s,ctx)
+	function s.AssetService:CreateMeshPartAsync(id)
+		Services.asset(ctx,"CreateMeshPartAsync",id)
+		local mesh=Instance.new("MeshPart",ctx)
+		mesh:_rawSet("MeshId",id,true)
+		return mesh
+	end
+	function s.AssetService:CreateEditableMesh()
+		local mesh={vertices={},faces={}}
+		function mesh:AddVertex(v) table.insert(self.vertices,v) return #self.vertices end
+		function mesh:AddTriangle(a,b,c) table.insert(self.faces,{a,b,c}) return #self.faces end
+		function mesh:GetPosition(id) return self.vertices[id] end
+		function mesh:SetPosition(id,v) self.vertices[id]=v end
+		function mesh:GetFaceVertices(id) return self.faces[id] end
+		for _,key in {"vertices","faces"} do
+			mesh[if key=="faces" then "GetFaces" else "GetVertices"]=function()
+				local ids={}
+				for i in mesh[key] do table.insert(ids,i) end
+				return ids
+			end
+		end
+		return mesh
+	end
+	function s.AssetService:CreateEditableImage(options)
+		local size=(options or {}).Size or V2.new(512,512)
+		local image={Size=size,pixels=buffer.create(size.X*size.Y*4)}
+		local function transfer(pos,area,pixels,read)
+			assert(pos.X>=0 and pos.Y>=0 and pos.X+area.X<=size.X and pos.Y+area.Y<=size.Y,"pixel bounds")
+			for y=0,area.Y-1 do
+				local i,j=((pos.Y+y)*size.X+pos.X)*4,y*area.X*4
+				if read then buffer.copy(pixels,j,image.pixels,i,area.X*4)
+				else buffer.copy(image.pixels,i,pixels,j,area.X*4) end
+			end
+			return pixels
+		end
+		function image:WritePixelsBuffer(pos,area,pixels) transfer(pos,area,pixels,false) end
+		function image:ReadPixelsBuffer(pos,area) return transfer(pos,area,buffer.create(area.X*area.Y*4),true) end
+		return image
+	end
+	function s.InsertService:LoadAsset(id)
+		Services.asset(ctx,"LoadAsset",id)
+		local model=Instance.new("Model",ctx)
+		create(ctx,"Part",model)
+		return model
+	end
+	s.ContentProvider.RequestQueueSize=0
+	function s.ContentProvider:PreloadAsync(items,callback)
+		local firstError
+		for _,item in items do
+			local id=item
+			if D.typeof(item)=="Instance" then
+				for _,key in {"Image","SoundId","MeshId","Texture","AnimationId"} do
+					if item:_rawGet(key) then id=item:_rawGet(key) break end
+				end
+			end
+			local ok,err=pcall(Services.asset,ctx,"PreloadAsync",id,#items)
+			if not ok then firstError=firstError or err end
+			if callback then callback(tostring(id),if ok then E.AssetFetchStatus.Success else E.AssetFetchStatus.Failure) end
+		end
+		if firstError then error(firstError) end
+	end
+end
+
+function Services.character(ctx,name)
+	local model=create(ctx,"Model",nil,name or "Character")
+	local spawn=ctx.workspace:FindFirstChildWhichIsA("SpawnLocation",true)
+	local origin=if spawn then spawn.Position+V.new(0,spawn.Size.Y/2+3,0) else V.new(0,3,0)
+	local function part(label,size,offset)
+		local p=create(ctx,"Part",model,label)
+		p.Size,p.Position,p.Anchored=size,origin+offset,true
+		return p
+	end
+	local root=part("HumanoidRootPart",V.new(2,2,1),V.zero)
+	root.Transparency,root.CanCollide=1,false
+	model.PrimaryPart=root
+	local torso=part("Torso",V.new(2,2,1),V.zero)
+	local function joint(label,a,b,pivot)
+		local m=create(ctx,"Motor6D",a,label)
+		m.Part0,m.Part1=a,b
+		m.C0,m.C1=CF.new(pivot),CF.new(a.Position+pivot-b.Position)
+	end
+	joint("RootJoint",root,torso,V.zero)
+	joint("Neck",torso,part("Head",V.new(2,1,1),V.new(0,1.5,0)),V.yAxis)
+	for side,sign in {Left=-1,Right=1} do
+		joint(side.." Shoulder",torso,part(side.." Arm",V.new(1,2,1),V.new(1.5*sign,0,0)),V.new(sign,.5,0))
+		joint(side.." Hip",torso,part(side.." Leg",V.new(1,2,1),V.new(.5*sign,-2,0)),V.new(.5*sign,-1,0))
+	end
+	local hum=create(ctx,"Humanoid",model)
+	hum.RigType,hum.RootPart=E.HumanoidRigType.R6,root
+	create(ctx,"Animator",hum)
+	return model
+end
+
+local function platform(s,ctx,w)
+	local http=s.HttpService
+	function http:JSONDecode(str) return serde.decode("json",str) end
+	function http:JSONEncode(obj) return serde.encode("json",obj) end
+	function http:GenerateGUID(braces)
+		local id=string.gsub("xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx","[xy]",function(c)
+			return string.format("%x",if c=="y" then w.random:NextInteger(8,11) else w.random:NextInteger(0,15))
+		end)
+		return if braces==false then id else "{"..id.."}"
+	end
+	function http:UrlEncode(str) return (str:gsub("[^%w%-_%.~]",function(c) return string.format("%%%02X",string.byte(c)) end)) end
+	function http:RequestAsync(request)
+		if w.opts.httpHandler then return w.opts.httpHandler(request) end
+		return {Success=false,StatusCode=403,StatusMessage="HTTP disabled in rbxsim",Body="",Headers={}}
+	end
+	function http:GetAsync(url)
+		local res=self:RequestAsync({Url=url,Method="GET"})
+		assert(res.Success,res.StatusMessage)
+		return res.Body
+	end
+	function http:PostAsync(url,body)
+		local res=self:RequestAsync({Url=url,Method="POST",Body=body})
+		assert(res.Success,res.StatusMessage)
+		return res.Body
+	end
+	function s.TextService:GetTextSize(text,size,_,bounds)
+		local limit=if bounds and bounds.X>0 then bounds.X else math.huge
+		local width,lines=0,0
+		for line in (text.."\n"):gmatch("(.-)\n") do
+			local length=(utf8.len(line) or #line)*size*.54
+			width=math.max(width,math.min(length,limit))
+			lines+=math.max(1,math.ceil(length/limit))
+		end
+		return V2.new(math.ceil(width),math.ceil(lines*size*1.1))
+	end
+	function s.TextService:GetTextBoundsAsync(p) return self:GetTextSize(p.Text,p.Size,p.Font,V2.new(p.Width or 0,0)) end
+	function s.TextService:FilterStringAsync(str)
+		local function text() return str end
+		return {GetChatForUserAsync=text,GetNonChatStringForBroadcastAsync=text,GetNonChatStringForUserAsync=text}
+	end
+	local market=s.MarketplaceService
+	market.ProcessReceipt=function() return E.ProductPurchaseDecision.NotProcessedYet end
+	events(market,"PromptGamePassPurchaseFinished PromptProductPurchaseFinished")
+	function market:grantGamePass(uid,id) w.passes[uid..":"..id]=true end
+	function market:UserOwnsGamePassAsync(uid,id) return w.passes[uid..":"..id]==true end
+	function market:PlayerOwnsAsset() return false end
+	function market:GetProductInfo(id) return {AssetId=id,ProductId=id,Name="Product "..id,PriceInRobux=0} end
+	function market:PromptGamePassPurchase(player,id) self.PromptGamePassPurchaseFinished:Fire(player,id,self:UserOwnsGamePassAsync(player.UserId,id)) end
+	function market:PromptProductPurchase(player,id) self.PromptProductPurchaseFinished:Fire(player.UserId,id,false) end
+	function market:simulateReceipt(player,id)
+		local process=w.server.services.MarketplaceService:_rawGet("ProcessReceipt")
+		if not process then return E.ProductPurchaseDecision.NotProcessedYet end
+		local result=process({PlayerId=player.UserId,ProductId=id,PurchaseId=http:GenerateGUID(false),CurrencySpent=0,PlaceIdWherePurchased=ctx.game.PlaceId})
+		self.PromptProductPurchaseFinished:Fire(player.UserId,id,result==E.ProductPurchaseDecision.PurchaseGranted)
+		return result
+	end
+	function s.TeleportService:setTeleportData(data) w.teleportData=data end
+	function s.TeleportService:GetLocalPlayerTeleportData() return copy(w.teleportData) end
+	function s.TeleportService:Teleport(place,player,data) w.lastTeleport={placeId=place,players={player},data=data} end
+	function s.TeleportService:TeleportAsync(place,players,options) w.lastTeleport={placeId=place,players=players,options=options} return {} end
+	function s.GroupService:GetGroupsAsync() return {} end
+	function s.GroupService:GetGroupInfoAsync(id) return {Id=id,Name="Group "..id,Roles={}} end
+	function s.PolicyService:GetPolicyInfoForPlayerAsync() return {ArePaidRandomItemsRestricted=false,AllowedExternalLinkReferences={}} end
+	function s.BadgeService:AwardBadge(uid,id) w.badges[uid..":"..id]=true return true end
+	s.BadgeService.AwardBadgeAsync=s.BadgeService.AwardBadge
+	function s.BadgeService:UserHasBadgeAsync(uid,id) return w.badges[uid..":"..id]==true end
+	function s.BadgeService:GetBadgeInfoAsync(id) return {Name="Badge "..id,IsEnabled=true} end
+	for _,key in {"LogCustomEvent","LogOnboardingFunnelStepEvent","LogEconomyEvent"} do
+		s.AnalyticsService[key]=function(_,...) table.insert(w.analytics,{api=key,args=table.pack(...)}) end
+	end
+	function s.UserService:GetUserInfosByUserIdsAsync(ids)
+		local users={}
+		for _,id in ids do
+			local player=s.Players:GetPlayerByUserId(id)
+			local name=if player then player.Name else "Player"..id
+			table.insert(users,{Id=id,Username=name,DisplayName=name,HasVerifiedBadge=false})
+		end
+		return users
+	end
+	function s.Stats:GetTotalMemoryUsageMb() return gcinfo()/1024 end
+end
+
+function Services.build(ctx)
+	local w=ctx.world
+	local game=Instance.new("DataModel",ctx)
+	ctx.game=game
+	local s={}
+	local db=r.getReflectionDatabase()
+	function game:GetService(name)
+		if not s[name] then
+			local class=db:GetClass(name)
+			assert(class and table.find(class.Tags,"Service"),"Unknown service "..tostring(name))
+			s[name]=create(ctx,name,self)
+		end
+		return s[name]
+	end
+	function game:FindService(name) return s[name] end
+	function game:BindToClose(fn) table.insert(ctx.closeHandlers,fn) end
+	function game:IsLoaded() return true end
+	events(game,"Loaded")
+	for name in serviceNames:gmatch("%S+") do s[name]=create(ctx,name,game) end
+	game.Name="game"
+	game.PlaceId,game.GameId,game.JobId=w.opts.placeId or 0,w.opts.gameId or 0,"rbxsim-"..(w.opts.seed or 1)
+	local ws=s.Workspace
+	ctx.workspace=ws
+	game.Workspace=ws
+	ws.Gravity=196.2
+	ws.GlobalWind=V.zero
+	ws.CurrentCamera=create(ctx,"Camera",ws)
+	ws.CurrentCamera.ViewportSize=ctx.viewport
+	ws.CurrentCamera.CFrame=D.CFrame.lookAt(V.new(0,7,14),V.new(0,3,0))
+	ws.CurrentCamera.FieldOfView=70
+	local terrain=create(ctx,"Terrain",ws)
+	ws.Terrain=terrain
+	terrain.WaterColor=r.Color3.fromRGB(12,84,92)
+	terrain.WaterTransparency=0.3
+	terrain.WaterReflectance=1
+	terrain.WaterWaveSize=0.15
+	terrain.WaterWaveSpeed=10
+	terrain.Decoration=true
+	local matColors={}
+	function terrain:GetMaterialColor(mat)
+		local key=tostring(mat)
+		return matColors[key] or r.Color3.fromRGB(128,128,128)
+	end
+	function terrain:SetMaterialColor(mat,col) matColors[tostring(mat)]=col end
+	function terrain:FillBlock() end
+	function terrain:FillBall() end
+	function terrain:FillRegion() end
+	function terrain:ReplaceMaterial() end
+	function terrain:Clear() end
+	create(ctx,"StarterPlayerScripts",s.StarterPlayer)
+	create(ctx,"StarterCharacterScripts",s.StarterPlayer)
+	local light=s.Lighting
+	light.ClockTime,light.Brightness,light.Technology=14,2,E.Technology.ShadowMap
+	light.Ambient,light.OutdoorAmbient=r.Color3.new(.5,.5,.5),r.Color3.new(.5,.5,.5)
+	light.FogStart,light.FogEnd,light.FogColor=0,100000,r.Color3.new(.75,.75,.75)
+	light.GeographicLatitude,light.ExposureCompensation=41.73,0
+	light.EnvironmentDiffuseScale,light.EnvironmentSpecularScale=0,0
+	light.ColorShift_Top,light.ColorShift_Bottom=r.Color3.new(0,0,0),r.Color3.new(0,0,0)
+	light.ShadowSoftness,light.GlobalShadows=0.2,true
+	s.SoundService.RespectFilteringEnabled=true
+	function s.SoundService:PlayLocalSound(sound) sound:Play() end
+	local run=s.RunService
+	events(run,"Heartbeat RenderStepped Stepped PreSimulation PostSimulation PreRender PreAnimation")
+	function run:IsServer() return ctx.vmRole=="server" end
+	function run:IsClient() return not self:IsServer() end
+	function run:IsStudio() return w.opts.isStudio~=false end
+	function run:IsRunning() return not w.destroyed end
+	function run:IsRunMode() return false end
+	function run:BindToRenderStep(name,priority,fn) ctx.render[name]={name=name,priority=priority,fn=fn} end
+	function run:UnbindFromRenderStep(name) ctx.render[name]=nil end
+	local players=s.Players
+	players.MaxPlayers,players.CharacterAutoLoads=50,true
+	events(players,"PlayerAdded PlayerRemoving")
+	function players:GetPlayers()
+		local out={}
+		for _,p in self:GetChildren() do if p:IsA("Player") then table.insert(out,p) end end
+		return out
+	end
+	function players:GetPlayerByUserId(uid) for _,p in self:GetPlayers() do if p.UserId==uid then return p end end end
+	function players:GetPlayerFromCharacter(model) for _,p in self:GetPlayers() do if p.Character==model then return p end end end
+	function players:CreateHumanoidModelFromDescription() return Services.character(ctx) end
+	players.CreateHumanoidModelFromDescriptionAsync=players.CreateHumanoidModelFromDescription
+	local cs=s.CollectionService
+	local tagEvents={Added={},Removed={}}
+	ctx.collectionService=cs
+	for _,event in {"Added","Removed"} do
+		cs["GetInstance"..event.."Signal"]=function(_,tag)
+			local map=tagEvents[event]
+			map[tag]=map[tag] or Signal.new(event..tag,ctx.scheduler)
+			return map[tag]
+		end
+	end
+	-- Instance methods precede properties in __index. Override only on this service.
+	for _,method in {"AddTag","RemoveTag","HasTag","GetTags"} do
+		local original=cs[method]
+		rawset(cs,method,function(_,inst,tag)
+			if type(inst)~="table" then return original(cs,inst) end
+			return inst[method](inst,tag)
+		end)
+	end
+	ctx.tagEvents=tagEvents
+	function cs:GetTagged(tag)
+		local out={}
+		for _,obj in game:_rawDescendants() do if obj:HasTag(tag) then table.insert(out,obj) end end
+		return out
+	end
+	function s.TweenService:Create(...) return ctx.tweenProvider:create(...) end
+	function s.TweenService:GetValue(alpha,style,dir) return ctx.tweenProvider.ease(style.Name,dir.Name,alpha) end
+	local input=s.UserInputService
+	events(input,"InputBegan InputChanged InputEnded WindowFocused WindowFocusReleased TouchTapInWorld TouchTap TouchStarted TouchMoved TouchEnded GamepadConnected GamepadDisconnected LastInputTypeChanged TextBoxFocused TextBoxFocusReleased PointerAction")
+	input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,true,true,false
+	input.PreferredInput=E.PreferredInput.KeyboardAndMouse
+	input.MouseBehavior=E.MouseBehavior.Default
+	input.MouseIconEnabled=true
+	input.MouseDeltaSensitivity=1
+	function input:GetMouseLocation() return ctx.mouse end
+	function input:GetMouseDelta() return V2.zero end
+	function input:GetKeysPressed()
+		local out={}
+		for _,v in ctx.keys do if v.UserInputType==E.UserInputType.Keyboard then table.insert(out,v) end end
+		return out
+	end
+	function input:IsKeyDown(key) return ctx.keys[tostring(key)]~=nil end
+	function input:IsMouseButtonPressed(key) return ctx.keys[tostring(key)]~=nil end
+	function input:GetFocusedTextBox() return ctx.focus end
+	function input:GetNavigationGamepads() return {} end
+	function input:GetConnectedGamepads() return {} end
+	function input:GetGamepadState() return {} end
+	function input:GetGamepadConnected() return false end
+	function input:IsGamepadButtonDown() return false end
+	function input:GetLastInputType() return E.UserInputType.MouseMovement end
+	local cas=s.ContextActionService
+	function cas:BindActionAtPriority(name,fn,touch,priority,...)
+		ctx.actions[name]={name=name,fn=fn,createTouchButton=touch,priorityLevel=priority,inputTypes={...}}
+	end
+	function cas:BindAction(name,fn,touch,...) self:BindActionAtPriority(name,fn,touch,2000,...) end
+	function cas:UnbindAction(name) ctx.actions[name]=nil end
+	function cas:GetBoundActionInfo(name) return ctx.actions[name] or {} end
+	function cas:SetTitle(name,title) self:GetBoundActionInfo(name).title=title end
+	function cas:SetPosition(name,pos) self:GetBoundActionInfo(name).position=pos end
+	events(s.GuiService,"MenuOpened MenuClosed")
+	s.GuiService.TouchControlsEnabled=false
+	s.GuiService.AutoSelectGuiEnabled=true
+	s.GuiService.CoreGuiNavigationEnabled=true
+	s.GuiService.GuiNavigationEnabled=true
+	function s.GuiService:GetGuiInset() return ctx.guiInset,V2.zero end
+	local starterGui=s.StarterGui
+	local coreEnabled={}
+	local coreValues={}
+	function starterGui:SetCoreGuiEnabled(coreType,enabled) coreEnabled[tostring(coreType)]=enabled end
+	function starterGui:GetCoreGuiEnabled(coreType)
+		local v=coreEnabled[tostring(coreType)]
+		return if v==nil then true else v
+	end
+	function starterGui:SetCore(name,val) coreValues[name]=val end
+	function starterGui:GetCore(name) return coreValues[name] end
+	function s.Debris:AddItem(item,ttl) ctx.scheduler:delay(ttl or 10,function() item:Destroy() end) end
+	for _,method in {"RegisterCollisionGroup","UnregisterCollisionGroup","CollisionGroupSetCollidable","CollisionGroupsAreCollidable","IsCollisionGroupRegistered","GetRegisteredCollisionGroups"} do
+		local lower=method:sub(1,1):lower()..method:sub(2)
+		s.PhysicsService[method]=function(_,...) return ctx.physicsProvider[lower](ctx.physicsProvider,...) end
+	end
+	s.PhysicsService.CreateCollisionGroup=s.PhysicsService.RegisterCollisionGroup
+	events(s.ScriptContext,"Error")
+	storage(s,w)
+	assets(s,ctx)
+	platform(s,ctx,w)
+	s.Stats.InstanceCount=#game:_rawDescendants()+1
+	return game,s
+end
+return Services

@@ -1,0 +1,510 @@
+--!nonstrict
+local roblox = require("@lune/roblox")
+
+local Datatypes = require("../src/core/Datatypes")
+local Instance = require("../src/core/Instance")
+local Physics = require("../src/engine/Physics")
+local Scheduler = require("../src/core/Scheduler")
+local Signal = require("../src/core/Signal")
+local Types = require("../src/core/Types")
+
+local Vector3, Vector2, Color3 = Datatypes.Vector3, Datatypes.Vector2, roblox.Color3
+local CFrame = Datatypes.CFrame
+local Enum = Datatypes.Enum
+
+local function makeCtx(extra: any?)
+	local ctx = { scheduler = Scheduler.new(), profiler = {}, vmId = "core-test" }
+	if extra then
+		for k, v in extra do
+			ctx[k] = v
+		end
+	end
+	return ctx
+end
+
+local function newPart(ctx, parent, name, pos, size)
+	local part = Instance.new("Part", ctx)
+	part.Name = name
+	part.Size = size or Vector3.new(2, 2, 2)
+	part.Position = pos or Vector3.zero
+	part.Anchored = true
+	part.Parent = parent
+	return part
+end
+
+return function(t)
+	-----------------------------------------------------------------------
+	-- Types
+	-----------------------------------------------------------------------
+	t.test("Types.isA walks the class hierarchy", function()
+		t.ok(Types.isA("Part", "BasePart"))
+		t.ok(Types.isA("Part", "Instance"))
+		t.ok(Types.isA("TextButton", "GuiButton"))
+		t.ok(Types.isA("TextButton", "GuiObject"))
+		t.ok(Types.isA("Humanoid", "Instance"))
+		t.ok(not Types.isA("Part", "GuiObject"))
+		t.ok(not Types.isA("Frame", "BasePart"))
+		t.ok(Types.isA("MeshPart", "FormFactorPart"))
+	end)
+
+	t.test("Types.defaultsFor returns independent copies with runtime defaults", function()
+		local a = Types.defaultsFor("Humanoid")
+		t.eq(a.Health, 100)
+		t.eq(a.MaxHealth, 100)
+		a.Health = 1
+		t.eq(Types.defaultsFor("Humanoid").Health, 100, "mutation must not leak into the template")
+		local part = Types.defaultsFor("Part")
+		t.eq(part.Name, "Part")
+		t.eq(Datatypes.typeof(part.Size), "Vector3")
+		t.eq(part.Anchored, false)
+		t.eq(Datatypes.typeof(Types.defaultsFor("Workspace").Gravity), "number")
+		t.ok(Types.hasProperty("Part", "Transparency"))
+		t.ok(not Types.hasProperty("Part", "NotAProperty"))
+	end)
+
+	-----------------------------------------------------------------------
+	-- Datatypes
+	-----------------------------------------------------------------------
+	t.test("CFrame.lookAt forward vector has no 180 degree flip", function()
+		local cases = {
+			{ Vector3.new(0, 0, 0), Vector3.new(0, 0, -10), 0, 0, -1 },
+			{ Vector3.new(0, 0, 0), Vector3.new(10, 0, 0), 1, 0, 0 },
+			{ Vector3.new(0, 0, 10), Vector3.new(0, 0, 0), 0, 0, -1 },
+			{ Vector3.new(5, 5, 5), Vector3.new(5, 5, 15), 0, 0, 1 },
+			{ Vector3.new(0, 10, 0), Vector3.new(0, 0, 0), 0, -1, 0 },
+		}
+		for i, c in cases do
+			local cf = CFrame.lookAt(c[1], c[2])
+			t.vec(cf.LookVector, c[3], c[4], c[5], 1e-3, "case " .. i)
+			t.near(cf.RightVector:Dot(cf.UpVector), 0, 1e-3, "orthogonal case " .. i)
+			t.near(cf.UpVector.Magnitude, 1, 1e-3, "unit case " .. i)
+		end
+		-- two-Vector3 CFrame.new is lookAt
+		t.vec(CFrame.new(Vector3.new(0, 0, 0), Vector3.new(10, 0, 0)).LookVector, 1, 0, 0)
+		-- degenerate: target == position stays finite
+		local same = CFrame.lookAt(Vector3.new(1, 2, 3), Vector3.new(1, 2, 3))
+		t.vec(same.Position, 1, 2, 3)
+		t.vec(CFrame.lookAlong(Vector3.zero, Vector3.new(0, 0, 1)).LookVector, 0, 0, 1)
+	end)
+
+	t.test("TweenInfo defaults and explicit values", function()
+		local d = Datatypes.TweenInfo.new(2)
+		t.eq(d.Time, 2)
+		t.eq(d.RepeatCount, 0)
+		t.eq(d.Reverses, false)
+		t.eq(d.DelayTime, 0)
+		t.eq(d.EasingStyle.Name, "Quad")
+		t.eq(d.EasingDirection.Name, "Out")
+		local info = Datatypes.TweenInfo.new(1, Enum.EasingStyle.Bounce, Enum.EasingDirection.In, 3, true, 0.5)
+		t.eq(info.EasingStyle.Name, "Bounce")
+		t.eq(info.RepeatCount, 3)
+		t.eq(info.Reverses, true)
+		t.eq(info.DelayTime, 0.5)
+		t.eq(Datatypes.typeof(info), "TweenInfo")
+	end)
+
+	t.test("RaycastParams / OverlapParams", function()
+		local rp = Datatypes.RaycastParams.new()
+		t.eq(rp.FilterType.Name, "Exclude")
+		t.eq(#rp.FilterDescendantsInstances, 0)
+		local ctx = makeCtx()
+		local p = Instance.new("Part", ctx)
+		rp:AddToFilter(p)
+		t.eq(#rp.FilterDescendantsInstances, 1)
+		rp:AddToFilter({ Instance.new("Part", ctx), Instance.new("Part", ctx) })
+		t.eq(#rp.FilterDescendantsInstances, 3)
+		t.eq(rp.IgnoreWater, false)
+		local op = Datatypes.OverlapParams.new()
+		t.eq(op.MaxParts, 0)
+		t.eq(op.CollisionGroup, "Default")
+		t.eq(Datatypes.typeof(rp), "RaycastParams")
+		t.eq(Datatypes.typeof(op), "OverlapParams")
+	end)
+
+	t.test("Random is deterministic and bounded", function()
+		local a, b = Datatypes.Random.new(1234), Datatypes.Random.new(1234)
+		for _ = 1, 20 do
+			t.eq(a:NextNumber(), b:NextNumber())
+		end
+		local r = Datatypes.Random.new(7)
+		for _ = 1, 200 do
+			local n = r:NextNumber(5, 10)
+			t.ok(n >= 5 and n < 10, "NextNumber range")
+			local i = r:NextInteger(3, 6)
+			t.ok(i >= 3 and i <= 6 and i == math.floor(i), "NextInteger range")
+		end
+		t.near(r:NextUnitVector().Magnitude, 1, 1e-6)
+		local list = { 1, 2, 3, 4, 5, 6 }
+		r:Shuffle(list)
+		table.sort(list)
+		t.eq(list, { 1, 2, 3, 4, 5, 6 })
+		t.eq(Datatypes.typeof(r), "Random")
+		t.throws(function()
+			r:NextInteger(5, 1)
+		end, "empty integer range")
+	end)
+
+	t.test("DateTime and typeof", function()
+		local dt = Datatypes.DateTime.fromUnixTimestamp(0)
+		t.eq(dt.UnixTimestamp, 0)
+		t.ok(string.find(dt:ToIsoDate(), "^1970%-01%-01T00:00:00") ~= nil, dt:ToIsoDate())
+		local later = Datatypes.DateTime.fromUnixTimestampMillis(1700000000123)
+		t.eq(later.UnixTimestampMillis, 1700000000123)
+		t.eq(later:ToUniversalTime().Year, 2023)
+		t.eq(Datatypes.typeof(dt), "DateTime")
+		t.eq(Datatypes.typeof(Vector3.zero), "Vector3")
+		t.eq(Datatypes.typeof(5), "number")
+		t.eq(Datatypes.typeof(makeCtx() and Instance.new("Part", makeCtx())), "Instance")
+		local scheduler = Scheduler.new()
+		local env = Datatypes.buildEnvDatatypes(scheduler)
+		t.eq(env.typeof(Datatypes.TweenInfo.new(1)), "TweenInfo")
+		t.eq(env.time(), 0)
+		scheduler:step(1.5)
+		t.near(env.time(), 1.5)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Signal
+	-----------------------------------------------------------------------
+	t.test("Signal connect / once / disconnect", function()
+		local sig = Signal.new("Test")
+		local calls, onceCalls = {}, 0
+		local c = sig:Connect(function(...)
+			table.insert(calls, { ... })
+		end)
+		sig:Once(function()
+			onceCalls += 1
+		end)
+		t.eq(sig:GetConnectionCount(), 2)
+		sig:Fire(1, "a")
+		sig:Fire(2, "b")
+		t.eq(#calls, 2)
+		t.eq(calls[1], { 1, "a" })
+		t.eq(onceCalls, 1)
+		t.eq(sig:GetConnectionCount(), 1)
+		c:Disconnect()
+		t.eq(c.Connected, false)
+		sig:Fire(3)
+		t.eq(#calls, 2)
+	end)
+
+	t.test("Signal re-entrancy: connect/disconnect during Fire", function()
+		local sig = Signal.new("Reentrant")
+		local order = {}
+		local second
+		sig:Connect(function()
+			table.insert(order, "first")
+			-- disconnecting a later handler during dispatch prevents it from running
+			second:Disconnect()
+			-- a handler connected mid-dispatch only sees the next Fire
+			sig:Connect(function()
+				table.insert(order, "late")
+			end)
+		end)
+		second = sig:Connect(function()
+			table.insert(order, "second")
+		end)
+		sig:Fire()
+		t.eq(order, { "first" })
+		sig:Fire()
+		t.eq(order[2], "first")
+		t.ok(table.find(order, "late") ~= nil, "late handler runs on the next fire")
+		t.ok(table.find(order, "second") == nil)
+		-- recursive Fire from inside a handler terminates
+		local depth = 0
+		local rec = Signal.new("Rec")
+		rec:Connect(function()
+			depth += 1
+			if depth < 3 then
+				rec:Fire()
+			end
+		end)
+		rec:Fire()
+		t.eq(depth, 3)
+	end)
+
+	t.test("Signal:Wait resumes through the scheduler", function()
+		local scheduler = Scheduler.new()
+		local sig = Signal.new("Waiter", scheduler)
+		local got
+		scheduler:spawn(function()
+			got = table.pack(sig:Wait())
+		end)
+		t.eq(got, nil)
+		sig:Fire(42, "x")
+		t.eq(got[1], 42)
+		t.eq(got[2], "x")
+		sig:Destroy()
+		t.throws(function()
+			sig:Wait()
+		end)
+		t.eq(sig:Connect(function() end).Connected, false)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Scheduler
+	-----------------------------------------------------------------------
+	t.test("Scheduler spawn/defer ordering", function()
+		local s = Scheduler.new()
+		local log = {}
+		s:spawn(function()
+			table.insert(log, "spawn")
+		end)
+		s:defer(function()
+			table.insert(log, "defer")
+		end)
+		table.insert(log, "main")
+		t.eq(log, { "spawn", "main" })
+		s:step(0.1)
+		t.eq(log, { "spawn", "main", "defer" })
+		t.eq(s.frame, 1)
+		t.near(s:clock(), 0.1)
+	end)
+
+	t.test("Scheduler delay / wait use the virtual clock", function()
+		local s = Scheduler.new()
+		local fired, waited = false, nil
+		s:delay(0.5, function()
+			fired = true
+		end)
+		s:spawn(function()
+			waited = s:wait(1)
+		end)
+		s:step(0.3)
+		t.ok(not fired)
+		s:step(0.3)
+		t.ok(fired)
+		t.eq(waited, nil)
+		s:step(0.4)
+		t.near(waited, 1.0, 1e-6)
+		-- ordering of equal deadlines follows insertion order
+		local order = {}
+		for i = 1, 3 do
+			s:delay(1, function()
+				table.insert(order, i)
+			end)
+		end
+		s:step(1)
+		t.eq(order, { 1, 2, 3 })
+	end)
+
+	t.test("Scheduler wait(0) always crosses a frame boundary", function()
+		local s = Scheduler.new()
+		local resumed = 0
+		s:spawn(function()
+			s:wait(0)
+			resumed += 1
+			s:wait(0)
+			resumed += 1
+		end)
+		t.eq(resumed, 0)
+		s:step(0.016)
+		t.eq(resumed, 1)
+		s:step(0.016)
+		t.eq(resumed, 2)
+	end)
+
+	t.test("Scheduler cancel removes timers and reports errors", function()
+		local errors = {}
+		local s = Scheduler.new({
+			onError = function(err)
+				table.insert(errors, tostring(err))
+			end,
+		})
+		local hit = false
+		local th = s:delay(1, function()
+			hit = true
+		end)
+		s:cancel(th)
+		s:step(2)
+		t.ok(not hit, "cancelled delay must not fire")
+		s:spawn(function()
+			error("boom")
+		end)
+		t.eq(#errors, 1)
+		t.contains(errors[1], "boom")
+		local lib = s:makeTaskLib("test")
+		local viaLib = false
+		lib.spawn(function()
+			viaLib = true
+		end)
+		t.ok(viaLib)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Instance
+	-----------------------------------------------------------------------
+	t.test("Instance basics: hierarchy, attributes, tags, clone", function()
+		local ctx = makeCtx()
+		local model = Instance.new("Model", ctx)
+		model.Name = "Root"
+		local part = newPart(ctx, model, "P")
+		t.eq(part.Parent, model)
+		t.eq(part:GetFullName(), "Root.P")
+		t.ok(part:IsDescendantOf(model))
+		t.ok(part:IsA("BasePart"))
+		t.eq(model:FindFirstChild("P"), part)
+		part:SetAttribute("Level", 3)
+		t.eq(part:GetAttribute("Level"), 3)
+		part:AddTag("Enemy")
+		t.ok(part:HasTag("Enemy"))
+		t.eq(part:GetTags(), { "Enemy" })
+		local copy = model:Clone()
+		t.ok(copy ~= model)
+		t.eq(copy:FindFirstChild("P"):GetAttribute("Level"), 3)
+		t.ok(copy:FindFirstChild("P"):HasTag("Enemy"))
+		part:Destroy()
+		t.eq(model:FindFirstChild("P"), nil)
+		t.throws(function()
+			local _ = part.NotARealMember
+		end, "is not a valid member")
+	end)
+
+	t.test("WaitForChild yields, resolves when the child appears", function()
+		local ctx = makeCtx()
+		local model = Instance.new("Model", ctx)
+		local found
+		ctx.scheduler:spawn(function()
+			found = model:WaitForChild("Late")
+		end)
+		t.eq(found, nil)
+		local pending = ctx.scheduler:getPendingWaits()
+		t.eq(#pending, 1)
+		t.eq(pending[1].name, "Late")
+		local late = Instance.new("Part", ctx)
+		late.Name = "Late"
+		late.Parent = model
+		t.eq(found, late)
+		t.eq(#ctx.scheduler:getPendingWaits(), 0)
+	end)
+
+	t.test("WaitForChild timeout returns nil and clears the pending wait", function()
+		local ctx = makeCtx()
+		local model = Instance.new("Model", ctx)
+		local done, result = false, "unset"
+		ctx.scheduler:spawn(function()
+			result = model:WaitForChild("Never", 2)
+			done = true
+		end)
+		t.eq(#ctx.scheduler:getPendingWaits(), 1)
+		ctx.scheduler:step(1)
+		t.ok(not done)
+		t.eq(#ctx.scheduler:getPendingWaits(), 1)
+		ctx.scheduler:step(1.5)
+		t.ok(done)
+		t.eq(result, nil)
+		t.eq(#ctx.scheduler:getPendingWaits(), 0)
+		-- an already-present child returns immediately
+		local c = Instance.new("Folder", ctx)
+		c.Name = "Now"
+		c.Parent = model
+		t.eq(model:WaitForChild("Now"), c)
+		t.eq(model:WaitForChild("Missing", 0), nil)
+	end)
+
+	t.test("PivotTo moves every part and GetBoundingBox spans them", function()
+		local ctx = makeCtx()
+		local model = Instance.new("Model", ctx)
+		local a = newPart(ctx, model, "A", Vector3.new(0, 0, 0))
+		local b = newPart(ctx, model, "B", Vector3.new(10, 0, 0))
+		model.PrimaryPart = a
+		local _, size = model:GetBoundingBox()
+		t.vec(size, 12, 2, 2)
+		model:PivotTo(CFrame.new(0, 5, 0))
+		t.vec(a.Position, 0, 5, 0)
+		t.vec(b.Position, 10, 5, 0)
+		local box, boxSize = model:GetBoundingBox()
+		t.vec(boxSize, 12, 2, 2)
+		t.vec(box.Position, 5, 5, 0)
+		-- no PrimaryPart: pivot defaults to the bounding-box centre
+		local free = Instance.new("Model", ctx)
+		local p = newPart(ctx, free, "Only", Vector3.new(4, 1, 4))
+		t.vec(free:GetPivot().Position, 4, 1, 4)
+		free:PivotTo(CFrame.new(0, 10, 0))
+		t.vec(p.Position, 0, 10, 0)
+		-- rotation about the pivot
+		model:PivotTo(CFrame.new(0, 5, 0) * CFrame.Angles(0, math.rad(90), 0))
+		t.vec(a.Position, 0, 5, 0)
+		t.near(math.abs(b.Position.Z), 10, 1e-3)
+		t.near(b.Position.X, 0, 1e-3)
+	end)
+
+	t.test("Humanoid:TakeDamage and Died", function()
+		local ctx = makeCtx()
+		local hum = Instance.new("Humanoid", ctx)
+		local died, healthEvents = 0, {}
+		hum.Died:Connect(function()
+			died += 1
+		end)
+		hum.HealthChanged:Connect(function(h)
+			table.insert(healthEvents, h)
+		end)
+		hum:TakeDamage(30)
+		t.eq(hum.Health, 70)
+		t.eq(died, 0)
+		hum:TakeDamage(500)
+		t.eq(hum.Health, 0, "health clamps at zero")
+		t.eq(died, 1)
+		hum:TakeDamage(10)
+		t.eq(died, 1, "Died fires once")
+		t.eq(healthEvents[1], 70)
+		t.eq(healthEvents[2], 0)
+	end)
+
+	t.test("Camera:WorldToViewportPoint and ViewportPointToRay", function()
+		local ctx = makeCtx()
+		local cam = Instance.new("Camera", ctx)
+		cam.CFrame = CFrame.lookAt(Vector3.new(0, 0, 10), Vector3.zero)
+		cam.ViewportSize = Vector2.new(1280, 720)
+		cam.FieldOfView = 70
+		local center, onScreen = cam:WorldToViewportPoint(Vector3.zero)
+		t.near(center.X, 640, 1e-2)
+		t.near(center.Y, 360, 1e-2)
+		t.near(center.Z, 10, 1e-3)
+		t.ok(onScreen)
+		local right = cam:WorldToViewportPoint(Vector3.new(2, 0, 0))
+		t.ok(right.X > 640, "world +X appears right of centre")
+		local above = cam:WorldToViewportPoint(Vector3.new(0, 2, 0))
+		t.ok(above.Y < 360, "world +Y appears above centre (smaller screen Y)")
+		local _, farRight = cam:WorldToViewportPoint(Vector3.new(1000, 0, 0))
+		t.ok(not farRight)
+		local behind, behindOn = cam:WorldToViewportPoint(Vector3.new(0, 0, 20))
+		t.ok(behind.Z < 0 and not behindOn, "points behind the camera are off screen")
+		local ray = cam:ViewportPointToRay(640, 360)
+		t.vec(ray.Direction.Unit, 0, 0, -1)
+		t.vec(ray.Origin, 0, 0, 10)
+		local target = Vector3.new(3, 2, 0)
+		local vp = cam:WorldToViewportPoint(target)
+		local back = cam:ViewportPointToRay(vp.X, vp.Y)
+		local expected = (target - cam.CFrame.Position).Unit
+		t.near(back.Direction.Unit:Dot(expected), 1, 1e-4, "round trip")
+	end)
+
+	t.test("Profiler counts script work, not engine sweeps", function()
+		local physics = Physics.new()
+		local ctx = makeCtx({ physicsProvider = physics })
+		local ws = Instance.new("Workspace", ctx)
+		for i = 1, 3 do
+			newPart(ctx, ws, "P" .. i, Vector3.new(i * 5, 1, 0))
+		end
+		local floor = newPart(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		t.ok(floor ~= nil)
+		t.eq(ctx.profiler.instancesCreated, 5)
+		for _ = 1, 10 do
+			physics:step(ws, 1 / 60)
+		end
+		physics:getPartBoundsInBox(ws, CFrame.new(0, 0, 0), Vector3.new(50, 50, 50))
+		physics:raycast(ws, Vector3.new(0, 10, 0), Vector3.new(0, -20, 0))
+		ws:_rawDescendants()
+		t.eq(ctx.profiler.getDescendants or 0, 0, "engine sweeps must not count as GetDescendants")
+		t.eq(ctx.profiler.raycasts or 0, 0, "direct physics queries must not count as script raycasts")
+		t.eq(#ws:GetDescendants(), 4)
+		t.eq(ctx.profiler.getDescendants, 1)
+		local hit = ws:Raycast(Vector3.new(5, 10, 0), Vector3.new(0, -20, 0))
+		t.ok(hit ~= nil)
+		t.eq(hit.Instance.Name, "P1")
+		t.eq(ctx.profiler.raycasts, 1)
+		Instance.new("Part", ctx)
+		t.eq(ctx.profiler.instancesCreated, 6)
+	end)
+end

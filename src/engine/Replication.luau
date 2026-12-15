@@ -1,0 +1,248 @@
+local D = require("../core/Datatypes")
+local Instance=require("../core/Instance")
+local Replication={}
+Replication.__index=Replication
+local roots={"Workspace","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
+
+local function transfer(value,map,seen)
+	if typeof(value)=="buffer" then
+		local out=buffer.create(buffer.len(value))
+		buffer.copy(out,0,value)
+		return out
+	end
+	if type(value)=="function" or type(value)=="thread" then return nil end
+	if type(value)~="table" then return D.fromRoblox(value) end
+	if rawget(value,"__rbxType")=="Instance" then return map[value] end
+	if getmetatable(value) then
+		local kind = D.typeof(value)
+		if D[kind] == getmetatable(value) and table.isfrozen(value) then return value end
+		return nil
+	end
+	seen=seen or {}
+	if seen[value] then return seen[value] end
+	local out={}
+	seen[value]=out
+	for k,v in value do
+		local key=transfer(k,map,seen)
+		if key~=nil then out[key]=transfer(v,map,seen) end
+	end
+	return out
+end
+
+function Replication.new(world)
+	return setmetatable({world=world,queue={},traffic={},latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
+end
+
+local function visible(client,obj)
+	while obj do
+		if client.roots[obj] then return true end
+		if (obj.ClassName=="PlayerGui" or obj.ClassName=="PlayerScripts" or obj.ClassName=="Backpack") and obj.Parent~=client.serverPlayer then return false end
+		obj=obj.Parent
+	end
+	return false
+end
+
+local function pair(client,a,b)
+	client.serverToClient[a]=b
+	client.clientToServer[b]=a
+end
+
+-- Capture the tree at send time. Allocate all replicas before resolving cross references.
+local function snapshot(client,root)
+	local entries={}
+	local function add(obj)
+		if not visible(client,obj) then return end
+		table.insert(entries,{obj=obj,parent=obj.Parent,props=table.clone(obj.__props),tags=obj:GetTags(),attrs=obj:GetAttributes()})
+		for _,child in obj:GetChildren() do add(child) end
+	end
+	add(root)
+	return entries
+end
+local function materialize(client,entries)
+	local map=client.serverToClient
+	for _,item in entries do
+		local src=item.obj
+		if not map[src] then pair(client,src,Instance.new(src.ClassName,client.ctx)) end
+	end
+	for _,item in entries do
+		local src=item.obj
+		local dest=map[src]
+		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
+		for k,v in item.props do
+			if type(v)~="function" and not (k=="Source" and src.ClassName=="Script") then
+				dest.__props[k]=transfer(v,map)
+			end
+		end
+		dest.__attributes=item.attrs
+		for _,tag in item.tags do dest:AddTag(tag) end
+	end
+	-- Attach each sibling list in source order before exposing its parent.
+	local children={}
+	for _,item in entries do
+		if not client.roots[item.obj] then
+			children[item.parent]=children[item.parent] or {}
+			table.insert(children[item.parent],map[item.obj])
+		end
+	end
+	local function attach(parent)
+		for _,dest in children[parent] or {} do
+			if dest.Parent~=map[parent] then dest.Parent=map[parent] end
+		end
+	end
+	for i=#entries,1,-1 do attach(entries[i].obj) end
+	if entries[1] and not client.roots[entries[1].obj] then attach(entries[1].parent) end
+end
+
+function Replication:join(client)
+	local server=self.world.server
+	client.serverToClient,client.clientToServer,client.roots={},{},{}
+	pair(client,server.game,client.game)
+	local entries={}
+	for _,name in roots do
+		local src,dest=server.services[name],client.services[name]
+		client.roots[src]=true
+		pair(client,src,dest)
+		for _,obj in dest:GetChildren() do
+			local origin=src:FindFirstChild(obj.Name)
+			if origin and origin.ClassName==obj.ClassName then pair(client,origin,obj) else obj:Destroy() end
+		end
+		for _,item in snapshot(client,src) do table.insert(entries,item) end
+	end
+	materialize(client,entries)
+	client.game.PlaceId,client.game.GameId=server.game.PlaceId,server.game.GameId
+	client.player=client.serverToClient[client.serverPlayer]
+	client.services.Players.LocalPlayer=client.player
+	client.playerGui=client.player.PlayerGui
+	client.ctx.playerGui=client.playerGui
+end
+
+function Replication:mutate(kind,obj,key,value)
+	if kind=="create" or type(value)=="function" or (key=="Source" and obj.ClassName=="Script") then return end
+	for _,client in self.world.clients do
+		local entries
+		if kind=="parent" and visible(client,obj) then entries=snapshot(client,obj) end
+		if not entries and not client.serverToClient[obj] and not visible(client,obj) and kind~="destroy" and kind~="parent" then continue end
+		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries})
+	end
+end
+local function apply(change)
+	local client,obj,kind,key,value=change.client,change.obj,change.kind,change.key,change.value
+	if client.removed then return end
+	local map=client.serverToClient
+	local dest=map[obj]
+	if change.entries then
+		if not dest then
+			materialize(client,change.entries)
+			if obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
+		else dest.Parent=map[key] end
+		return
+	end
+	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
+	if kind=="parent" or kind=="destroy" then
+		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
+		local nodes=dest:_rawDescendants()
+		table.insert(nodes,dest)
+		for _,node in nodes do
+			local original=client.clientToServer[node]
+			if original then map[original],client.clientToServer[node]=nil,nil end
+		end
+		dest:Destroy()
+	elseif kind=="prop" then
+		local mapped=transfer(value,map)
+		if key=="Character" and obj:IsA("Player") then
+			if dest.Character then dest.CharacterRemoving:Fire(dest.Character) end
+			dest[key]=mapped
+			if mapped then dest.CharacterAdded:Fire(mapped) end
+		elseif type(mapped)=="string" and mapped:match("^rbxassetid://") then
+			client.ctx.receiving=true
+			dest[key]=mapped
+			client.ctx.receiving=nil
+		else dest[key]=mapped end
+	elseif kind=="attr" then dest:SetAttribute(key,transfer(value,map))
+	elseif kind=="tag" then
+		if value then dest:AddTag(key) else dest:RemoveTag(key) end
+	elseif kind=="emit" then dest:Emit(key) end
+end
+function Replication:flush()
+	local pending=self.queue
+	self.queue={}
+	for _,change in pending do
+		if change.at<=self.world.scheduler.now+1e-9 then apply(change) else table.insert(self.queue,change) end
+	end
+end
+
+function Replication:resetGui(player)
+	local gui=player.PlayerGui
+	for _,child in gui:GetChildren() do
+		if child:_rawGet("ResetOnSpawn")~=false then child:Destroy() end
+	end
+	for _,template in self.world.server.services.StarterGui:GetChildren() do
+		if template:_rawGet("ResetOnSpawn")==false and gui:FindFirstChild(template.Name) then continue end
+		local clone=template:Clone()
+		if clone then
+			clone.__sourceFile,clone.__logicalFile=template.__sourceFile,template.__logicalFile
+			local originals=template:_rawDescendants()
+			for i,node in clone:_rawDescendants() do
+				node.__sourceFile,node.__logicalFile=originals[i].__sourceFile,originals[i].__logicalFile
+			end
+			clone.Parent=gui
+		end
+	end
+end
+
+local function route(self,client,remote,toServer,invoke,...)
+	assert(client and not client.removed,"Player is not connected")
+	local map=if toServer then client.clientToServer else client.serverToClient
+	local scheduler=self.world.scheduler
+	if not toServer and self.latency==0 and #self.queue>0 then self:flush() end
+	local identity=setmetatable({},{__index=function(_,key) return key end})
+	local original=transfer(table.pack(...),identity)
+	table.insert(self.traffic,{id=#self.traffic+1,t=scheduler.now,dir=if toServer then "C->S" else "S->C",
+		player=client.Name,remote=remote:GetFullName(),args=original})
+	if invoke then
+		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
+		local args=transfer(original,map)
+		local results
+		if toServer then
+			results=table.pack(assert(target.OnServerInvoke,"OnServerInvoke is not set")(client.serverPlayer,table.unpack(args,1,args.n)))
+		else
+			results=table.pack(assert(target.OnClientInvoke,"OnClientInvoke is not set")(table.unpack(args,1,args.n)))
+		end
+		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
+		return table.unpack(out,1,out.n)
+	end
+	local function deliver()
+		if client.removed then return end
+		if not toServer then self:flush() end
+		local target=map[remote]
+		if not target or target.__destroyed then return end
+		local args=transfer(original,map)
+		if toServer then target.OnServerEvent:Fire(client.serverPlayer,table.unpack(args,1,args.n))
+		else target.OnClientEvent:Fire(table.unpack(args,1,args.n)) end
+	end
+	if self.latency>0 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
+end
+
+-- Core Instance supplies the remote as the first argument. Direct engine calls may supply ctx first.
+for _,method in {"fireServer","fireClient","fireAllClients","invokeServer","invokeClient"} do
+	Replication[method]=function(self,remote,...)
+		if not remote.__ctx then return self[method](self,...) end
+		local server=remote.__ctx.vmRole=="server"
+		local invoke=method:sub(1,6)=="invoke"
+		if method=="fireServer" or method=="invokeServer" then
+			assert(not server,"Server-bound remotes require a client")
+			return route(self,remote.__ctx.vm,remote,true,invoke,...)
+		end
+		assert(server,"Client-bound remotes require the server")
+		if method=="fireAllClients" then
+			for _,client in self.world.clients do route(self,client,remote,false,false,...) end
+		else
+			local player=...
+			for _,client in self.world.clients do
+				if client.serverPlayer==player then return route(self,client,remote,false,invoke,select(2,...)) end
+			end
+			error("Player is not connected")
+		end
+	end
+end
+return Replication

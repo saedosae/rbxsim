@@ -1,0 +1,490 @@
+--!nonstrict
+-- Server: embedded HTTP server (Contract C) exposing a SimWorld to viewer/index.html and scripts.
+--
+--   local handle = Server.start(sim, { port = 0, fps = 30, viewerPath = nil, reboot = function() return newSim end })
+--   handle.port / handle.url / handle.stop() / handle.state
+--
+-- Lune's net.serve cannot bind port 0 (it reports 0 back), so "ephemeral" mode probes random ports from the
+-- dynamic range until a bind succeeds.
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local net = require("@lune/net")
+local process = require("@lune/process")
+local serde = require("@lune/serde")
+local task = require("@lune/task")
+
+local Snapshot = require("./Snapshot")
+
+local Server = {}
+
+local JSON_HEADERS = {
+	["Content-Type"] = "application/json; charset=utf-8",
+	["Access-Control-Allow-Origin"] = "*",
+	["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS",
+	["Access-Control-Allow-Headers"] = "Content-Type",
+	["Cache-Control"] = "no-store",
+}
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+
+local function sourceDir(): string
+	local source = debug.info(1, "s") or ""
+	source = string.gsub(source, "\\", "/")
+	return (string.match(source, "^(.*)/[^/]*$")) or "."
+end
+
+local function defaultViewerPath(): string
+	local env = process.env.RBXSIM_ROOT
+	if env and env ~= "" then
+		return env .. "/viewer/index.html"
+	end
+	return sourceDir() .. "/../../viewer/index.html"
+end
+
+local function json(status: number, value: any)
+	local ok, body = pcall(serde.encode, "json", value)
+	if not ok then
+		status, body = 500, serde.encode("json", { error = "json encode failed: " .. tostring(body) })
+	end
+	return { status = status, headers = JSON_HEADERS, body = body }
+end
+
+local function safe(value: any): any
+	return Snapshot.jsonValue(value, 0)
+end
+
+local function field(obj: any, key: string): any
+	if obj == nil then
+		return nil
+	end
+	local ok, v = pcall(function()
+		return obj[key]
+	end)
+	return if ok then v else nil
+end
+
+local function logsOf(sim: any): { any }
+	local list
+	local fn = field(sim, "getLogs")
+	if type(fn) == "function" then
+		local ok, res = pcall(fn, sim)
+		if ok then
+			list = res
+		end
+	end
+	list = list or field(sim, "logs")
+	return if type(list) == "table" then list else {}
+end
+
+local function remotesOf(sim: any): { any }
+	local list
+	local fn = field(sim, "getRemoteTraffic")
+	if type(fn) == "function" then
+		local ok, res = pcall(fn, sim)
+		if ok then
+			list = res
+		end
+	end
+	list = list or field(sim, "remoteLog")
+	return if type(list) == "table" then list else {}
+end
+
+local function normalizeLog(entry: any): any
+	if type(entry) ~= "table" then
+		return { severity = "print", text = tostring(entry) }
+	end
+	return safe(entry)
+end
+
+local CURSOR_BASE = 1e6
+
+-- Calls an input method on the client object, falling back to sim:method(clientIdx, ...).
+local function clientCall(sim: any, idx: number, name: string, ...): any
+	local client = (sim.clients or {})[idx]
+	if client == nil then
+		error("no such client: client:" .. tostring(idx))
+	end
+	local fn = field(client, name)
+	if type(fn) == "function" then
+		return fn(client, ...)
+	end
+	local simFn = field(sim, name)
+	if type(simFn) == "function" then
+		return simFn(sim, idx, ...)
+	end
+	error("SimWorld does not support input '" .. name .. "'")
+end
+
+---------------------------------------------------------------------------
+-- Server
+---------------------------------------------------------------------------
+
+-- Finds a GuiObject of `class` in a client's PlayerGui by name or (suffix of) full path.
+local function findGui(client: any, key: string, class: string): any
+	local gui = client and field(client, "playerGui")
+	if gui == nil then
+		return nil
+	end
+	local path = string.gsub(string.gsub(key, "/", "."), "^game%.", "")
+	for _, obj in gui:_rawDescendants() do
+		if obj:IsA(class) then
+			local full = obj:GetFullName()
+			if obj.Name == key or full == path or string.sub(full, -#path - 1) == "." .. path then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+-- Wraps expressions as `return <expr>` when that parses; statement chunks run verbatim.
+function Server.prepareEval(code: string): string
+	if pcall(luau.compile, "return " .. code) then
+		return "return " .. code
+	end
+	return code
+end
+function Server.start(sim: any, opts: any?)
+	opts = opts or {}
+	local fps = opts.fps or 30
+	local viewerPath = opts.viewerPath or defaultViewerPath()
+
+	local state = {
+		sim = sim,
+		running = false,
+		speed = 1,
+		fps = fps,
+		view = opts.view or Snapshot.defaultView(sim),
+		stopped = false,
+	}
+	local generation = 0
+
+	local function viewFromQuery(query: any): string
+		local v = query and query.view
+		if type(v) == "string" and v ~= "" then
+			return v
+		end
+		return state.view
+	end
+
+	local function clientIndex(view: string): number?
+		local kind, idx = Snapshot.parseView(view)
+		if kind == "client" then
+			return idx
+		end
+		return nil
+	end
+
+	local function stepSim(dt: number)
+		local ok, err = pcall(function()
+			state.sim:step(dt)
+		end)
+		if not ok then
+			warn("[rbxsim] step error: " .. tostring(err))
+		end
+	end
+
+	local function startLoop()
+		generation += 1
+		local mine = generation
+		task.spawn(function()
+			while state.running and not state.stopped and generation == mine do
+				stepSim((1 / state.fps) * state.speed)
+				task.wait(1 / state.fps)
+			end
+		end)
+	end
+
+	---------------------------------------------------------------- routes
+	local function routeState()
+		local s = state.sim
+		local scheduler = field(s, "scheduler")
+		return json(200, {
+			running = state.running,
+			speed = state.speed,
+			view = state.view,
+			views = Snapshot.listViews(s),
+			simTime = scheduler and field(scheduler, "now") or 0,
+			frame = scheduler and field(scheduler, "frame") or 0,
+			fps = state.fps,
+			playerCount = #(s.clients or {}),
+			errorCount = Snapshot.errorCount(s),
+		})
+	end
+
+	local function routeLogs(query: any)
+		local since = tonumber(query and query.since) or 0
+		local logSince = since % CURSOR_BASE
+		local remoteSince = math.floor(since / CURSOR_BASE)
+		local logs, remotes = logsOf(state.sim), remotesOf(state.sim)
+		local outLogs, outRemotes = {}, {}
+		for i = logSince + 1, #logs do
+			table.insert(outLogs, normalizeLog(logs[i]))
+		end
+		for i = remoteSince + 1, #remotes do
+			table.insert(outRemotes, normalizeLog(remotes[i]))
+		end
+		return json(200, { cursor = #logs + #remotes * CURSOR_BASE, logs = outLogs, remotes = outRemotes })
+	end
+
+	local function routeControl(body: any)
+		local action = body.action
+		local s = state.sim
+		if action == "play" then
+			if not state.running then
+				state.running = true
+				startLoop()
+			end
+		elseif action == "pause" then
+			state.running = false
+			generation += 1
+		elseif action == "step" then
+			if type(body.dt) == "number" then
+				stepSim(body.dt)
+			else
+				for _ = 1, math.clamp(math.floor(tonumber(body.frames) or 1), 1, 600) do
+					stepSim(1 / state.fps)
+				end
+			end
+		elseif action == "speed" then
+			state.speed = math.clamp(tonumber(body.speed) or 1, 0.05, 20)
+		elseif action == "reset" then
+			local wasRunning = state.running
+			state.running = false
+			generation += 1
+			if type(opts.reboot) == "function" then
+				local old = state.sim
+				state.sim = opts.reboot()
+				pcall(function()
+					old:destroy()
+				end)
+			elseif type(field(s, "reset")) == "function" then
+				s:reset()
+			else
+				return json(400, { error = "reset unsupported: no opts.reboot and sim:reset() missing" })
+			end
+			if wasRunning then
+				state.running = true
+				startLoop()
+			end
+		elseif action == "addPlayer" then
+			s:addPlayer(body.name, body.userId)
+		elseif action == "removePlayer" then
+			local idx = tonumber(body.index) or #(s.clients or {})
+			s:removePlayer(idx)
+		elseif action == "setView" then
+			state.view = tostring(body.view or state.view)
+		else
+			return json(400, { error = "unknown control action: " .. tostring(action) })
+		end
+		return json(200, { ok = true, running = state.running, speed = state.speed, view = state.view })
+	end
+
+	local function routeInput(body: any)
+		local view = tostring(body.view or state.view)
+		local idx = clientIndex(view)
+		if idx == nil then
+			return json(400, { error = "input requires a client view, got " .. view })
+		end
+		local kind = body.kind or body.type
+		local s = state.sim
+		local result
+		if kind == "click" then
+			result = clientCall(s, idx, "clickScreen", tonumber(body.x) or 0, tonumber(body.y) or 0)
+		elseif kind == "keyDown" then
+			result = clientCall(s, idx, "keyDown", tostring(body.key))
+		elseif kind == "keyUp" then
+			result = clientCall(s, idx, "keyUp", tostring(body.key))
+		elseif kind == "mouseMove" then
+			result = clientCall(s, idx, "moveMouse", tonumber(body.x) or 0, tonumber(body.y) or 0)
+		elseif kind == "clickGui" then
+			result = clientCall(s, idx, "clickGui", tostring(body.guiPath))
+		elseif kind == "textBox" then
+			local client = (s.clients or {})[idx]
+			local box = findGui(client, tostring(body.guiPath), "TextBox")
+			if box == nil then
+				return json(404, { error = "TextBox not found: " .. tostring(body.guiPath) })
+			end
+			box.Text = tostring(body.text or "")
+			box.FocusLost:Fire(true)
+			result = box.Text
+		else
+			return json(400, { error = "unknown input kind: " .. tostring(kind) })
+		end
+		return json(200, { ok = true, result = safe(result) })
+	end
+
+	local function routeEval(body: any)
+		local view = tostring(body.view or state.view)
+		local code = Server.prepareEval(tostring(body.code or ""))
+		local s = state.sim
+		local before, errorsBefore = #logsOf(s), #(field(s, "errors") or {})
+		local idx = clientIndex(view)
+		local packed, thrown
+		if idx == nil then
+			local ok, res = pcall(function()
+				return table.pack(s:evalServer(code))
+			end)
+			if ok then
+				packed = res
+			else
+				thrown = tostring(res)
+			end
+		else
+			local client = (s.clients or {})[idx]
+			if client == nil then
+				return json(404, { ok = false, error = "no such view: " .. view, logs = {} })
+			end
+			local ok, res = pcall(function()
+				return table.pack(client:eval(code))
+			end)
+			if ok then
+				packed = res
+			else
+				thrown = tostring(res)
+			end
+		end
+		local errors = field(s, "errors") or {}
+		local errorText = thrown
+		if errorText == nil and #errors > errorsBefore then
+			errorText = tostring(errors[#errors].message or errors[#errors])
+		end
+		local parts = {}
+		if packed and errorText == nil then
+			for i = 1, packed.n do
+				table.insert(parts, tostring(packed[i]))
+			end
+		end
+		local logs = {}
+		local all = logsOf(s)
+		for i = before + 1, #all do
+			table.insert(logs, normalizeLog(all[i]))
+		end
+		return json(200, {
+			ok = errorText == nil,
+			result = if #parts > 0 then table.concat(parts, "\t") else nil,
+			error = errorText,
+			logs = logs,
+		})
+	end
+
+	local function handle(request: any)
+		local method, path, query = request.method, request.path, request.query or {}
+		if method == "OPTIONS" then
+			return { status = 204, headers = JSON_HEADERS, body = "" }
+		end
+
+		if path == "/" or path == "/index.html" then
+			local ok, html = pcall(fs.readFile, viewerPath)
+			if not ok then
+				return {
+					status = 503,
+					headers = { ["Content-Type"] = "text/plain; charset=utf-8" },
+					body = "rbxsim viewer unavailable: could not read " .. viewerPath .. "\nREST API is still available under /api/*.",
+				}
+			end
+			return {
+				status = 200,
+				headers = { ["Content-Type"] = "text/html; charset=utf-8", ["Cache-Control"] = "no-store" },
+				body = html,
+			}
+		end
+
+		local s = state.sim
+		if method == "GET" then
+			if path == "/api/state" then
+				return routeState()
+			elseif path == "/api/snapshot" then
+				return json(200, Snapshot.capture(s, viewFromQuery(query)))
+			elseif path == "/api/tree" then
+				return json(200, Snapshot.serializeTree(s, viewFromQuery(query), query.root, tonumber(query.depth)))
+			elseif path == "/api/inspect" then
+				return json(200, Snapshot.inspectInstance(s, viewFromQuery(query), tostring(query.id or "")))
+			elseif path == "/api/logs" then
+				return routeLogs(query)
+			elseif path == "/api/audit" then
+				local idx = clientIndex(viewFromQuery(query))
+				if idx == nil then
+					return json(200, {})
+				end
+				return json(200, safe(s:auditUI(idx)) or {})
+			end
+		elseif method == "POST" then
+			local body = {}
+			if request.body and #request.body > 0 then
+				local ok, decoded = pcall(serde.decode, "json", request.body)
+				if not ok or type(decoded) ~= "table" then
+					return json(400, { error = "invalid JSON body" })
+				end
+				body = decoded
+			end
+			if path == "/api/control" then
+				return routeControl(body)
+			elseif path == "/api/input" then
+				return routeInput(body)
+			elseif path == "/api/eval" then
+				return routeEval(body)
+			end
+		end
+		return json(404, { error = "not found: " .. tostring(method) .. " " .. tostring(path) })
+	end
+
+	local function guarded(request: any)
+		local ok, res = pcall(handle, request)
+		if ok then
+			return res
+		end
+		return json(500, { error = tostring(res) })
+	end
+
+	---------------------------------------------------------------- bind
+	local requested = opts.port or 0
+	local serveHandle, port
+	if requested ~= 0 then
+		serveHandle = net.serve(requested, guarded)
+		port = requested
+	else
+		local lastErr
+		for _ = 1, 64 do
+			local candidate = math.random(49152, 65000)
+			local ok, res = pcall(net.serve, candidate, guarded)
+			if ok then
+				serveHandle, port = res, candidate
+				break
+			end
+			lastErr = res
+		end
+		if serveHandle == nil then
+			error("rbxsim server could not bind an ephemeral port: " .. tostring(lastErr))
+		end
+	end
+
+	local url = string.format("http://127.0.0.1:%d", port)
+	print("[rbxsim] viewer listening at " .. url)
+
+	local result = { port = port, url = url, state = state }
+	function result.play()
+		if not state.running then
+			state.running = true
+			startLoop()
+		end
+	end
+	function result.pause()
+		state.running = false
+		generation += 1
+	end
+	function result.stop()
+		if state.stopped then
+			return
+		end
+		state.stopped = true
+		state.running = false
+		generation += 1
+		serveHandle.stop()
+	end
+	return result
+end
+
+return Server

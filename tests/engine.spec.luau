@@ -1,0 +1,632 @@
+--!nonstrict
+local fs = require("@lune/fs")
+local process = require("@lune/process")
+local roblox = require("@lune/roblox")
+
+local Datatypes = require("../src/core/Datatypes")
+local Instance = require("../src/core/Instance")
+local Physics = require("../src/engine/Physics")
+local Scheduler = require("../src/core/Scheduler")
+local SimWorld = require("../src/engine/SimWorld")
+local TweenEngine = require("../src/engine/TweenEngine")
+
+local Vector3, Color3 = Datatypes.Vector3, roblox.Color3
+local CFrame = Datatypes.CFrame
+local Enum = Datatypes.Enum
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+
+local function makeEnv()
+	local physics = Physics.new()
+	local ctx = { scheduler = Scheduler.new(), profiler = {}, physicsProvider = physics, vmId = "engine-test" }
+	local ws = Instance.new("Workspace", ctx)
+	ctx.workspace = ws
+	return ctx, ws, physics
+end
+
+local function part(ctx, ws, name, pos, size, anchored)
+	local p = Instance.new("Part", ctx)
+	p.Name = name
+	p.Size = size or Vector3.new(2, 2, 2)
+	p.Position = pos or Vector3.zero
+	p.Anchored = if anchored == nil then true else anchored
+	p.Parent = ws
+	return p
+end
+
+local function names(list)
+	local out = {}
+	for _, p in list do
+		table.insert(out, p.Name)
+	end
+	table.sort(out)
+	return out
+end
+
+local function tempDir(label: string): string
+	local base = string.gsub(process.env.TEMP or process.env.TMP or ".", "\\", "/")
+	return string.format("%s/rbxsim_%s_%d_%d", base, label, os.time(), math.random(1, 1e6))
+end
+
+local function writeFiles(root: string, files: { [string]: string })
+	for rel, content in files do
+		local full = root .. "/" .. rel
+		local dir = string.match(full, "^(.*)/[^/]+$")
+		fs.writeDir(dir)
+		fs.writeFile(full, content)
+	end
+end
+
+local ROJO_PROJECT = [[{
+  "name": "EngineSpec",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": { "$className": "ServerScriptService", "$path": "src/server" },
+    "ReplicatedStorage": { "$className": "ReplicatedStorage", "$path": "src/shared" },
+    "Workspace": {
+      "$className": "Workspace",
+      "Beacon": { "$className": "Part", "$properties": { "Anchored": true }, "$attributes": { "Kind": "static" } }
+    }
+  }
+}]]
+
+local function withProject(files: { [string]: string }, fn: (string) -> ())
+	local root = tempDir("proj")
+	writeFiles(root, files)
+	local ok, err = pcall(fn, root)
+	pcall(fs.removeDir, root)
+	if not ok then
+		error(err, 0)
+	end
+end
+
+local ALL_SERVICES = {
+	"Workspace", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack",
+	"StarterPlayer", "Lighting", "SoundService", "RunService", "Players", "CollectionService", "TweenService",
+	"UserInputService", "ContextActionService", "GuiService", "Debris", "PhysicsService", "HttpService",
+	"TextService", "DataStoreService", "MemoryStoreService", "MarketplaceService", "TeleportService",
+	"AssetService", "InsertService", "ContentProvider", "GroupService", "PolicyService", "BadgeService",
+	"AnalyticsService", "UserService", "Stats", "ScriptContext",
+}
+
+return function(t)
+	-----------------------------------------------------------------------
+	-- Physics: queries
+	-----------------------------------------------------------------------
+	t.test("Physics raycast: block hit position, normal and distance", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local hit = physics:raycast(ws, Vector3.new(0, 10, 0), Vector3.new(0, -20, 0))
+		t.ok(hit ~= nil, "ray should hit the floor")
+		t.eq(hit.Instance.Name, "Floor")
+		t.vec(hit.Position, 0, 0, 0)
+		t.vec(hit.Normal, 0, 1, 0)
+		t.near(hit.Distance, 10, 1e-3)
+		t.eq(physics:raycast(ws, Vector3.new(0, 10, 0), Vector3.new(0, 20, 0)), nil, "ray pointing away misses")
+		t.eq(physics:raycast(ws, Vector3.new(200, 10, 0), Vector3.new(0, -20, 0)), nil, "ray beside the floor misses")
+	end)
+
+	t.test("Physics raycast: rotated OBB uses the oriented faces", function()
+		local ctx, ws, physics = makeEnv()
+		local box = part(ctx, ws, "Rot", Vector3.zero, Vector3.new(4, 4, 4))
+		box.CFrame = CFrame.Angles(0, math.rad(45), 0)
+		-- head-on at a corner: reaches half the face diagonal 2*sqrt(2)
+		local corner = physics:raycast(ws, Vector3.new(-10, 0, 0), Vector3.new(20, 0, 0))
+		t.ok(corner ~= nil)
+		t.near(corner.Distance, 10 - 2 * math.sqrt(2), 1e-2)
+		-- off-centre ray enters through a slanted face
+		local hit = physics:raycast(ws, Vector3.new(-10, 0, 1), Vector3.new(20, 0, 0))
+		t.ok(hit ~= nil)
+		local localPos = box.CFrame:PointToObjectSpace(hit.Position)
+		t.near(math.abs(localPos.X), 2, 1e-2, "hit lies on a local X face")
+		t.vec(hit.Normal, -math.sqrt(0.5), 0, math.sqrt(0.5), 1e-2)
+		-- an axis-aligned AABB test would have hit at x=-2; the true hit is further in
+		t.ok(hit.Position.X > -2 + 0.1, "not an AABB hit")
+	end)
+
+	t.test("Physics raycast: ball and cylinder shapes", function()
+		local ctx, ws, physics = makeEnv()
+		local ball = part(ctx, ws, "Ball", Vector3.zero, Vector3.new(4, 4, 4))
+		ball.Shape = roblox.Enum.PartType.Ball
+		local hit = physics:raycast(ws, Vector3.new(-10, 0, 0), Vector3.new(20, 0, 0))
+		t.vec(hit.Position, -2, 0, 0, 1e-3)
+		t.vec(hit.Normal, -1, 0, 0, 1e-3)
+		-- a corner-grazing ray hits the AABB but misses the sphere
+		t.eq(physics:raycast(ws, Vector3.new(-10, 1.9, 1.9), Vector3.new(20, 0, 0)), nil, "sphere misses AABB corner")
+		ball:Destroy()
+
+		local cyl = part(ctx, ws, "Cyl", Vector3.zero, Vector3.new(4, 4, 4))
+		cyl.Shape = roblox.Enum.PartType.Cylinder
+		local top = physics:raycast(ws, Vector3.new(0, 10, 0), Vector3.new(0, -20, 0))
+		t.vec(top.Position, 0, 2, 0, 1e-3)
+		t.vec(top.Normal, 0, 1, 0, 1e-3)
+		local cap = physics:raycast(ws, Vector3.new(-10, 0, 0), Vector3.new(20, 0, 0))
+		t.vec(cap.Position, -2, 0, 0, 1e-3)
+		t.vec(cap.Normal, -1, 0, 0, 1e-3)
+		local graze = physics:raycast(ws, Vector3.new(0, 10, 1.9), Vector3.new(0, -20, 0))
+		t.near(graze.Position.Y, math.sqrt(4 - 1.9 * 1.9), 1e-3, "height follows the circular profile")
+		t.eq(physics:raycast(ws, Vector3.new(0, 10, 2.5), Vector3.new(0, -20, 0)), nil)
+	end)
+
+	t.test("Physics raycast: filters, CanQuery and collision groups", function()
+		local ctx, ws, physics = makeEnv()
+		local upper = part(ctx, ws, "Upper", Vector3.new(0, 5, 0))
+		local lower = part(ctx, ws, "Lower", Vector3.new(0, 0, 0))
+		local origin, dir = Vector3.new(0, 20, 0), Vector3.new(0, -40, 0)
+		t.eq(physics:raycast(ws, origin, dir).Instance, upper)
+		local exclude = Datatypes.RaycastParams.new()
+		exclude.FilterDescendantsInstances = { upper }
+		t.eq(physics:raycast(ws, origin, dir, exclude).Instance, lower)
+		local include = Datatypes.RaycastParams.new()
+		include.FilterType = roblox.Enum.RaycastFilterType.Include
+		include.FilterDescendantsInstances = { lower }
+		t.eq(physics:raycast(ws, origin, dir, include).Instance, lower)
+		upper.CanQuery = false
+		t.eq(physics:raycast(ws, origin, dir).Instance, lower, "CanQuery=false is invisible to queries")
+		upper.CanQuery = true
+		upper.CanCollide = false
+		local respect = Datatypes.RaycastParams.new()
+		respect.RespectCanCollide = true
+		t.eq(physics:raycast(ws, origin, dir, respect).Instance, lower, "RespectCanCollide skips non-colliding parts")
+
+		physics:registerCollisionGroup("Ghosts")
+		physics:collisionGroupSetCollidable("Ghosts", "Default", false)
+		upper.CanCollide = true
+		upper.CollisionGroup = "Ghosts"
+		local ghostParams = Datatypes.RaycastParams.new()
+		ghostParams.CollisionGroup = "Default"
+		t.eq(physics:raycast(ws, origin, dir, ghostParams).Instance, lower, "non-collidable group is skipped")
+		ghostParams.CollisionGroup = "Ghosts"
+		t.eq(physics:raycast(ws, origin, dir, ghostParams).Instance, upper, "same group still collides")
+	end)
+
+	t.test("GetPartBoundsInBox / InRadius / GetPartsInPart", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "A", Vector3.new(0, 0, 0))
+		part(ctx, ws, "B", Vector3.new(10, 0, 0))
+		part(ctx, ws, "C", Vector3.new(20, 0, 0))
+		t.eq(names(physics:getPartBoundsInBox(ws, CFrame.new(0, 0, 0), Vector3.new(4, 4, 4))), { "A" })
+		t.eq(names(physics:getPartBoundsInBox(ws, CFrame.new(10, 0, 0), Vector3.new(24, 4, 4))), { "A", "B", "C" })
+		t.eq(#physics:getPartBoundsInBox(ws, CFrame.new(0, 50, 0), Vector3.new(4, 4, 4)), 0)
+		t.eq(names(physics:getPartBoundsInRadius(ws, Vector3.zero, 5)), { "A" })
+		t.eq(names(physics:getPartBoundsInRadius(ws, Vector3.zero, 11)), { "A", "B" })
+		local limited = Datatypes.OverlapParams.new()
+		limited.MaxParts = 1
+		t.eq(#physics:getPartBoundsInRadius(ws, Vector3.zero, 100, limited), 1)
+		local probe = part(ctx, ws, "Probe", Vector3.new(10, 0, 0), Vector3.new(3, 3, 3))
+		t.eq(names(physics:getPartsInPart(ws, probe)), { "B" }, "probe excludes itself")
+		local excluding = Datatypes.OverlapParams.new()
+		excluding.FilterDescendantsInstances = { ws:FindFirstChild("B") }
+		t.eq(#physics:getPartsInPart(ws, probe, excluding), 0)
+		-- the Instance-level API routes through the same provider
+		t.eq(names(ws:GetPartBoundsInRadius(Vector3.zero, 5)), { "A" })
+	end)
+
+	t.test("Collision group registry", function()
+		local _, _, physics = makeEnv()
+		t.ok(physics:isCollisionGroupRegistered("Default"))
+		physics:registerCollisionGroup("Players")
+		physics:registerCollisionGroup("Enemies")
+		t.ok(physics:collisionGroupsAreCollidable("Players", "Enemies"), "collidable by default")
+		physics:collisionGroupSetCollidable("Players", "Enemies", false)
+		t.ok(not physics:collisionGroupsAreCollidable("Players", "Enemies"))
+		t.ok(not physics:collisionGroupsAreCollidable("Enemies", "Players"), "symmetric")
+		t.ok(physics:collisionGroupsAreCollidable("Players", "Default"))
+		local groups = {}
+		for _, g in physics:getRegisteredCollisionGroups() do
+			groups[g.name] = true
+		end
+		t.ok(groups.Default and groups.Players and groups.Enemies)
+		physics:unregisterCollisionGroup("Enemies")
+		t.ok(not physics:isCollisionGroupRegistered("Enemies"))
+		t.throws(function()
+			physics:registerCollisionGroup("")
+		end)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Physics: simulation
+	-----------------------------------------------------------------------
+	t.test("Gravity pulls unanchored parts onto the floor and stops there", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local ball = part(ctx, ws, "Falling", Vector3.new(0, 10, 0), Vector3.new(2, 2, 2), false)
+		physics:step(ws, 1 / 60)
+		t.ok(ball.Position.Y < 10, "moved downwards on the first step")
+		for _ = 1, 119 do
+			physics:step(ws, 1 / 60)
+		end
+		t.ok(ball.Position.Y >= 0.99 and ball.Position.Y <= 1.06, "rests on the floor, got " .. ball.Position.Y)
+		t.ok(ball.AssemblyLinearVelocity.Y <= 1e-3, "no residual downward velocity")
+		local rest = ball.Position.Y
+		for _ = 1, 30 do
+			physics:step(ws, 1 / 60)
+		end
+		t.near(ball.Position.Y, rest, 1e-3, "stays at rest")
+		-- anchored parts never move
+		local anchored = part(ctx, ws, "Anchored", Vector3.new(30, 10, 0))
+		physics:step(ws, 1 / 60)
+		t.near(anchored.Position.Y, 10, 1e-6)
+	end)
+
+	t.test("WeldConstraint keeps relative offset while falling", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local a = part(ctx, ws, "A", Vector3.new(0, 10, 0), Vector3.new(2, 2, 2), false)
+		local b = part(ctx, ws, "B", Vector3.new(0, 13, 0), Vector3.new(2, 2, 2), false)
+		local weld = Instance.new("WeldConstraint", ctx)
+		weld.Part0, weld.Part1 = a, b
+		weld.Parent = a
+		for _ = 1, 150 do
+			physics:step(ws, 1 / 60)
+			t.near((b.Position - a.Position).Magnitude, 3, 1e-2, "weld offset every frame")
+		end
+		t.near(a.Position.Y, 1, 0.07)
+		t.near(b.Position.Y, 4, 0.07)
+	end)
+
+	t.test("Motor6D drives Part1 from Part0 with C0 / Transform / C1", function()
+		local ctx, ws, physics = makeEnv()
+		local root = part(ctx, ws, "Root", Vector3.zero)
+		local arm = part(ctx, ws, "Arm", Vector3.new(0, 50, 0), Vector3.new(1, 2, 1), false)
+		local motor = Instance.new("Motor6D", ctx)
+		motor.Part0, motor.Part1 = root, arm
+		motor.C0 = CFrame.new(0, 2, 0)
+		motor.Parent = root
+		physics:step(ws, 1 / 60)
+		t.vec(arm.Position, 0, 2, 0)
+		motor.Transform = CFrame.Angles(0, math.rad(90), 0)
+		physics:step(ws, 1 / 60)
+		t.vec(arm.CFrame.LookVector, -1, 0, 0, 1e-3)
+		root.Position = Vector3.new(5, 0, 0)
+		physics:step(ws, 1 / 60)
+		t.vec(arm.Position, 5, 2, 0)
+	end)
+
+	-----------------------------------------------------------------------
+	-- TweenService
+	-----------------------------------------------------------------------
+	t.test("Easing styles: endpoints, midpoints and directions", function()
+		local ease = TweenEngine.ease
+		for _, style in { "Linear", "Sine", "Quad", "Cubic", "Quart", "Quint", "Exponential", "Circular", "Back", "Elastic", "Bounce" } do
+			for _, dir in { "In", "Out", "InOut" } do
+				t.near(ease(style, dir, 0), 0, 1e-6, style .. dir .. " at 0")
+				t.near(ease(style, dir, 1), 1, 1e-6, style .. dir .. " at 1")
+			end
+		end
+		t.near(ease("Linear", "In", 0.3), 0.3)
+		t.near(ease("Quad", "In", 0.5), 0.25)
+		t.near(ease("Quad", "Out", 0.5), 0.75)
+		t.near(ease("Quad", "InOut", 0.5), 0.5)
+		t.near(ease("Cubic", "In", 0.5), 0.125)
+		t.near(ease("Sine", "InOut", 0.5), 0.5)
+		t.ok(ease("Back", "In", 0.2) < 0, "Back undershoots")
+		t.ok(ease("Back", "Out", 0.8) > 1, "Back overshoots")
+		t.near(ease("Bounce", "Out", 0.5), 0.765625, 1e-6)
+		t.near(ease("Quad", "Out", 2), 1, 1e-6, "clamped above 1")
+		t.near(ease("Quad", "Out", -1), 0, 1e-6, "clamped below 0")
+	end)
+
+	local function tweenEnv()
+		local ctx, ws = makeEnv()
+		local engine = TweenEngine.new(ctx.scheduler)
+		local p = part(ctx, ws, "Mover", Vector3.zero)
+		return engine, p, ctx
+	end
+
+	t.test("Tween interpolates, completes and fires Completed", function()
+		local engine, p = tweenEnv()
+		local info = Datatypes.TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In)
+		local tween = engine:create(p, info, { Position = Vector3.new(10, 0, 0), Transparency = 0.5 })
+		t.eq(tween.PlaybackState.Name, "Begin")
+		local completedWith
+		tween.Completed:Connect(function(state)
+			completedWith = state
+		end)
+		tween:Play()
+		engine:step(0.5)
+		t.near(p.Position.X, 5, 1e-6)
+		t.near(p.Transparency, 0.25, 1e-6)
+		t.eq(tween.PlaybackState.Name, "Playing")
+		engine:step(0.5)
+		t.near(p.Position.X, 10, 1e-6)
+		t.eq(tween.PlaybackState.Name, "Completed")
+		t.eq(completedWith.Name, "Completed")
+		t.eq(engine:activeCount(), 0)
+		-- easing style is honoured: Quad Out is ahead of linear at the midpoint
+		local quad = engine:create(p, Datatypes.TweenInfo.new(1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = Vector3.new(0, 0, 0) })
+		quad:Play()
+		engine:step(0.5)
+		t.near(p.Position.X, 10 - 7.5, 1e-6, "quad out midpoint")
+		t.throws(function()
+			engine:create(p, info, { Position = 5 })
+		end, "type mismatch")
+	end)
+
+	t.test("Tween repeat + reverse follows the mirrored curve", function()
+		local engine, p = tweenEnv()
+		local info = Datatypes.TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 1, true)
+		local tween = engine:create(p, info, { Position = Vector3.new(10, 0, 0) })
+		tween:Play()
+		local expected = { { 0.5, 5 }, { 0.5, 10 }, { 0.5, 5 }, { 0.5, 0 }, { 0.5, 5 }, { 0.5, 10 }, { 0.5, 5 } }
+		for i, step in expected do
+			engine:step(step[1])
+			t.near(p.Position.X, step[2], 1e-6, "step " .. i)
+			t.eq(tween.PlaybackState.Name, "Playing", "still playing at step " .. i)
+		end
+		engine:step(0.5) -- t = 4.0: both cycles complete, reverses ends back at the start
+		t.eq(tween.PlaybackState.Name, "Completed")
+		t.near(p.Position.X, 0, 1e-6)
+	end)
+
+	t.test("Tween delay, pause/resume, cancel and property ownership", function()
+		local engine, p = tweenEnv()
+		local delayed = engine:create(p, Datatypes.TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 0, false, 1), { Position = Vector3.new(10, 0, 0) })
+		delayed:Play()
+		engine:step(0.5)
+		t.eq(delayed.PlaybackState.Name, "Delayed")
+		t.near(p.Position.X, 0, 1e-9, "no movement during delay")
+		engine:step(1.0)
+		t.near(p.Position.X, 5, 1e-6)
+		delayed:Pause()
+		engine:step(1)
+		t.near(p.Position.X, 5, 1e-6, "paused tween does not advance")
+		delayed:Play()
+		engine:step(0.5)
+		t.near(p.Position.X, 10, 1e-6)
+		t.eq(delayed.PlaybackState.Name, "Completed")
+
+		local first = engine:create(p, Datatypes.TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In), { Position = Vector3.new(20, 0, 0) })
+		local cancelState
+		first.Completed:Connect(function(state)
+			cancelState = state
+		end)
+		first:Play()
+		engine:step(0.5)
+		local mid = p.Position.X
+		first:Cancel()
+		t.eq(first.PlaybackState.Name, "Cancelled")
+		t.eq(cancelState.Name, "Cancelled")
+		engine:step(1)
+		t.near(p.Position.X, mid, 1e-9, "cancelled tween leaves the property where it was")
+
+		local a = engine:create(p, Datatypes.TweenInfo.new(1), { Position = Vector3.new(1, 0, 0) })
+		local b = engine:create(p, Datatypes.TweenInfo.new(1), { Position = Vector3.new(-1, 0, 0) })
+		a:Play()
+		b:Play()
+		t.eq(a.PlaybackState.Name, "Cancelled", "a newer tween takes over the property")
+		t.eq(b.PlaybackState.Name, "Playing")
+	end)
+
+	-----------------------------------------------------------------------
+	-- ProjectLoader
+	-----------------------------------------------------------------------
+	t.test("ProjectLoader builds the Rojo tree, scripts, properties and attributes", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/server/Main.server.luau"] = 'workspace:SetAttribute("Ran", true)',
+			["src/shared/Util.luau"] = "return { answer = 42 }",
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 0 })
+			sim:step(1 / 30)
+			local game = sim.server.game
+			t.eq(sim.projectName ~= nil, true)
+			local main = game.ServerScriptService:FindFirstChild("Main")
+			t.ok(main ~= nil and main.ClassName == "Script", "Main.server.luau becomes a Script")
+			local util = game.ReplicatedStorage:FindFirstChild("Util")
+			t.ok(util ~= nil and util.ClassName == "ModuleScript", "plain .luau becomes a ModuleScript")
+			local beacon = game.Workspace:FindFirstChild("Beacon")
+			t.ok(beacon ~= nil and beacon.Anchored == true, "$properties applied")
+			t.eq(beacon:GetAttribute("Kind"), "static", "$attributes applied")
+			t.eq(game.Workspace:GetAttribute("Ran"), true, "server script executed")
+			t.eq(sim.server.game.Workspace.CurrentCamera.ClassName, "Camera")
+			t.eq(sim:evalServer("return require(game.ReplicatedStorage.Util).answer"), 42)
+			t.eq(#sim:getErrors(), 0)
+			sim:destroy()
+		end)
+	end)
+
+	t.test("--overlay patches scripts virtually; the project on disk is never modified", function()
+		local original = 'workspace:SetAttribute("Marker", "original")'
+		local files = {
+			["default.project.json"] = ROJO_PROJECT,
+			["src/server/Main.server.luau"] = original,
+			["src/shared/Placeholder.luau"] = "return {}",
+		}
+		withProject(files, function(root)
+			local overlay = tempDir("overlay")
+			writeFiles(overlay, {
+				["src/server/Main.server.luau"] = 'workspace:SetAttribute("Marker", "patched")',
+				["src/server/Extra.server.luau"] = 'workspace:SetAttribute("Extra", "added")',
+			})
+			local ok, err = pcall(function()
+				local plain = SimWorld.boot(root, { players = 0 })
+				t.eq(plain.server.game.Workspace:GetAttribute("Marker"), "original")
+				t.eq(plain.server.game.Workspace:GetAttribute("Extra"), nil)
+				plain:destroy()
+
+				local patched = SimWorld.boot(root, { players = 0, overlays = { overlay } })
+				patched:step(1 / 30)
+				t.eq(patched.server.game.Workspace:GetAttribute("Marker"), "patched", "simulation runs the overlay code")
+				t.eq(patched.server.game.Workspace:GetAttribute("Extra"), "added", "overlay can add new scripts")
+				-- on disk nothing changed while the patched simulation is alive
+				t.eq(fs.readFile(root .. "/src/server/Main.server.luau"), original)
+				t.ok(not fs.isFile(root .. "/src/server/Extra.server.luau"), "overlay files are not copied into the project")
+				patched:destroy()
+			end)
+			pcall(fs.removeDir, overlay)
+			t.ok(not fs.isDir(overlay), "overlay temp folder removed")
+			if not ok then
+				error(err, 0)
+			end
+		end)
+	end)
+
+	t.test("ProjectLoader reports a missing project clearly", function()
+		t.throws(function()
+			SimWorld.boot(tempDir("missing"), { players = 0 })
+		end, "Missing project")
+	end)
+
+	-----------------------------------------------------------------------
+	-- Services
+	-----------------------------------------------------------------------
+	local function bootEmpty(opts)
+		local root = tempDir("svc")
+		writeFiles(root, { ["default.project.json"] = '{"name":"Svc","tree":{"$className":"DataModel"}}' })
+		opts = opts or {}
+		opts.players = opts.players or 0
+		local sim = SimWorld.boot(root, opts)
+		return sim, function()
+			sim:destroy()
+			pcall(fs.removeDir, root)
+		end
+	end
+
+	t.test("All 34 supported services resolve on server and client", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local ok, err = pcall(function()
+			t.ok(#ALL_SERVICES >= 31)
+			for _, name in ALL_SERVICES do
+				local server = sim.server.game:GetService(name)
+				t.ok(server ~= nil, name .. " missing on server")
+				t.eq(server.ClassName, name)
+				t.ok(sim.clients[1].game:GetService(name) ~= nil, name .. " missing on client")
+			end
+			t.throws(function()
+				sim.server.game:GetService("NotARealService")
+			end, "Unknown service")
+		end)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("Service behaviour: HttpService, CollectionService, Debris, TweenService", function()
+		local sim, cleanup = bootEmpty()
+		local ok, err = pcall(function()
+			local code = [[
+				local http = game:GetService("HttpService")
+				local decoded = http:JSONDecode(http:JSONEncode({ n = 3, s = "x" }))
+				local cs = game:GetService("CollectionService")
+				local p = Instance.new("Part", workspace)
+				cs:AddTag(p, "Mark")
+				local tagged = #cs:GetTagged("Mark")
+				local d = Instance.new("Part", workspace)
+				game:GetService("Debris"):AddItem(d, 1)
+				local tw = game:GetService("TweenService"):Create(p, TweenInfo.new(0.5), { Transparency = 1 })
+				tw:Play()
+				return decoded.n, decoded.s, tagged, #http:GenerateGUID(false), typeof(tw)
+			]]
+			local n, s, tagged, guidLen = sim:evalServer(code)
+			t.eq(n, 3)
+			t.eq(s, "x")
+			t.eq(tagged, 1)
+			t.eq(guidLen, 36)
+			sim:advance(1.2, 30)
+			local ws = sim.server.workspace
+			t.eq(#ws:GetChildren(), 3, "Camera + Terrain + tagged part remain, debris item is gone")
+			local tagPart = ws:FindFirstChildOfClass("Part")
+			t.near(tagPart.Transparency, 1, 1e-6, "TweenService ran through SimWorld:step")
+			t.eq(#sim:getErrors(), 0)
+		end)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("DataStoreService works and supports fault injection", function()
+		local sim, cleanup = bootEmpty()
+		local ok, err = pcall(function()
+			t.eq(
+				sim:evalServer([[
+					local ds = game:GetService("DataStoreService"):GetDataStore("PlayerData")
+					ds:SetAsync("u1", { coins = 5 })
+					return ds:GetAsync("u1").coins
+				]]),
+				5
+			)
+			sim:setDataStoreFault("PlayerData", "503: request throttled")
+			local good, message = sim:evalServer([[
+				local ds = game:GetService("DataStoreService"):GetDataStore("PlayerData")
+				return pcall(function() return ds:GetAsync("u1") end)
+			]])
+			t.eq(good, false, "faulted store raises")
+			t.contains(tostring(message), "throttled")
+			-- other stores are unaffected
+			t.eq(
+				sim:evalServer([[
+					local other = game:GetService("DataStoreService"):GetDataStore("Settings")
+					other:SetAsync("k", "v")
+					return other:GetAsync("k")
+				]]),
+				"v"
+			)
+			sim:setDataStoreFault("PlayerData", nil)
+			t.eq(sim:evalServer([[return game:GetService("DataStoreService"):GetDataStore("PlayerData"):GetAsync("u1").coins]]), 5, "fault cleared")
+		end)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("AssetService 403 fault injection is raised and recorded in assetLog", function()
+		local sim, cleanup = bootEmpty({ failAssets = { "rbxassetid://666" } })
+		local ok, err = pcall(function()
+			local good, message = sim:evalServer([[
+				local svc = game:GetService("AssetService")
+				return pcall(function() return svc:CreateMeshPartAsync("rbxassetid://666") end)
+			]])
+			t.eq(good, false)
+			t.contains(tostring(message), "AssetDelivery403InvalidPermission")
+			local fine = sim:evalServer([[
+				return pcall(function() return game:GetService("AssetService"):CreateMeshPartAsync("rbxassetid://1") end)
+			]])
+			t.eq(fine, true, "unlisted assets load")
+			sim:setAssetFault("777", "creator blocked")
+			local insertOk, insertErr = sim:evalServer([[
+				return pcall(function() return game:GetService("InsertService"):LoadAsset(777) end)
+			]])
+			t.eq(insertOk, false)
+			t.contains(tostring(insertErr), "creator blocked")
+
+			local log = sim:getAssetLog()
+			t.eq(#log, 3)
+			t.eq(log[1].api, "CreateMeshPartAsync")
+			t.eq(log[1].ok, false)
+			t.contains(log[1].error, "AssetDelivery403InvalidPermission")
+			t.eq(log[2].ok, true)
+			t.eq(log[3].api, "LoadAsset")
+			t.eq(sim:getProfile().assetCalls, 3)
+		end)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("Assigning a failing rbxassetid property surfaces the 403", function()
+		local sim, cleanup = bootEmpty({ failAssets = { "424242" } })
+		local ok, err = pcall(function()
+			local good, message = sim:evalServer([[
+				local s = Instance.new("Sound")
+				return pcall(function() s.SoundId = "rbxassetid://424242" end)
+			]])
+			t.eq(good, false)
+			t.contains(tostring(message), "AssetDelivery403InvalidPermission")
+			local entry = sim:getAssetLog()[1]
+			t.eq(entry.api, "Sound.SoundId")
+			t.eq(entry.ok, false)
+			t.eq(entry.assetId, "rbxassetid://424242")
+		end)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+end

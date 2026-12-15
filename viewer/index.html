@@ -1,0 +1,1247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>rbxsim — Live Inspector &amp; Player</title>
+<style>
+  :root {
+    --bg: #1b1e23;
+    --bg2: #22262c;
+    --panel: #2a2f36;
+    --panel2: #323840;
+    --border: #3a414a;
+    --text: #d7dde3;
+    --muted: #8b96a1;
+    --accent: #3b82f6;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --red: #f87171;
+    --cyan: #22d3ee;
+    --orange: #fb923c;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.45 "Segoe UI", Arial, sans-serif;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  button, select, input {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 8px;
+    cursor: pointer;
+  }
+  button:hover { background: #3b434d; }
+  button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  select, input { background: var(--panel); }
+  input[type=text] { width: 100%; }
+
+  /* ---------- toolbar ---------- */
+  #toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  #toolbar .brand { font-weight: 700; letter-spacing: .3px; margin-right: 4px; color: #fff; }
+  #toolbar .sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
+  #toolbar .stat { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #toolbar .stat b { color: var(--text); font-weight: 600; }
+  #errorBadge { background: var(--red); color: #fff; border-radius: 10px; padding: 0 7px; font-weight: 700; }
+  #errorBadge.zero { background: #33403a; color: var(--green); }
+
+  /* ---------- main split ---------- */
+  #main { flex: 1 1 auto; display: flex; min-height: 0; }
+  #viewportWrap {
+    flex: 1 1 auto;
+    position: relative;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+  }
+  canvas#view { display: block; max-width: 100%; max-height: 100%; background: #0b0d10; }
+  #rightDock {
+    width: 330px;
+    flex: 0 0 330px;
+    background: var(--bg2);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  #rightDock .dock-head {
+    padding: 6px 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    letter-spacing: .4px;
+    text-transform: uppercase;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  #explorer { flex: 1 1 50%; overflow: auto; border-bottom: 1px solid var(--border); }
+  #props { flex: 1 1 50%; overflow: auto; }
+
+  /* ---------- bottom dock ---------- */
+  #bottomDock {
+    height: 230px;
+    flex: 0 0 230px;
+    background: var(--bg2);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  #dockTabs { display: flex; gap: 0; background: var(--panel); border-bottom: 1px solid var(--border); }
+  #dockTabs button {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 7px 14px;
+    color: var(--muted);
+    border-right: 1px solid var(--border);
+  }
+  #dockTabs button.active { background: var(--bg2); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
+  .pane { display: none; flex: 1 1 auto; min-height: 0; overflow: auto; }
+  .pane.active { display: flex; flex-direction: column; }
+
+  /* ---------- console ---------- */
+  #consoleLog { flex: 1 1 auto; overflow: auto; padding: 6px 10px; font-family: Consolas, monospace; font-size: 12px; }
+  #consoleLog .line { white-space: pre-wrap; word-break: break-word; }
+  #consoleLog .print { color: #cbd5e1; }
+  #consoleLog .warn { color: var(--yellow); }
+  #consoleLog .error { color: var(--red); }
+  #consoleLog .info { color: var(--cyan); }
+  #consoleLog .result { color: var(--green); }
+  #evalBar { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--panel); }
+
+  /* ---------- tables ---------- */
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { border-bottom: 1px solid var(--border); padding: 3px 8px; text-align: left; vertical-align: top; }
+  th { color: var(--muted); position: sticky; top: 0; background: var(--panel); font-weight: 600; }
+  td.mono, .mono { font-family: Consolas, monospace; }
+  .dim { color: var(--muted); }
+
+  /* ---------- tree ---------- */
+  .tree { padding: 4px 0; user-select: none; }
+  .tnode { white-space: nowrap; cursor: pointer; padding: 1px 4px; }
+  .tnode:hover { background: #343b44; }
+  .tnode.selected { background: var(--accent); color: #fff; }
+  .twist { display: inline-block; width: 12px; color: var(--muted); }
+  .ticon { color: var(--muted); margin-right: 3px; }
+  .tname { }
+  .tnode .classname { color: var(--muted); font-size: 11px; margin-left: 5px; }
+  .children { margin-left: 14px; border-left: 1px solid var(--border); }
+
+  /* ---------- props ---------- */
+  #props table td:first-child { color: var(--muted); width: 120px; }
+  .pill { border-radius: 3px; padding: 1px 6px; font-size: 11px; margin-left: 4px; }
+  .pill.tag { background: #243b2e; color: var(--green); }
+  .pill.attr { background: #2a2f45; color: #a5b4fc; }
+
+  /* ---------- audit ---------- */
+  .audit-item { padding: 5px 8px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .audit-item:hover { background: #343b44; }
+  .audit-item .sev { font-weight: 700; margin-right: 6px; }
+  .sev.Error, .sev.error { color: var(--red); }
+  .sev.Warn, .sev.warning { color: var(--yellow); }
+  .sev.Info, .sev.info { color: var(--cyan); }
+
+  .hint { color: var(--muted); font-size: 11px; padding: 6px 10px; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: #3a414a; border-radius: 5px; }
+</style>
+</head>
+<body>
+  <header id="toolbar">
+    <span class="brand">rbxsim</span>
+    <button id="btnPlay" title="Play / Pause">▶</button>
+    <button id="btnStep1" title="Step 1 frame">⏭1</button>
+    <button id="btnStep10" title="Step 10 frames">⏭10</button>
+    <button id="btnReset" title="Reset">⟲</button>
+    <span class="sep"></span>
+    <span class="stat">Speed</span>
+    <select id="speedSel">
+      <option value="0.25">0.25x</option>
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="4">4x</option>
+    </select>
+    <span class="stat">View</span>
+    <select id="viewSel"></select>
+    <button id="btnAddPlayer" title="Add player">+ Add Player</button>
+    <button id="btnRemovePlayer" title="Remove player">− Player</button>
+    <span class="sep"></span>
+    <button id="btnUiDebug" title="Toggle UI debug overlays">UI Debug</button>
+    <button id="btnOrbit" title="FreeCam orbit (inspect 3D from any angle locally)">FreeCam Orbit</button>
+    <button id="btnResetCam" title="Reset camera">Reset Cam</button>
+    <span class="sep"></span>
+    <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
+    <span class="stat">players=<b id="statPlayers">0</b></span>
+    <span class="stat"><span id="errorBadge" class="zero">errs 0</span></span>
+  </header>
+
+  <div id="main">
+    <div id="viewportWrap">
+      <canvas id="view" tabindex="0"></canvas>
+    </div>
+    <aside id="rightDock">
+      <div class="dock-head">Explorer</div>
+      <div id="explorer"><div class="tree" id="tree"></div></div>
+      <div class="dock-head">Properties</div>
+      <div id="props"><div class="hint">Select a node to inspect.</div></div>
+    </aside>
+  </div>
+
+  <div id="bottomDock">
+    <div id="dockTabs">
+      <button data-pane="console" class="active">Console + Luau Eval</button>
+      <button data-pane="network">Network Traffic</button>
+      <button data-pane="audit">UI Audit</button>
+    </div>
+    <div class="pane active" id="pane-console">
+      <div id="consoleLog"></div>
+      <div id="evalBar">
+        <select id="evalTarget" title="Eval target"></select>
+        <input type="text" id="evalInput" placeholder="return 1 + 1   (Luau)" />
+        <button id="btnEval">Run</button>
+      </div>
+    </div>
+    <div class="pane" id="pane-network">
+      <table>
+        <thead><tr><th>t</th><th>dir</th><th>player</th><th>remote</th><th>args</th></tr></thead>
+        <tbody id="netBody"></tbody>
+      </table>
+    </div>
+    <div class="pane" id="pane-audit">
+      <div style="padding:6px 8px; border-bottom:1px solid var(--border)">
+        <button id="btnAudit">Run UI Audit</button>
+      </div>
+      <div id="auditList"></div>
+    </div>
+  </div>
+
+<script>
+"use strict";
+/* ========================================================================
+ * rbxsim Live Interactive Web Inspector & Player
+ * Pure HTML5 + Canvas2D + CSS + vanilla JS. Consumes the REST API (Contract C).
+ * ======================================================================== */
+
+const NEAR = 0.1;
+const API = "";  // same origin
+
+/* --------------------------- tiny utilities --------------------------- */
+function $(id) { return document.getElementById(id); }
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function mix3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function norm3(a) {
+  const l = Math.hypot(a[0], a[1], a[2]);
+  return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
+}
+function css01(c) {
+  return "rgb(" + ((clamp(c[0], 0, 1) * 255) | 0) + "," + ((clamp(c[1], 0, 1) * 255) | 0) + "," + ((clamp(c[2], 0, 1) * 255) | 0) + ")";
+}
+function css01a(c, a) {
+  return "rgba(" + ((clamp(c[0], 0, 1) * 255) | 0) + "," + ((clamp(c[1], 0, 1) * 255) | 0) + "," + ((clamp(c[2], 0, 1) * 255) | 0) + "," + clamp(a, 0, 1) + ")";
+}
+
+/* --------------------------- API client --------------------------- */
+async function api(path, opts) {
+  const r = await fetch(API + path, opts || {});
+  if (!r.ok) throw new Error(path + " -> HTTP " + r.status);
+  return r.json();
+}
+function post(path, body) {
+  return api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {})
+  });
+}
+
+/* --------------------------- app state --------------------------- */
+const App = {
+  state: null,
+  snap: null,
+  activeView: null,
+  views: [],
+  uiDebug: false,
+  orbit: false,
+  yaw: 0, pitch: 0,
+  baseCam: null,
+  highlightId: null,
+  auditRect: null,
+  hitFaces: [],
+  logCursor: 0,
+  selectedNode: null,
+  nodeCache: {}
+};
+
+/* --------------------------- projection (mirrors render.py) --------------------------- */
+function camspace(p, cam) {
+  const d = sub(p, cam.pos);
+  return [dot3(d, cam.right), dot3(d, cam.up), dot3(d, cam.look)];
+}
+function projectCS(c, cam, w, h) {
+  const tanHalfV = Math.tan(cam.fov * Math.PI / 180 / 2);
+  const aspect = w / h;
+  const nx = c[0] / (c[2] * tanHalfV * aspect);
+  const ny = c[1] / (c[2] * tanHalfV);
+  return { x: (nx * 0.5 + 0.5) * w, y: (0.5 - ny * 0.5) * h, depth: c[2] };
+}
+function project(p, cam, w, h) {
+  const c = camspace(p, cam);
+  if (c[2] < NEAR) return null;
+  return projectCS(c, cam, w, h);
+}
+function clipNear(poly) {
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const ain = a[2] >= NEAR, bin = b[2] >= NEAR;
+    if (ain) out.push(a);
+    if (ain !== bin) {
+      const t = (NEAR - a[2]) / (b[2] - a[2]);
+      out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), NEAR]);
+    }
+  }
+  return out;
+}
+function clipSegment(a, b, cam) {
+  const ca = camspace(a, cam), cb = camspace(b, cam);
+  const da = ca[2], db = cb[2];
+  if (da < NEAR && db < NEAR) return null;
+  if (da < NEAR || db < NEAR) {
+    const t = (NEAR - da) / (db - da);
+    const c = [ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1]), NEAR];
+    if (da < NEAR) ca[0] = c[0], ca[1] = c[1], ca[2] = NEAR;
+    else cb[0] = c[0], cb[1] = c[1], cb[2] = NEAR;
+  }
+  return [ca, cb];
+}
+function localToWorld(pos, right, up, look, lp) {
+  return [
+    pos[0] + right[0] * lp[0] + up[0] * lp[1] - look[0] * lp[2],
+    pos[1] + right[1] * lp[0] + up[1] * lp[1] - look[1] * lp[2],
+    pos[2] + right[2] * lp[0] + up[2] * lp[1] - look[2] * lp[2]
+  ];
+}
+
+/* --------------------------- sun / sky (mirrors render.py) --------------------------- */
+function sunDirection(clock) {
+  const t = ((clock % 24) + 24) % 24;
+  const e = Math.sin((t - 6) / 12 * Math.PI);
+  const el = e * (Math.PI / 2);
+  const az = -0.6;
+  return [Math.cos(az) * Math.cos(el), Math.sin(el), Math.sin(az) * Math.cos(el)];
+}
+function sunColor(clock) {
+  const t = ((clock % 24) + 24) % 24;
+  const e = Math.sin((t - 6) / 12 * Math.PI);
+  const warm = clamp(1 - Math.abs(e) / 0.3, 0, 1);
+  return [1, lerp(1, 0.75, warm), lerp(1, 0.55, warm)];
+}
+function skyPalette(clock) {
+  const t = ((clock % 24) + 24) % 24;
+  const elev = Math.sin((t - 6) / 12 * Math.PI);
+  const dayw = clamp((elev - 0.15) / 0.25, 0, 1);
+  const duskw = clamp(1 - Math.abs(elev) / 0.18, 0, 1);
+  function m3(a, b, c, wb, wc) { return mix3(mix3(a, b, wb), c, wc); }
+  const z = m3([0.03, 0.04, 0.12], [0.16, 0.24, 0.48], [0.28, 0.50, 0.85], duskw, dayw);
+  const hz = m3([0.06, 0.08, 0.16], [1.00, 0.55, 0.25], [0.62, 0.80, 0.94], duskw, dayw);
+  return [z, hz];
+}
+function horizonRow(cam, h) {
+  const hx = cam.look[0], hz = cam.look[2];
+  const hmag = Math.hypot(hx, hz);
+  if (hmag < 1e-6) return cam.look[1] > 0 ? h * 2 : -h;
+  const nxv = hx / hmag, nzv = hz / hmag;
+  const cy = nxv * cam.up[0] + nzv * cam.up[2];
+  const depth = Math.max(nxv * cam.look[0] + nzv * cam.look[2], 1e-5);
+  const tanHalfV = Math.tan(cam.fov * Math.PI / 180 / 2);
+  const ny = cy / (depth * tanHalfV);
+  return (0.5 - ny * 0.5) * h;
+}
+
+/* --------------------------- geometry --------------------------- */
+function shapeLocalFaces(shape, size) {
+  const hx = size[0] / 2, hy = size[1] / 2, hz = size[2] / 2;
+  const s = (shape || "Block").toLowerCase();
+  if (s === "block") {
+    const c = (sx, sy, sz) => [sx * hx, sy * hy, sz * hz];
+    return [
+      [c(1, 1, 1), c(1, 1, -1), c(1, -1, -1), c(1, -1, 1)],
+      [c(-1, 1, 1), c(-1, -1, 1), c(-1, -1, -1), c(-1, 1, -1)],
+      [c(1, 1, 1), c(-1, 1, 1), c(-1, 1, -1), c(1, 1, -1)],
+      [c(1, -1, 1), c(1, -1, -1), c(-1, -1, -1), c(-1, -1, 1)],
+      [c(1, 1, 1), c(1, -1, 1), c(-1, -1, 1), c(-1, 1, 1)],
+      [c(1, 1, -1), c(-1, 1, -1), c(-1, -1, -1), c(1, -1, -1)]
+    ];
+  }
+  if (s === "cylinder") {
+    const r = Math.min(hy, hz), n = 12;
+    const verts = [];
+    for (const sx of [-1, 1])
+      for (let i = 0; i < n; i++) {
+        const a = 2 * Math.PI * i / n;
+        verts.push([sx * hx, r * Math.cos(a), r * Math.sin(a)]);
+      }
+    const faces = [];
+    faces.push(verts.slice(0, n));
+    faces.push(verts.slice(n).reverse());
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      faces.push([verts[i], verts[j], verts[n + j], verts[n + i]]);
+    }
+    return faces;
+  }
+  if (s === "wedge") {
+    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, -hz], [hx, hy, -hz], [-hx, hy, hz]];
+    return [
+      [v[0], v[1], v[2]], [v[3], v[5], v[4]], [v[0], v[3], v[4], v[1]], [v[0], v[2], v[5], v[3]], [v[1], v[4], v[5], v[2]]
+    ];
+  }
+  if (s === "cornerwedge" || s === "corner_wedge") {
+    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, hy, -hz], [-hx, -hy, hz]];
+    return [[v[0], v[1], v[2]], [v[0], v[3], v[1]], [v[0], v[2], v[3]], [v[1], v[3], v[2]]];
+  }
+  return null; // ball/sphere
+}
+function faceNormal(world, center) {
+  const a = world[0], b = world[1], c = world[2];
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+  let n = cross3(u, v);
+  const l = Math.hypot(n[0], n[1], n[2]);
+  if (l < 1e-9) return null;
+  n = [n[0] / l, n[1] / l, n[2] / l];
+  if (dot3(n, [a[0] - center[0], a[1] - center[1], a[2] - center[2]]) < 0) n = [-n[0], -n[1], -n[2]];
+  return n;
+}
+function highlightRgb(h) {
+  if (h == null) return null;
+  if (Array.isArray(h) && h.length >= 3) return [h[0], h[1], h[2]];
+  if (typeof h === "string") {
+    const map = { red: [1, 0.2, 0.2], green: [0.2, 1, 0.2], blue: [0.3, 0.6, 1], yellow: [1, 0.9, 0.2], orange: [1, 0.6, 0.1], cyan: [0.2, 0.9, 0.9], white: [1, 1, 1], magenta: [1, 0.3, 1] };
+    return map[h.toLowerCase()] || [1, 0.9, 0.2];
+  }
+  return [1, 0.9, 0.2];
+}
+
+/* --------------------------- scene renderer --------------------------- */
+function render(canvas, snap, cam, w, h) {
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  const light = snap.lighting || {};
+  const clock = light.clockTime != null ? light.clockTime : 14;
+  const ambient = light.ambient || [0.4, 0.4, 0.45];
+  const brightness = light.brightness != null ? light.brightness : 2.5;
+  const fogColor = light.fogColor || [0.75, 0.82, 0.9];
+  const fogStart = light.fogStart != null ? light.fogStart : 0;
+  const fogEnd = light.fogEnd != null ? light.fogEnd : 100000;
+  const sun = sunDirection(clock), sunC = sunColor(clock);
+  const tanHalfV = Math.tan(cam.fov * Math.PI / 180 / 2);
+  const scale = h / (2 * tanHalfV);
+
+  function fogFactor(depth) {
+    if (fogEnd <= fogStart) return 0;
+    return clamp((depth - fogStart) / (fogEnd - fogStart), 0, 1);
+  }
+  function litColor(base, n, material) {
+    const diffuse = Math.max(0, dot3(n, sun));
+    let light;
+    if ((material || "").includes("Neon") || (material || "").includes("Glow")) light = [1, 1, 1];
+    else light = [ambient[0] + sunC[0] * diffuse, ambient[1] + sunC[1] * diffuse, ambient[2] + sunC[2] * diffuse];
+    return base.map((b, i) => 1 - Math.exp(-b * light[i] * brightness));
+  }
+
+  // sky
+  const [zenith, hor] = skyPalette(clock);
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, css01(zenith));
+  grad.addColorStop(0.65, css01(zenith));
+  grad.addColorStop(1, css01(hor));
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // stars
+  const elev = Math.sin((((clock % 24) + 24) % 24 - 6) / 12 * Math.PI);
+  const nightw = clamp((-elev - 0.05) / 0.4, 0, 1);
+  if (nightw > 0.01) {
+    // deterministic pseudo-random stars
+    let s = 1234;
+    const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+    const ns = Math.floor(w * h * 0.004);
+    ctx.fillStyle = "#fff";
+    for (let i = 0; i < ns; i++) {
+      const x = rnd() * w, y = rnd() * h * 0.62, b = rnd() * nightw;
+      ctx.globalAlpha = b;
+      ctx.fillRect(x, y, 1, 1);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ground below horizon
+  const horY = horizonRow(cam, h);
+  if (horY < h) {
+    const top = Math.max(0, horY);
+    ctx.fillStyle = css01([0.32, 0.34, 0.37]);
+    ctx.fillRect(0, top, w, h - top);
+    // blend band
+    for (let i = 0; i < 26; i++) {
+      const y = top + i; if (y >= h) break;
+      ctx.fillStyle = css01(mix3([0.32, 0.34, 0.37], hor, 1 - i / 26));
+      ctx.fillRect(0, y, w, 1);
+    }
+    // ground grid
+    ctx.lineWidth = 1;
+    const extent = 60, step = 2;
+    for (let x = -extent; x <= extent; x += step) drawGridSeg([x, 0, -extent], [x, 0, extent]);
+    for (let z = -extent; z <= extent; z += step) drawGridSeg([-extent, 0, z], [extent, 0, z]);
+  }
+
+  function drawGridSeg(a, b) {
+    const seg = clipSegment(a, b, cam);
+    if (!seg) return;
+    const p1 = projectCS(seg[0], cam, w, h), p2 = projectCS(seg[1], cam, w, h);
+    const depth = (seg[0][2] + seg[1][2]) / 2;
+    const fogf = fogFactor(depth);
+    ctx.strokeStyle = css01a([0.4, 0.42, 0.44], (1 - fogf) * 0.55);
+    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+  }
+
+  // ---- collect faces ----
+  const faces = [];
+  App.hitFaces = [];
+
+  for (const part of (snap.parts || [])) {
+    const pos = part.pos, right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
+    const size = part.size || [1, 1, 1];
+    const color = part.color || [0.8, 0.8, 0.8];
+    const alpha = 1 - (part.transparency != null ? part.transparency : 0);
+    const material = part.material || "";
+    const hl = part.highlight != null ? highlightRgb(part.highlight) : (part.id != null && String(part.id) === String(App.highlightId) ? [1, 0.9, 0.2] : null);
+    const shape = part.shape || "Block";
+
+    if ((shape.toLowerCase() === "ball" || shape.toLowerCase() === "sphere") || shapeLocalFaces(shape, size) === null) {
+      const pc = project(pos, cam, w, h);
+      if (!pc) continue;
+      const radius = Math.max(size[0], size[1], size[2]) / 2;
+      const r = radius * scale / pc.depth;
+      if (r < 0.6) continue;
+      const nc = norm3(sub(cam.pos, pos));
+      let lit = litColor(color, nc, material);
+      if (hl) lit = mix3(lit, hl, 0.45);
+      lit = mix3(lit, fogColor, fogFactor(pc.depth));
+      faces.push({
+        depth: pc.depth, alpha,
+        draw: function (c) {
+          c.beginPath(); c.arc(pc.x, pc.y, r, 0, Math.PI * 2);
+          c.fillStyle = css01a(lit, alpha); c.fill();
+          c.strokeStyle = css01a([lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35], alpha); c.lineWidth = 1; c.stroke();
+          const sxl = dot3(sun, right), syl = dot3(sun, up);
+          const sl = Math.hypot(sxl, syl);
+          let ox = 0, oy = 0;
+          if (sl > 1e-6) { ox = sxl / sl * r * 0.35; oy = -syl / sl * r * 0.35; }
+          c.beginPath(); c.arc(pc.x + ox, pc.y + oy, r * 0.5, 0, Math.PI * 2);
+          c.fillStyle = css01a(mix3(lit, [1, 1, 1], 0.55), alpha); c.fill();
+        }
+      });
+      if (part.id != null) App.hitFaces.push({ id: part.id, depth: pc.depth, cx: pc.x, cy: pc.y, r: r });
+      continue;
+    }
+
+    for (const lf of shapeLocalFaces(shape, size)) {
+      const world = lf.map((lp) => localToWorld(pos, right, up, look, lp));
+      const n = faceNormal(world, pos);
+      if (!n) continue;
+      const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
+      if (n[0] * vx + n[1] * vy + n[2] * vz < 0) continue;
+      let lit = litColor(color, n, material);
+      if (hl) lit = mix3(lit, hl, 0.45);
+      const csPoly = world.map((wp) => camspace(wp, cam));
+      const clipped = clipNear(csPoly);
+      if (clipped.length < 3) continue;
+      const screen = clipped.map((c) => projectCS(c, cam, w, h));
+      const depth = clipped.reduce((s, c) => s + c[2], 0) / clipped.length;
+      lit = mix3(lit, fogColor, fogFactor(depth));
+      const outline = hl ? hl : [lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35];
+      const poly = screen.map((p) => [p.x, p.y]);
+      faces.push({
+        depth, alpha, poly,
+        draw: function (c) {
+          c.beginPath(); c.moveTo(poly[0][0], poly[0][1]);
+          for (let i = 1; i < poly.length; i++) c.lineTo(poly[i][0], poly[i][1]);
+          c.closePath();
+          c.fillStyle = css01a(lit, alpha); c.fill();
+          c.strokeStyle = css01a(outline, alpha); c.lineWidth = 1; c.stroke();
+        }
+      });
+      if (part.id != null) App.hitFaces.push({ id: part.id, depth, poly });
+    }
+  }
+
+  // ---- FX ----
+  const fx = snap.fx || {};
+  for (const beam of (fx.beams || [])) {
+    const seg = clipSegment(beam.from, beam.to, cam);
+    if (!seg) continue;
+    const p1 = projectCS(seg[0], cam, w, h), p2 = projectCS(seg[1], cam, w, h);
+    const depth = Math.min(seg[0][2], seg[1][2]);
+    const width = beam.width != null ? beam.width : 1;
+    const alpha = 1 - (beam.transparency != null ? beam.transparency : 0);
+    const col = mix3(beam.color || [1, 1, 1], fogColor, fogFactor(depth));
+    const wpx = Math.max(1, width * scale / depth);
+    faces.push({
+      depth, alpha,
+      draw: function (c) {
+        c.lineCap = "round";
+        c.strokeStyle = css01a(col, alpha); c.lineWidth = wpx;
+        c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
+        c.strokeStyle = css01a(mix3(col, [1, 1, 1], 0.5), alpha); c.lineWidth = Math.max(1, wpx / 2);
+        c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
+        c.lineCap = "butt";
+      }
+    });
+  }
+  for (const pc of (fx.particles || [])) {
+    const pr = project(pc.pos, cam, w, h);
+    if (!pr) continue;
+    const radius = pc.radius != null ? pc.radius : 1.5;
+    const alpha = 1 - (pc.transparency != null ? pc.transparency : 0);
+    const count = pc.count != null ? pc.count : 12;
+    const col = mix3(pc.color || [1, 1, 1], fogColor, fogFactor(pr.depth));
+    const r = Math.max(1, radius * scale / pr.depth);
+    let s = 0;
+    for (let k = 0; k < pc.pos.length + pc.count; k++) s = (s * 31 + (pc.pos[k] * 997) | 0) >>> 0;
+    const rnd = mulberry(("p" + s) >>> 0);
+    const dots = [];
+    for (let k = 0; k < count; k++) {
+      const ang = rnd() * Math.PI * 2, rad = Math.sqrt(rnd()) * r;
+      dots.push([pr.x + Math.cos(ang) * rad, pr.y + Math.sin(ang) * rad, Math.max(1, r * 0.16 * (0.5 + rnd()))]);
+    }
+    faces.push({
+      depth: pr.depth, alpha,
+      draw: function (c) {
+        c.fillStyle = css01a(col, alpha);
+        for (const d of dots) { c.beginPath(); c.arc(d[0], d[1], d[2], 0, Math.PI * 2); c.fill(); }
+      }
+    });
+  }
+  for (const bb of (fx.billboards || [])) {
+    const pr = project(bb.pos, cam, w, h);
+    if (!pr) continue;
+    const bgAlpha = 1 - (bb.bgTransparency != null ? bb.bgTransparency : 0.35);
+    const fs = Math.max(10, Math.min(42, 620 / Math.max(1, pr.depth)));
+    const txt = String(bb.text != null ? bb.text : "");
+    const col = bb.color || [1, 1, 1], bg = bb.bgColor || [0.1, 0.1, 0.12];
+    faces.push({
+      depth: pr.depth, alpha: 1,
+      draw: function (c) {
+        c.font = fs + "px Segoe UI, Arial, sans-serif";
+        const tw = c.measureText(txt).width;
+        const pad = fs * 0.5, th = fs * 1.2;
+        c.fillStyle = css01a(bg, bgAlpha);
+        const x0 = pr.x - tw / 2 - pad, y0 = pr.y - th / 2 - pad;
+        const r2 = 4;
+        c.beginPath(); c.moveTo(x0 + r2, y0); c.lineTo(x0 + tw + pad * 2 - r2, y0);
+        c.quadraticCurveTo(x0 + tw + pad * 2, y0, x0 + tw + pad * 2, y0 + r2);
+        c.lineTo(x0 + tw + pad * 2, y0 + th + pad * 2 - r2);
+        c.quadraticCurveTo(x0 + tw + pad * 2, y0 + th + pad * 2, x0 + tw + pad * 2 - r2, y0 + th + pad * 2);
+        c.lineTo(x0 + r2, y0 + th + pad * 2);
+        c.quadraticCurveTo(x0, y0 + th + pad * 2, x0, y0 + th + pad * 2 - r2);
+        c.lineTo(x0, y0 + r2);
+        c.quadraticCurveTo(x0, y0, x0 + r2, y0);
+        c.closePath(); c.fill();
+        c.fillStyle = css01(col);
+        c.textBaseline = "middle";
+        c.fillText(txt, pr.x - tw / 2, pr.y);
+        c.textBaseline = "alphabetic";
+      }
+    });
+  }
+
+  // painter's sort (far -> near)
+  faces.sort((a, b) => b.depth - a.depth);
+  for (const f of faces) f.draw(ctx);
+
+  // ---- 2D GUI ----
+  const gui = (snap.gui || []).slice().sort((a, b) =>
+    ((a.displayOrder || 0) - (b.displayOrder || 0)) || ((a.zIndex || 0) - (b.zIndex || 0)));
+  for (const g of gui) drawGui(ctx, g, w, h);
+
+  // audit highlight rect
+  if (App.auditRect) {
+    const [ax, ay, aw, ah] = App.auditRect;
+    ctx.strokeStyle = "rgba(255,60,60,0.9)"; ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(ax, ay, aw, ah);
+    ctx.setLineDash([]);
+  }
+}
+
+function mulberry(seed) {
+  let a = seed;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function drawGui(ctx, g, w, h) {
+  const [x0, y0, bw, bh] = g.rect;
+  const x1 = x0 + bw, y1 = y0 + bh;
+  const clip = g.clip;
+  const bg = g.bgColor || [1, 1, 1];
+  const bgA = 1 - (g.bgTransparency != null ? g.bgTransparency : 0);
+  const radius = g.cornerRadius != null ? g.cornerRadius : 0;
+  const stroke = g.strokeColor || [0, 0, 0];
+  const stA = 1 - (g.strokeTransparency != null ? g.strokeTransparency : 0);
+  const stW = g.strokeThickness != null ? g.strokeThickness : 0;
+
+  ctx.save();
+  if (clip) {
+    ctx.beginPath();
+    ctx.rect(clip[0], clip[1], clip[2], clip[3]);
+    ctx.clip();
+  }
+  roundRectPath(ctx, x0, y0, bw, bh, radius);
+  if (bgA > 0) { ctx.fillStyle = css01a(bg, bgA); ctx.fill(); }
+  if (stW > 0 && stA > 0) { ctx.strokeStyle = css01a(stroke, stA); ctx.lineWidth = stW; ctx.stroke(); }
+
+  const text = g.text != null ? String(g.text) : "";
+  if (text && (1 - (g.textTransparency != null ? g.textTransparency : 0)) > 0) {
+    const tA = 1 - (g.textTransparency != null ? g.textTransparency : 0);
+    let fs = g.textSize != null ? g.textSize : 14;
+    if (g.textScaled && text) {
+      fs = Math.max(fs, Math.min(bh * 0.72, 96));
+      fs = Math.max(8, Math.min(fs, bw / Math.max(1, text.length * 0.55), bh * 0.9));
+    }
+    ctx.font = fs + "px Segoe UI, Arial, sans-serif";
+    ctx.fillStyle = css01a(g.textColor || [0, 0, 0], tA);
+    ctx.textBaseline = "middle";
+    const wrap = g.textWrapped ? wrapText(ctx, text, bw - 4) : [text];
+    const lh = fs * 1.2;
+    const totalH = lh * wrap.length;
+    wrap.forEach((ln, i) => {
+      const tw = ctx.measureText(ln).width;
+      let tx = x0;
+      if (g.textXAlign === "Center") tx = x0 + (bw - tw) / 2;
+      else if (g.textXAlign === "Right") tx = x1 - tw;
+      let ty = y0 + (bh - totalH) / 2 + i * lh + lh / 2;
+      if (g.textYAlign === "Top") ty = y0 + i * lh + lh / 2;
+      else if (g.textYAlign === "Bottom") ty = y1 - totalH + i * lh + lh / 2;
+      ctx.fillText(ln, tx, ty);
+    });
+    ctx.textBaseline = "alphabetic";
+  }
+  ctx.restore();
+
+  // UI debug overlay
+  if (App.uiDebug) {
+    const interactive = !!g.interactive;
+    const offscreen = x0 < 0 || y0 < 0 || x1 > w || y1 > h;
+    ctx.save();
+    ctx.strokeStyle = offscreen ? "rgba(255,130,40,1)" : "rgba(0,255,180,1)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(x0, y0, bw, bh);
+    ctx.setLineDash([]);
+    ctx.font = "10px Consolas, monospace";
+    ctx.fillStyle = "rgba(255,255,0,0.95)";
+    ctx.fillText((g.className || "") + " " + (g.name || "") + (interactive ? " [i]" : ""), x0, y0 - 4);
+    ctx.restore();
+  }
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+function wrapText(ctx, text, maxW) {
+  const words = text.split(" ");
+  const lines = [];
+  let cur = "";
+  for (const wd of words) {
+    const trial = cur ? cur + " " + wd : wd;
+    if (ctx.measureText(trial).width <= maxW || !cur) cur = trial;
+    else { lines.push(cur); cur = wd; }
+  }
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [""];
+}
+
+/* --------------------------- orbit camera --------------------------- */
+function rotateY(v, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+}
+function rotateAxis(v, axis, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const d = dot3(axis, v);
+  const cr = cross3(axis, v);
+  return [v[0] * c + cr[0] * s + axis[0] * d * (1 - c),
+          v[1] * c + cr[1] * s + axis[1] * d * (1 - c),
+          v[2] * c + cr[2] * s + axis[2] * d * (1 - c)];
+}
+function currentCamera() {
+  if (!App.snap) return null;
+  const base = App.snap.camera;
+  if (!App.orbit) return base;
+  const yawed = {
+    pos: base.pos.slice(),
+    right: rotateY(base.right, App.yaw),
+    up: rotateY(base.up, App.yaw),
+    look: rotateY(base.look, App.yaw),
+    fov: base.fov
+  };
+  const r = yawed.right;
+  return {
+    pos: yawed.pos,
+    right: r,
+    up: norm3(rotateAxis(yawed.up, r, App.pitch)),
+    look: norm3(rotateAxis(yawed.look, r, App.pitch)),
+    fov: base.fov
+  };
+}
+
+/* --------------------------- rendering loop --------------------------- */
+const canvas = $("view");
+let lastW = 0, lastH = 0;
+function tick() {
+  if (App.snap) {
+    const vp = (App.snap.meta && App.snap.meta.viewport) || [1280, 720];
+    const w = vp[0], h = vp[1];
+    if (w !== lastW || h !== lastH) {
+      canvas.width = w; canvas.height = h; lastW = w; lastH = h;
+    }
+    const cam = currentCamera();
+    if (cam) render(canvas, App.snap, cam, w, h);
+  }
+  requestAnimationFrame(tick);
+}
+
+/* --------------------------- polling --------------------------- */
+async function pollState() {
+  try {
+    App.state = await api("/api/state");
+    if (App.views.length !== App.state.views.length ||
+        JSON.stringify(App.views) !== JSON.stringify(App.state.views)) {
+      App.views = App.state.views || [];
+      rebuildViewSel();
+    }
+    if (App.activeView == null) App.activeView = App.state.view || (App.views[0] || "server");
+    $("statTime").textContent = (App.state.simTime != null ? App.state.simTime : 0).toFixed(2);
+    $("statFrame").textContent = App.state.frame != null ? App.state.frame : 0;
+    $("statPlayers").textContent = App.state.playerCount != null ? App.state.playerCount : 0;
+    const eb = $("errorBadge");
+    const ec = App.state.errorCount != null ? App.state.errorCount : 0;
+    eb.textContent = "errs " + ec;
+    eb.className = ec === 0 ? "zero" : "";
+    $("btnPlay").textContent = App.state.running ? "⏸" : "▶";
+  } catch (e) { /* server not ready yet */ }
+}
+async function pollSnapshot() {
+  if (!App.activeView) return;
+  try {
+    App.snap = await api("/api/snapshot?view=" + encodeURIComponent(App.activeView));
+  } catch (e) { /* ignore */ }
+}
+async function pollLogs() {
+  try {
+    const res = await api("/api/logs?since=" + App.logCursor);
+    if (res.cursor != null) App.logCursor = res.cursor;
+    for (const log of (res.logs || [])) appendLog(log);
+    for (const rm of (res.remotes || [])) appendRemote(rm);
+  } catch (e) { /* ignore */ }
+}
+setInterval(pollState, 500);
+setInterval(pollSnapshot, 250);
+setInterval(pollLogs, 1000);
+
+/* --------------------------- console --------------------------- */
+function appendLog(log) {
+  const box = $("consoleLog");
+  const line = el("div", "line");
+  const sev = (log.severity || log.level || "print").toLowerCase();
+  const cls = sev === "error" ? "error" : sev === "warn" ? "warn" : sev === "info" ? "info" : "print";
+  line.className = cls;
+  const t = log.t != null ? "[" + (+log.t).toFixed(2) + "s] " : "";
+  line.textContent = t + (log.text || log.message || JSON.stringify(log));
+  box.appendChild(line);
+  while (box.children.length > 400) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+function appendRemote(rm) {
+  const tb = $("netBody");
+  const tr = el("tr");
+  tr.appendChild(el("td", "mono", rm.t != null ? (+rm.t).toFixed(3) : ""));
+  tr.appendChild(el("td", "mono", rm.dir || ""));
+  tr.appendChild(el("td", "", rm.player || ""));
+  tr.appendChild(el("td", "mono", rm.remote || ""));
+  tr.appendChild(el("td", "mono", safeArgs(rm.args)));
+  tb.appendChild(tr);
+  while (tb.children.length > 300) tb.removeChild(tb.firstChild);
+}
+function safeArgs(a) {
+  try { return JSON.stringify(a); } catch (e) { return String(a); }
+}
+
+/* --------------------------- toolbar actions --------------------------- */
+$("btnPlay").onclick = () => post("/api/control", { action: App.state && App.state.running ? "pause" : "play" });
+$("btnStep1").onclick = () => post("/api/control", { action: "step" });
+$("btnStep10").onclick = () => post("/api/control", { action: "step", frames: 10 });
+$("btnReset").onclick = () => post("/api/control", { action: "reset" });
+$("speedSel").onchange = (e) => post("/api/control", { action: "speed", speed: parseFloat(e.target.value) });
+$("btnAddPlayer").onclick = () => post("/api/control", { action: "addPlayer" });
+$("btnRemovePlayer").onclick = () => post("/api/control", { action: "removePlayer" });
+$("btnUiDebug").onclick = () => { App.uiDebug = !App.uiDebug; $("btnUiDebug").classList.toggle("active", App.uiDebug); };
+$("btnOrbit").onclick = () => {
+  App.orbit = !App.orbit;
+  $("btnOrbit").classList.toggle("active", App.orbit);
+  canvas.style.cursor = App.orbit ? "grab" : "default";
+};
+$("btnResetCam").onclick = () => { App.yaw = 0; App.pitch = 0; };
+
+function rebuildViewSel() {
+  const sel = $("viewSel");
+  const cur = sel.value || App.activeView;
+  sel.innerHTML = "";
+  for (const v of App.views) {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = v;
+    sel.appendChild(o);
+  }
+  if (App.views.indexOf(App.activeView) < 0 && App.views.length) App.activeView = App.views[0];
+  sel.value = App.activeView || App.views[0] || "";
+  const evalSel = $("evalTarget");
+  evalSel.innerHTML = "";
+  for (const v of App.views) {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = v;
+    evalSel.appendChild(o);
+  }
+  if (App.views.length === 0) { const o = document.createElement("option"); o.value = "server"; o.textContent = "server"; evalSel.appendChild(o); }
+}
+$("viewSel").onchange = (e) => {
+  App.activeView = e.target.value;
+  post("/api/control", { action: "setView", view: App.activeView });
+  loadTree();
+};
+
+/* --------------------------- eval --------------------------- */
+$("btnEval").onclick = runEval;
+$("evalInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runEval(); });
+async function runEval() {
+  const code = $("evalInput").value;
+  if (!code.trim()) return;
+  const target = $("evalTarget").value || App.activeView;
+  const box = $("consoleLog");
+  const cmd = el("div", "line info"); cmd.textContent = "> " + code; box.appendChild(cmd);
+  try {
+    const res = await post("/api/eval", { view: target, code });
+    const out = el("div", "line result");
+    out.textContent = res.ok ? String(res.result != null ? res.result : "ok") : ("error: " + (res.error || "?"));
+    box.appendChild(out);
+    for (const lg of (res.logs || [])) appendLog(lg);
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    const out = el("div", "line error"); out.textContent = "eval failed: " + e.message;
+    box.appendChild(out); box.scrollTop = box.scrollHeight;
+  }
+  $("evalInput").value = "";
+}
+
+/* --------------------------- input: mouse & keyboard --------------------------- */
+let dragging = false, downX = 0, downY = 0;
+canvas.addEventListener("mousedown", (e) => {
+  canvas.focus();
+  downX = e.clientX; downY = e.clientY;
+  dragging = true;
+});
+window.addEventListener("mouseup", (e) => {
+  if (!dragging) return;
+  dragging = false;
+  const dx = e.clientX - downX, dy = e.clientY - downY;
+  const moved = Math.hypot(dx, dy) > 4;
+  if (App.orbit) return;           // orbit consumes the gesture
+  if (moved) return;               // treat as drag, not click
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+  if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) return;
+  handleClick(x, y);
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragging || !App.orbit) return;
+  const dx = e.clientX - downX, dy = e.clientY - downY;
+  downX = e.clientX; downY = e.clientY;
+  App.yaw -= dx * 0.005;
+  App.pitch = clamp(App.pitch + dy * 0.005, -1.5, 1.5);
+  canvas.style.cursor = "grabbing";
+});
+canvas.addEventListener("mouseup", () => { canvas.style.cursor = App.orbit ? "grab" : "default"; });
+
+function handleClick(x, y) {
+  // 1) interactive GUI hit test (topmost)
+  const gui = (App.snap.gui || []).slice().sort((a, b) =>
+    ((a.zIndex || 0) - (b.zIndex || 0)) || ((a.displayOrder || 0) - (b.displayOrder || 0)));
+  for (let i = gui.length - 1; i >= 0; i--) {
+    const g = gui[i];
+    const [x0, y0, w, h] = g.rect;
+    if (g.interactive && x >= x0 && x <= x0 + w && y >= y0 && y <= y0 + h) {
+      post("/api/input", { view: App.activeView, kind: "clickGui", x, y, guiPath: g.path });
+      selectByGui(g);
+      return;
+    }
+  }
+  // 2) 3D part pick (highlight)
+  let best = null;
+  for (const f of App.hitFaces) {
+    if (f.poly && pointInPoly(x, y, f.poly)) {
+      if (!best || f.depth < best.depth) best = f;
+    } else if (f.r != null && Math.hypot(x - f.cx, y - f.cy) <= f.r) {
+      if (!best || f.depth < best.depth) best = f;
+    }
+  }
+  if (best) {
+    App.highlightId = best.id;
+    inspect(best.id);
+  }
+  // 3) always forward a click input
+  post("/api/input", { view: App.activeView, kind: "click", x, y });
+}
+function pointInPoly(x, y, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function selectByGui(g) {
+  // highlight GUI node in explorer + inspect
+  App.selectedNode = g.id;
+  renderTree();
+  inspect(g.id);
+}
+
+const keyForward = new Set(["w", "a", "s", "d", " ", "e", "f", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+  "arrowup", "arrowdown", "arrowleft", "arrowright", "enter", "shift", "control", "alt"]);
+function normKey(k) { return k === " " ? "Space" : (k.length === 1 ? k.toLowerCase() : k); }
+canvas.addEventListener("keydown", (e) => {
+  const k = normKey(e.key);
+  if (keyForward.has(k) || k.length === 1) {
+    if (e.key === " " || e.key.startsWith("Arrow")) e.preventDefault();
+    post("/api/input", { view: App.activeView, kind: "keyDown", key: k });
+  }
+});
+canvas.addEventListener("keyup", (e) => {
+  const k = normKey(e.key);
+  post("/api/input", { view: App.activeView, kind: "keyUp", key: k });
+});
+
+/* --------------------------- explorer tree --------------------------- */
+async function loadTree() {
+  try {
+    const res = await api("/api/tree?view=" + encodeURIComponent(App.activeView) + "&root=DataModel&depth=2");
+    App.nodeCache["DataModel"] = res;
+    renderTree();
+  } catch (e) { /* ignore */ }
+}
+function renderTree() {
+  const root = App.nodeCache["DataModel"];
+  const tree = $("tree");
+  tree.innerHTML = "";
+  if (root) tree.appendChild(makeNode(root, 0));
+}
+function makeNode(node, level) {
+  const wrap = el("div");
+  const row = el("div", "tnode" + (String(App.selectedNode) === String(node.id) ? " selected" : ""));
+  const twist = el("span", "twist");
+  const hasKids = node.childCount > 0 || (node.children && node.children.length);
+  if (hasKids && node.children) twist.textContent = "▾";
+  else if (hasKids) twist.textContent = "▸";
+  row.appendChild(twist);
+  row.appendChild(el("span", "ticon", iconFor(node.className)));
+  row.appendChild(el("span", "tname", node.name));
+  row.appendChild(el("span", "classname", node.className || ""));
+  row.onclick = () => {
+    App.selectedNode = node.id;
+    App.highlightId = node.id;
+    inspect(node.id);
+    renderTree();
+  };
+  twist.onclick = (e) => {
+    e.stopPropagation();
+    toggleChildren(node, row, wrap, level);
+  };
+  wrap.appendChild(row);
+  if (node.children && node.children.length) {
+    const kids = el("div", "children");
+    for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
+    wrap.appendChild(kids);
+  }
+  return wrap;
+}
+async function toggleChildren(node, row, wrap, level) {
+  const existing = wrap.querySelector(":scope > .children");
+  if (existing) { existing.remove(); return; }
+  if (node.children && node.children.length) {
+    const kids = el("div", "children");
+    for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
+    wrap.appendChild(kids);
+    return;
+  }
+  try {
+    const res = await api("/api/tree?view=" + encodeURIComponent(App.activeView) + "&root=" + encodeURIComponent(node.id) + "&depth=1");
+    node.children = res.children || [];
+    App.nodeCache[node.id] = res;
+    const kids = el("div", "children");
+    for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
+    wrap.appendChild(kids);
+  } catch (e) { /* ignore */ }
+}
+function iconFor(cn) {
+  if (!cn) return "◽";
+  cn = cn.toLowerCase();
+  if (cn.includes("script")) return "⌨";
+  if (cn.includes("part") || cn.includes("mesh")) return "▦";
+  if (cn.includes("model") || cn.includes("folder")) return "🗀";
+  if (cn.includes("gui") || cn.includes("frame") || cn.includes("button") || cn.includes("label")) return "▤";
+  if (cn.includes("event") || cn.includes("function")) return "⚡";
+  if (cn.includes("light")) return "☀";
+  if (cn.includes("camera")) return "◉";
+  if (cn.includes("sound")) return "♫";
+  return "◽";
+}
+
+/* --------------------------- properties inspector --------------------------- */
+async function inspect(id) {
+  try {
+    const res = await api("/api/inspect?view=" + encodeURIComponent(App.activeView) + "&id=" + encodeURIComponent(id));
+    renderProps(res);
+  } catch (e) { /* ignore */ }
+}
+function renderProps(res) {
+  const box = $("props");
+  box.innerHTML = "";
+  const head = el("div", "dock-head", res.name || "");
+  head.style.padding = "6px 10px";
+  box.appendChild(head);
+  const meta = el("div", "hint", (res.className || "") + " — " + (res.path || ""));
+  box.appendChild(meta);
+
+  const tags = el("div"); tags.style.padding = "4px 8px";
+  for (const t of (res.tags || [])) tags.appendChild(el("span", "pill tag", t));
+  for (const a of (res.attributes || [])) tags.appendChild(el("span", "pill attr", a));
+  if (tags.children.length) box.appendChild(tags);
+
+  const tbl = el("table");
+  const tb = el("tbody");
+  const props = res.properties || {};
+  const keys = Object.keys(props);
+  if (keys.length === 0) tb.appendChild(el("tr")).appendChild(el("td", "dim", "(no properties)"));
+  for (const k of keys) {
+    const tr = el("tr");
+    tr.appendChild(el("td", "mono", k));
+    tr.appendChild(el("td", "mono", fmtVal(props[k])));
+    tb.appendChild(tr);
+  }
+  tbl.appendChild(tb);
+  box.appendChild(tbl);
+  if (res.children && res.children.length) {
+    const n = el("div", "hint", "children: " + res.children.length);
+    box.appendChild(n);
+  }
+}
+function fmtVal(v) {
+  if (v === null) return "nil";
+  if (typeof v === "object") { try { return JSON.stringify(v); } catch (e) { return String(v); } }
+  return String(v);
+}
+
+/* --------------------------- UI audit --------------------------- */
+$("btnAudit").onclick = runAudit;
+async function runAudit() {
+  const list = $("auditList");
+  list.innerHTML = el("div", "hint", "Running audit…");
+  try {
+    const items = await api("/api/audit?view=" + encodeURIComponent(App.activeView));
+    list.innerHTML = "";
+    if (!items.length) list.appendChild(el("div", "hint", "No issues found ✓"));
+    for (const it of items) {
+      const row = el("div", "audit-item");
+      row.appendChild(el("span", "sev " + (it.severity || ""), (it.severity || "Info") + ": "));
+      row.appendChild(el("span", "", (it.message || "") + "  "));
+      row.appendChild(el("span", "dim mono", it.path || ""));
+      row.onclick = () => {
+        App.auditRect = it.rect || null;
+        if (it.id) { App.selectedNode = it.id; App.highlightId = it.id; inspect(it.id); renderTree(); }
+      };
+      list.appendChild(row);
+    }
+  } catch (e) {
+    list.innerHTML = "";
+    list.appendChild(el("div", "hint", "audit failed: " + e.message));
+  }
+}
+
+/* --------------------------- dock tabs --------------------------- */
+for (const btn of document.querySelectorAll("#dockTabs button")) {
+  btn.onclick = () => {
+    for (const b of document.querySelectorAll("#dockTabs button")) b.classList.toggle("active", b === btn);
+    for (const p of document.querySelectorAll(".pane")) p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane);
+  };
+}
+
+/* --------------------------- boot --------------------------- */
+(async function boot() {
+  await pollState();
+  await pollSnapshot();
+  await loadTree();
+  pollLogs();
+  tick();
+})();
+</script>
+</body>
+</html>
