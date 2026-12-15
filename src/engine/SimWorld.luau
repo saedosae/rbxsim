@@ -56,7 +56,7 @@ local function newVM(world,role,id)
 		tweens=TweenEngine.new(world.scheduler),layout=GuiLayout.new()},Client)
 	local ctx={vmRole=role,vmId=id,vm=vm,world=world,profiler=world.profiler,scheduler=world.scheduler,
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
-		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={}}
+		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop"}
 	vm.ctx=ctx
 	vm.guiLayout=vm.layout
 	vm.random=D.Random.new(world.opts.seed or 1)
@@ -77,6 +77,7 @@ local function newVM(world,role,id)
 		end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
 	ctx.onMutate=function(kind,obj,key,value)
+		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
 		if role=="server" and #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
 		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and not ctx.receiving then
@@ -277,10 +278,7 @@ function World:addPlayer(name,userId)
 	if s.Players.CharacterAutoLoads and not player.Character then self:_spawn(player) end
 	self.scheduler:flushDeferred()
 	-- The joining player receives a complete initial snapshot, even with live latency.
-	for _,change in self.replication.queue do
-		if change.client==client then change.at=self.scheduler.now end
-	end
-	self.replication:flush()
+	self.replication:flushJoin(client)
 	client.player.GetJoinData=player.GetJoinData
 	updateDefaultCamera(client)
 	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() updateDefaultCamera(client) startLocal(client) end) end)
@@ -344,7 +342,8 @@ function World.boot(path,opts)
 	opts=opts or {}
 	local self=setmetatable({opts=opts,clients={},nextId=0,logs={},errors={},assetLog={},assetFaults={},stores={},storeFaults={},
 		random=D.Random.new(opts.seed or 1),passes={},badges={},analytics={},teleportData=opts.teleportData,physics=Physics.new(),
-		profiler={bootWallMs=0,stepSamplesMs={},instancesCreated=0,getDescendants=0,raycasts=0,assetCalls=0,
+		profiler={bootWallMs=0,stepSamplesMs={},bootStepSamplesMs={},
+			phases={physicsMs=0,schedulerMs=0,replicationMs=0,clientMs=0},instancesCreated=0,getDescendants=0,raycasts=0,assetCalls=0,
 			maxFrameGetDescendants=0,maxFrameRaycasts=0,maxFrameInstances=0,startConnections=0,endConnections=0}},World)
 	for k,v in opts.failAssets or {} do
 		if type(k)=="number" then self.assetFaults[tostring(v)]="permission denied" else self.assetFaults[k]=v end
@@ -370,10 +369,63 @@ function World.boot(path,opts)
 	for i=1,opts.players or 1 do self:addPlayer((opts.playerNames or {})[i]) end
 	self:step(0)
 	updateServerCamera(self)
+	self.booted=true
 	self.profiler.bootWallMs=(os.clock()-start)*1000
 	self.profiler.startConnections=connections(self)
 	self.profiler.endConnections=self.profiler.startConnections
 	return self
+end
+
+local function stepDefaultWalk(client,dt)
+	if dt<=0 or not client.serverPlayer then return end
+	local keys=client.ctx.keys
+	local wDown=keys[tostring(E.KeyCode.W)]~=nil
+	local sDown=keys[tostring(E.KeyCode.S)]~=nil
+	local aDown=keys[tostring(E.KeyCode.A)]~=nil
+	local dDown=keys[tostring(E.KeyCode.D)]~=nil
+	local char=client.serverPlayer.Character
+	if not char then return end
+	local hum=char:FindFirstChildOfClass("Humanoid")
+	-- Relinquish control when a script supplies its own direction.
+	local expected=if client.__walking and client.__walkHum==hum then client.__walkDir else V.zero
+	if hum and hum.MoveDirection~=expected then
+		client.__walking,client.__walkDir=false,nil
+		return
+	end
+	if not (wDown or sDown or aDown or dDown) then
+		if hum and rawget(client,"__walking") then
+			client.__walking,client.__walkDir=false,nil
+			hum.MoveDirection=V.zero
+		end
+		return
+	end
+	local cam=client.workspace and client.workspace.CurrentCamera
+	local lv=if cam then cam.CFrame.LookVector else V.new(0,0,-1)
+	local rv=if cam then cam.CFrame.RightVector else V.new(1,0,0)
+	local fwd=V.new(lv.X,0,lv.Z)
+	local right=V.new(rv.X,0,rv.Z)
+	fwd=if fwd.Magnitude>1e-4 then fwd.Unit else V.new(0,0,-1)
+	right=if right.Magnitude>1e-4 then right.Unit else V.new(1,0,0)
+	local move=V.zero
+	if wDown then move+=fwd end
+	if sDown then move-=fwd end
+	if dDown then move+=right end
+	if aDown then move-=right end
+	if move.Magnitude<1e-4 then
+		client.__walking,client.__walkDir=false,nil
+		if hum then hum.MoveDirection=V.zero end
+		return
+	end
+	local dir=move.Unit
+	local speed=if hum then hum.WalkSpeed else 16
+	if hum then
+		client.__walking,client.__walkHum,client.__walkDir=true,hum,dir
+		hum.MoveDirection=dir
+		if hum.MoveDirection~=dir then return end
+	end
+	local piv=char:GetPivot()
+	local nextPos=piv.Position+dir*speed*dt
+	char:PivotTo(D.CFrame.lookAt(nextPos,nextPos+dir))
 end
 
 function World:step(dt)
@@ -382,8 +434,17 @@ function World:step(dt)
 	assert(dt>=0,"Negative timestep")
 	local start,p=os.clock(),self.profiler
 	local calls,rays,created=p.getDescendants,p.raycasts,p.instancesCreated
+	for _,client in self.clients do stepDefaultWalk(client,dt) end
 	local run=self.server.services.RunService
+	local phases,t=p.phases,os.clock()
+	phases.clientMs+=(t-start)*1000
+	local function finish(key)
+		local now=os.clock()
+		phases[key]+=(now-t)*1000
+		t=now
+	end
 	self.physics:step(self.server.workspace,dt)
+	finish("physicsMs")
 	run.PreAnimation:Fire(dt)
 	run.PreSimulation:Fire(dt)
 	run.Stepped:Fire(self.scheduler.now,dt)
@@ -391,7 +452,9 @@ function World:step(dt)
 	run.PostSimulation:Fire(dt)
 	run.Heartbeat:Fire(dt)
 	self.server.tweens:step(dt)
+	finish("schedulerMs")
 	self.replication:flush()
+	finish("replicationMs")
 	for _,client in self.clients do
 		updateDefaultCamera(client)
 		local cr=client.services.RunService
@@ -407,11 +470,15 @@ function World:step(dt)
 		cr.Heartbeat:Fire(dt)
 		client.tweens:step(dt)
 	end
+	finish("clientMs")
 	self.scheduler:flushDeferred()
+	finish("schedulerMs")
 	p.maxFrameGetDescendants=math.max(p.maxFrameGetDescendants,p.getDescendants-calls)
 	p.maxFrameRaycasts=math.max(p.maxFrameRaycasts,p.raycasts-rays)
 	p.maxFrameInstances=math.max(p.maxFrameInstances,p.instancesCreated-created)
-	table.insert(p.stepSamplesMs,(os.clock()-start)*1000)
+	if dt>0 or not self.booted then
+		table.insert(if dt>0 then p.stepSamplesMs else p.bootStepSamplesMs,(os.clock()-start)*1000)
+	end
 	return self
 end
 function World:stepFrames(n,fps)
@@ -442,9 +509,13 @@ end
 local function dispatch(client,kind,key,state,processed)
 	local ctx=client.ctx
 	local input=client.services.UserInputService
+	if kind~=ctx.lastInputType then
+		ctx.lastInputType=kind
+		input.LastInputTypeChanged:Fire(kind)
+	end
 	local obj={__rbxType="InputObject",UserInputType=kind,KeyCode=key,UserInputState=state,Position=V.new(ctx.mouse.X,ctx.mouse.Y,0),Delta=V.zero}
 	-- Equal native EnumItems may have distinct userdata identities.
-	local index=tostring(if kind==E.UserInputType.Keyboard then key else kind)
+	local index=tostring(if kind==E.UserInputType.Keyboard or kind==E.UserInputType.Gamepad1 then key else kind)
 	local event
 	if state==E.UserInputState.Begin then event="InputBegan" ctx.keys[index]=obj
 	elseif state==E.UserInputState.End then event="InputEnded" ctx.keys[index]=nil
@@ -464,7 +535,37 @@ local function dispatch(client,kind,key,state,processed)
 	input[event]:Fire(obj,processed or false)
 	return obj
 end
-local function keyCode(key) return if type(key)=="string" then E.KeyCode[key] else key end
+local KEY_ALIASES={
+	[" "]="Space",space="Space",
+	["0"]="Zero",["1"]="One",["2"]="Two",["3"]="Three",["4"]="Four",
+	["5"]="Five",["6"]="Six",["7"]="Seven",["8"]="Eight",["9"]="Nine",
+	arrowup="Up",up="Up",arrowdown="Down",down="Down",
+	arrowleft="Left",left="Left",arrowright="Right",right="Right",
+	enter="Return",["return"]="Return",
+	shift="LeftShift",leftshift="LeftShift",rightshift="RightShift",
+	control="LeftControl",ctrl="LeftControl",leftcontrol="LeftControl",
+	alt="LeftAlt",leftalt="LeftAlt",
+	escape="Escape",esc="Escape",backspace="Backspace",tab="Tab",
+}
+local function safeKeyEnum(name)
+	local ok,val=pcall(function() return E.KeyCode[name] end)
+	return if ok and val~=nil then val else nil
+end
+local function keyCode(key)
+	if type(key)~="string" then return key end
+	local exact=safeKeyEnum(key)
+	if exact then return exact end
+	local mapped=KEY_ALIASES[string.lower(key)]
+	if mapped then
+		local v=safeKeyEnum(mapped)
+		if v then return v end
+	end
+	if #key==1 and key:match("%a") then
+		local v=safeKeyEnum(string.upper(key))
+		if v then return v end
+	end
+	return E.KeyCode.Unknown
+end
 function Client:keyDown(key) return dispatch(self,E.UserInputType.Keyboard,keyCode(key),E.UserInputState.Begin) end
 function Client:keyUp(key) return dispatch(self,E.UserInputType.Keyboard,keyCode(key),E.UserInputState.End) end
 function Client:pressKey(key,hold)
@@ -476,6 +577,22 @@ function Client:moveMouse(x,y)
 	self.ctx.mouse=V2.new(x,y)
 	return dispatch(self,E.UserInputType.MouseMovement,E.KeyCode.Unknown,E.UserInputState.Change)
 end
+local function clickWorld(self,x,y)
+	local ray=self.workspace.CurrentCamera:ViewportPointToRay(x,y)
+	local hit=self.workspace:Raycast(ray.Origin,ray.Direction*10000)
+	local part=hit and hit.Instance
+	while part and part~=self.workspace do
+		local detector=part:FindFirstChildOfClass("ClickDetector")
+		if detector then
+			detector.MouseClick:Fire(self.player)
+			local server=self.clientToServer[detector]
+			if server then server.MouseClick:Fire(self.serverPlayer) end
+			return detector
+		end
+		part=part.Parent
+	end
+end
+
 function Client:clickScreen(x,y)
 	self:moveMouse(x,y)
 	local gui=self.layout:hitTest(self.playerGui,x,y,self.viewport,self.guiInset)
@@ -494,19 +611,7 @@ function Client:clickScreen(x,y)
 		elseif gui:IsA("TextBox") then self.ctx.focus=gui gui.Focused:Fire() end
 		return gui
 	end
-	local ray=self.workspace.CurrentCamera:ViewportPointToRay(x,y)
-	local hit=self.workspace:Raycast(ray.Origin,ray.Direction*10000)
-	local part=hit and hit.Instance
-	while part and part~=self.workspace do
-		local detector=part:FindFirstChildOfClass("ClickDetector")
-		if detector then
-			detector.MouseClick:Fire(self.player)
-			local server=self.clientToServer[detector]
-			if server then server.MouseClick:Fire(self.serverPlayer) end
-			return detector
-		end
-		part=part.Parent
-	end
+	return clickWorld(self,x,y)
 end
 local function center(client,obj)
 	local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
@@ -515,6 +620,115 @@ local function center(client,obj)
 	if pos.X<0 or pos.Y<0 or pos.X>=client.viewport.X or pos.Y>=client.viewport.Y then return end
 	local hit=client.layout:hitTest(client.playerGui,pos.X,pos.Y,client.viewport,client.guiInset)
 	if hit==obj or (hit and obj:IsDescendantOf(hit)) then return pos end
+end
+local function visibleButtons(client)
+	local out={}
+	for _,obj in client.playerGui:_rawDescendants() do
+		if obj:IsA("GuiButton") then
+			local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
+			if rec and rec.effectiveVisible and rec.absSize.X>0 and rec.absSize.Y>0 then
+				local p=rec.absPos+rec.absSize*.5
+				if p.X>=0 and p.Y>=0 and p.X<client.viewport.X and p.Y<client.viewport.Y then
+					local hit=client.layout:hitTest(client.playerGui,p.X,p.Y,client.viewport,client.guiInset)
+					if hit==obj or (hit and obj:IsDescendantOf(hit)) then table.insert(out,obj) end
+				end
+			end
+		end
+	end
+	return out
+end
+function Client:setInputMode(mode)
+	mode=string.lower(tostring(mode or "desktop"))
+	local ctx=self.ctx
+	local input=self.services.UserInputService
+	local guiSvc=self.services.GuiService
+	if ctx.inputMode==mode then return mode end
+	local disconnect=ctx.inputMode=="gamepad"
+	ctx.inputMode,self.inputMode=mode,mode
+	if disconnect then input.GamepadDisconnected:Fire(E.UserInputType.Gamepad1) end
+	if mode=="touch" then
+		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=true,false,false,false
+		input.PreferredInput=E.PreferredInput.Touch
+		guiSvc.TouchControlsEnabled=true
+		ctx.lastInputType=E.UserInputType.Touch
+		input.LastInputTypeChanged:Fire(E.UserInputType.Touch)
+	elseif mode=="gamepad" then
+		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,false,false,true
+		input.PreferredInput=E.PreferredInput.Gamepad
+		guiSvc.TouchControlsEnabled=false
+		ctx.lastInputType=E.UserInputType.Gamepad1
+		input.GamepadConnected:Fire(E.UserInputType.Gamepad1)
+		input.LastInputTypeChanged:Fire(E.UserInputType.Gamepad1)
+	else
+		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,true,true,false
+		input.PreferredInput=E.PreferredInput.KeyboardAndMouse
+		guiSvc.TouchControlsEnabled=false
+		ctx.lastInputType=E.UserInputType.MouseMovement
+		input.LastInputTypeChanged:Fire(E.UserInputType.MouseMovement)
+	end
+	return mode
+end
+function Client:tapScreen(x,y)
+	local ctx=self.ctx
+	local input=self.services.UserInputService
+	ctx.mouse=V2.new(x,y)
+	local gui=self.layout:hitTest(self.playerGui,x,y,self.viewport,self.guiInset)
+	local down=dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.Begin,gui~=nil)
+	input.TouchStarted:Fire(down,gui~=nil)
+	if gui then
+		gui.InputBegan:Fire(down)
+		gui.TouchTap:Fire({V2.new(x,y)})
+	end
+	input.TouchTap:Fire({V2.new(x,y)},gui~=nil)
+	local up=dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.End,gui~=nil)
+	input.TouchEnded:Fire(up,gui~=nil)
+	if gui then
+		gui.InputEnded:Fire(up)
+		if gui:IsA("GuiButton") then
+			gui.MouseButton1Click:Fire()
+			gui.Activated:Fire(up,1)
+		elseif gui:IsA("TextBox") then ctx.focus=gui gui.Focused:Fire() end
+		return gui
+	end
+	local detector=clickWorld(self,x,y)
+	input.TouchTapInWorld:Fire(V2.new(x,y),false)
+	return detector
+end
+function Client:pressGamepad(buttonName,hold)
+	local kc=keyCode(buttonName)
+	local down=dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.Begin)
+	local guiSvc=self.services.GuiService
+	if guiSvc.GuiNavigationEnabled then
+		local cur=guiSvc.SelectedObject
+		if kc==E.KeyCode.DPadRight or kc==E.KeyCode.DPadDown or kc==E.KeyCode.DPadLeft or kc==E.KeyCode.DPadUp then
+			local btns=visibleButtons(self)
+			if #btns>0 then
+				local idx=table.find(btns,cur) or 0
+				if kc==E.KeyCode.DPadRight or kc==E.KeyCode.DPadDown then
+					idx=(idx%#btns)+1
+				else
+					idx=if idx<=1 then #btns else idx-1
+				end
+				local nxt=btns[idx]
+				if cur and cur~=nxt then cur.SelectionLost:Fire() end
+				guiSvc:_rawSet("SelectedObject",nxt,false)
+				if nxt and nxt~=cur then nxt.SelectionGained:Fire() end
+			end
+		elseif kc==E.KeyCode.ButtonA and cur and cur:IsA("GuiButton") then
+			local rec=self.layout:getRecord(cur,self.playerGui,self.viewport,self.guiInset)
+			if rec and rec.effectiveVisible then
+				cur.MouseButton1Click:Fire()
+				cur.Activated:Fire(down,1)
+			end
+		end
+	end
+	if hold and hold>0 then
+		self.scheduler:delay(hold,function()
+			if not self.removed then dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.End) end
+		end)
+	else
+		dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.End)
+	end
 end
 function Client:clickGui(key)
 	local obj=lookup(self.playerGui,key,"GuiObject")

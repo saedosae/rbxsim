@@ -1,33 +1,50 @@
 ---
 name: rbxsim
-description: Studio-free parallel Roblox testing, --overlay patch verification, profiling, UI safe-rail audits, headless PNG/MP4 capture, and live web inspection.
+description: Studio-free parallel Roblox testing, rapid proto scaffolding, pre-Studio quality gate (gate), hot-reloading browser inspector (serve --watch), --overlay patch verification, profiling, multi-device input/UI audits, and headless PNG/MP4 capture.
 ---
 
 # rbxsim Skill
 
-Use `rbxsim` (`C:\Users\pwen\.local\bin\rbxsim.cmd`, or `lune run C:\Users\pwen\Documents\development\roblox\rbxsim\src\cli.luau -- ...`) whenever testing Roblox game features, multiplayer flows, staged patches, startup/per-frame profiling, asset 403 resilience, or UI layouts in parallel **without** locking Roblox Studio (`studioctl`).
+Use `rbxsim` (`C:\Users\pwen\.local\bin\rbxsim.cmd`, or `lune run C:\Users\pwen\Documents\development\roblox\rbxsim\src\cli.luau -- ...`) whenever prototyping ideas or testing Roblox game features, multiplayer replication, staged patches, startup/per-frame profiling, asset 403 resilience, multi-device input/UI layouts, or headless visual previews **without** locking Roblox Studio (`studioctl`).
 
-## CLI Commands
+## Daily Fast Loop
 
-- `rbxsim selftest` — Run all 67 unit & integration checks (`tests/run_all.luau`).
-- `rbxsim boot <project> [flags]` — Boot Server + N Clients (`--players N`), advance `--seconds S` at `--fps N`, and fail on runtime errors (`--json` for machine-readable output).
-  - `--overlay <dir>` *(repeatable)*: virtually override or add files (e.g. `client/MyFeature.luau`, `src/shared/Config.luau`) **in memory** over a read-only game folder. Original files on disk are untouched, so multiple threads test diffs concurrently with zero `src/` lock contention.
-  - `--profile`: print `bootWallMs`, `avgStepMs`, `maxStepMs`, `instancesCreated`, `getDescendants`, `maxFrameGetDescendants`, `raycasts`, `assetCalls`, and `startConnections` vs `endConnections`.
-  - `--fail-assets <pattern>` *(repeatable)*: simulate `AssetDelivery403InvalidPermission` for matching `rbxassetid://` loads and print failed asset audit counts.
-  - `--audit-resolutions 1280x720,844x390`: run 2D GUI layout & bottom safe-rail checks across desktop & mobile resolutions.
-- `rbxsim test <project> <scenario.luau> [flags]` — Run a deterministic scenario script. Scenarios receive `ctx = { SimWorld, projectPath, rbxsimRoot, args, sim, boot, capture, render }`.
-- `rbxsim capture <project> [flags]` — Render PNG (`--png` / `--out`), multi-frame contact sheet (`--sheet`, `--cols`), or H.264 MP4 (`--mp4`, `--fps`) via `renderer/render.py` + `ffmpeg`. Add `--debug-ui` to draw bounding boxes over GUI controls.
-- `rbxsim serve <project> [--port 0] [--players N]` — Launch the live zero-build browser inspector & interactive Luau console (`viewer/index.html`) on an ephemeral port.
-- `rbxsim eval <project> [--dm server|client] (--code "..." | -f file.luau) [--seconds S]` — Boot, advance `S` seconds, evaluate Luau inside the selected VM, and print the result.
+1. **Prototype a fresh idea in 1 second (`rbxsim proto` + `rbxsim serve`):**
+   - `rbxsim proto <dir> [--template basic|arena|tycoon] [--port 34876]` — creates a complete Rojo project (`default.project.json`, `sync.ps1`, `.gitignore`, `src/shared/{Config,Net}.luau`, server & client, passing `luau-lsp analyze` and 0 UI issues across desktop & phone).
+   - `rbxsim proto` **refuses to overwrite**: if any target file exists or `<dir>/src` is non-empty it errors naming the paths; pass `--force` to overwrite.
+   - `rbxsim serve <dir> --players 2` — boots a live hot-reloading browser Studio (`--watch` is on by default; saving any `.luau`/`.json`/`.rbxm` file auto-reboots & preserves viewport/input mode) with Desktop 1280x720 / Compact 800x450 / Phone 667x375 / Mobile 844x390 viewport presets, Mouse/Touch/Gamepad input switching, WASD avatar walking, **Overview** framing, Explorer/Properties, Network log, and live Luau Eval.
+   - Viewer controls: **Speed**, play/pause, **Step 1** / **Step 10**, **Reset**, **+ Add Player** / **− Player**, **View** selector (server / each client), **Size** and **Input** selectors, **UI Debug** overlay, **FreeCam Orbit** (drag look, wheel dolly, `WASD`/`Q`/`E` move), **Overview**, **Reset Cam**, and a **Gamepad bar** (D-Pad, A, B) shown in Gamepad mode. Clicking a 3D part selects it (Explorer + Properties inspection) and the click is also forwarded to the game (ClickDetectors / touch taps).
+   - **Tune warning:** edits are live-only and never saved to files. Click **Copy as Luau** in the `Tune` tab and paste the lines into `Config.luau` *before* editing/saving files, because the next hot-reload resets every Tune value.
+   - Viewer extras: **Snap** button (downloads `rbxsim_<view>_f<frame>.png` and writes `<project>/_preview/snap_<n>.png` server-side); **Alt hotkeys** (never forwarded to the game): `Alt+P` play/pause, `Alt+.` step 1 frame, `Alt+O` Overview, `Alt+R` Reset Cam, `Alt+S` Snap; **Tune** tab: edit top-level number/boolean `ReplicatedStorage.Shared.Config` keys live on Server + all Clients (applies only to code that reads `Config.<Key>` at runtime; boot-cached values need a reload) and **Copy as Luau** the changed `Key = value,` lines; reload badge shows `Reloaded #N · file · ms` (auto-hides after 4s, green flash on the viewport) or the first line of a reload error in red while keeping the last frame.
+2. **Pre-Studio Quality Gate (`rbxsim gate`):**
+   - `rbxsim gate <project> [--overlay <staged_dir>] --analyze --capture-dir <dir>/_preview`
+   - Runs VS Code `luau-lsp analyze` (including staged overlays without modifying live `src/`), boots 2 players with `--profile`, audits UI across `1280x720`, `800x450`, and `667x375` mobile safe rails, reports perf budgets (`maxFrameGetDescendants=0`, `avgStepMs`) and hanging `WaitForChild` counts, and captures `desktop_1280x720.png`, `mobile_667x375.png`, and `overview.png`.
+   - **Scoped analyze:** `--analyze-scope touched|all`. Default is `touched` when `--overlay` is given (only the overlay's `.luau` files are analyzed and can fail the gate — fast even on 172K-line TAABS), else `all` (whole `src/`, same as `sync.ps1`). Without overlays `touched` means `git diff HEAD` + untracked files under `src/` (falls back to `all` if git is unavailable); an empty touched list is a PASS. Baseline diagnostics in other files are summarized as `baseline: X in Y untouched files (ignored)`. `--analyze-max N` (default 25) caps printed/`--json` diagnostics (`analyze = { ran, scope, ok, errorCount, warningCount, baselineIgnored, diagnostics }`).
+   - **What fails `gate` (exit 1):** analyze errors (with `--analyze`), a failed scenario, runtime script errors, and UI issues under `--strict-ui`. **What only reports:** perf budgets (`PERF WARN` / `perfFlags` in `--json`) and `hangingWaits` counts never change the exit code; tighten them yourself by reading the JSON. `--fail-assets` faults appear in `assets.failed`.
+   - `--scenario file.luau` runs a scenario (same `ctx` as `rbxsim test`) after boot, before the UI audit and captures; a thrown error or `return false` makes `GATE: FAIL` (`scenario = { ok, error }` in `--json`).
+   - `--no-telemetry` omits the `t= f= errs=` pill from captured PNGs (it sits top-left; short form below 900px wide).
 
-## Scenario Authoring Helpers
+## All CLI Commands
+
+- `rbxsim selftest` — Run all unit & integration specs (`tests/run_all.luau`). `RBXSIM_SPEC=gui_and_visual` (comma list allowed: `core,engine,multiplayer,gui_and_visual`) runs a subset; `tests/render_zbuffer.py` is the fast renderer z-buffer check and also runs from `gui_and_visual`.
+- `rbxsim proto <dir> [--template basic|arena|tycoon] [--port N] [--force]` — Scaffold a playable Rojo prototype that already passes `rbxsim gate --analyze --strict-ui`.
+- `rbxsim gate <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]... [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N] [--scenario FILE] [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--json]` — One-command pre-Studio quality gate.
+- `rbxsim boot <project> [flags]` — Boot Server + N Clients (`--players N`), advance `--seconds S` at `--fps N`, and fail on runtime errors (`--json`, `--overlay`, `--profile`, `--fail-assets`, `--audit-resolutions 1280x720,844x390`). Unknown options exit 2 (`unknown option --x`); a bad `WxH` exits 1.
+- `rbxsim test <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]... [--profile] [--allow-errors] [--json]` — Run a deterministic scenario script (`--allow-errors` keeps runtime script errors from failing the run). Scenarios receive `ctx = { SimWorld, projectPath, rbxsimRoot, args, sim, boot, capture, render }`.
+- `rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution WxH] [--overlay DIR]... [--script scenario.luau] [--overview] [--png out.png | --out out.png] [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry]` — Render PNG, contact sheet, or H.264 MP4 via `renderer/render.py` + `ffmpeg`. `--view` picks `server` or `client:N`, `--resolution` sets the viewport, `--script` runs a scenario before capturing, `--overview` frames the whole 3D scene, `--debug-ui` draws GUI bounding boxes, `--no-telemetry` drops the status pill.
+- `rbxsim serve <project> [--port 0] [--players N] [--overlay DIR]... [--no-watch]` — Launch live browser Inspector & Luau console with automatic file-change hot-reload.
+- `rbxsim eval <project> [--dm server|client] (--code "..." | -f file.luau | --file file.luau) [--seconds S]` — Boot, advance `S` seconds, evaluate Luau inside the selected VM, and print the result.
+
+## Scenario & Multi-Device Authoring Helpers
 
 Inside `scenario.luau` (`local ctx = ...; local sim = ctx.sim`):
 - `sim:advance(seconds, fps?)` / `sim:stepFrames(n, fps?)` / `sim:step(dt?)`
 - `sim:addPlayer(name?, userId?)`, `sim:removePlayer(nameOrPlayer)`, `sim:getClient(1)`, `sim:getServer()`
-- `client:clickGui(nameOrPath)`, `client:clickText(substring)`, `client:clickScreen(x, y)`, `client:pressKey(keyCode, holdSec?)`, `client:fireRemote(remote, ...)`, `client:eval(code)`, `sim:evalServer(code)`
+- `client:clickGui(nameOrPath)`, `client:clickText(substring)`, `client:clickScreen(x, y)`
+- `client:setInputMode("desktop"|"touch"|"gamepad")`, `client:tapScreen(x, y)`, `client:pressGamepad("DPadRight"|"ButtonA"|...)`
+- `client:pressKey(keyCode, holdSec?)`, `client:keyDown("W")` + `sim:advance(...)` (drives avatar walking under `Custom` camera), `client:fireRemote(remote, ...)`, `client:eval(code)`, `sim:evalServer(code)`
 - `sim:setCamera(pos, lookAt, fov?)` / `sim:clearCameraOverride()` — inspect any 3D angle cleanly across multi-angle contact sheets
-- `sim:auditUI(clientIdx?, { viewport = Vector2.new(844, 390) })` — detect off-screen buttons, degenerate sizes, and sibling overlaps
+- `sim:auditUI(clientIdx?, { viewport = Vector2.new(667, 375) })` — detect off-screen buttons, bottom safe-rail violations, degenerate sizes, and sibling overlaps
 - `sim:setAssetFault(pattern, errMsg)`, `sim:getAssetLog()`, `sim:getProfile()`, `sim:getHangingWaits()`, `sim:assertNoErrors()`
 
 ## Extending `rbxsim` for New Roblox APIs

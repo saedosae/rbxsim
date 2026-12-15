@@ -1088,4 +1088,519 @@ return function(t)
 			error(err, 0)
 		end
 	end)
+
+	t.test("Multi-device input: setInputMode, tapScreen, pressGamepad navigation, and lowercase keys", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			ui(c, [[
+				local UIS = game:GetService("UserInputService")
+				_G.dev = { a = 0, b = 0, worldTaps = 0, lastType = nil }
+				UIS.LastInputTypeChanged:Connect(function(t) _G.dev.lastType = tostring(t) end)
+				UIS.TouchTapInWorld:Connect(function() _G.dev.worldTaps += 1 end)
+				local a = new("TextButton", { Name = "BtnA", Text = "A", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(100, 100) })
+				local b = new("TextButton", { Name = "BtnB", Text = "B", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(220, 100) })
+				a.Activated:Connect(function() _G.dev.a += 1 end)
+				b.Activated:Connect(function() _G.dev.b += 1 end)
+			]])
+			c:setInputMode("touch")
+			t.eq(c:eval("return game:GetService('UserInputService').TouchEnabled"), true)
+			t.eq(c:eval("return game:GetService('GuiService').TouchControlsEnabled"), true)
+			c:tapScreen(150, 120 + c.guiInset.Y)
+			c:tapScreen(10, 10)
+			t.eq(c:eval("return _G.dev.a"), 1)
+			t.eq(c:eval("return _G.dev.worldTaps"), 1)
+
+			c:setInputMode("gamepad")
+			t.eq(c:eval("return game:GetService('UserInputService').GamepadEnabled"), true)
+			c:pressGamepad("DPadRight")
+			c:pressGamepad("ButtonA")
+			c:pressGamepad("DPadRight")
+			c:pressGamepad("ButtonA")
+			t.eq(c:eval("return _G.dev.a"), 2)
+			t.eq(c:eval("return _G.dev.b"), 1)
+
+			c:setInputMode("desktop")
+			t.eq(c:eval("return game:GetService('UserInputService').KeyboardEnabled"), true)
+			c:keyDown("w")
+			t.eq(c:eval("return game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W)"), true)
+			c:keyUp("w")
+			t.eq(c:eval("return game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W)"), false)
+		end)
+	end)
+
+	t.test("Default WASD avatar walking moves Character and follows camera", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			local p0 = c.serverPlayer.Character:GetPivot().Position
+			c:keyDown("W")
+			sim:advance(0.5, 30)
+			c:keyUp("W")
+			local p1 = c.serverPlayer.Character:GetPivot().Position
+			t.ok(p1.Z < p0.Z - 4, "character moved forward: " .. tostring(p1.Z) .. " vs " .. tostring(p0.Z))
+			local camPos = Snapshot.capture(sim, "client:1").camera.pos
+			t.ok(camPos[3] < 10, "follow camera moved with avatar: z=" .. tostring(camPos[3]))
+		end)
+	end)
+
+	t.test("Server setViewport, setInputMode, tap, gamepad, and --watch live hot-reload", function()
+		local root = tempDir("srvwatch")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE .. "\nworkspace:SetAttribute('Ver', 1)",
+			["src/shared/Placeholder.luau"] = "return {}",
+		})
+		local live = SimWorld.boot(root, { players = 1 })
+		local server = Server.start(live, {
+			port = 0,
+			fps = 30,
+			watchPaths = { root .. "/src" },
+			watchInterval = 0.1,
+			reboot = function()
+				return SimWorld.boot(root, { players = 1 })
+			end,
+		})
+		local ok, err = pcall(function()
+			local _, st = request("GET", server.url .. "/api/state")
+			t.eq(st.watching, true)
+			t.eq(st.reloadCount, 0)
+			t.eq(st.viewport, { 1280, 720 })
+			t.eq(st.inputMode, "desktop")
+
+			request("POST", server.url .. "/api/control", { action = "setViewport", width = 667, height = 375 })
+			request("POST", server.url .. "/api/control", { action = "setInputMode", mode = "touch" })
+			local _, sn = request("GET", server.url .. "/api/snapshot?view=client:1")
+			t.eq(sn.meta.viewport, { 667, 375 })
+			local _, st2 = request("GET", server.url .. "/api/state")
+			t.eq(st2.inputMode, "touch")
+
+			ui(server.state.sim.clients[1], [[
+				_G.n = 0
+				local b = new("TextButton", { Name = "TouchBtn", Text = "T", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(40, 40) })
+				b.Activated:Connect(function() _G.n += 1 end)
+			]])
+			local inset = server.state.sim.clients[1].guiInset.Y
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "tap", x = 80, y = 60 + inset })
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "gamepad", button = "DPadRight" })
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "gamepad", button = "ButtonA" })
+			t.eq(server.state.sim.clients[1]:eval("return _G.n"), 2)
+
+			fs.writeFile(root .. "/src/server/Scene.server.luau", SCENE .. "\nworkspace:SetAttribute('Ver', 2)")
+			local reloaded = false
+			for _ = 1, 25 do
+				task.wait(0.1)
+				local _, sAfter = request("GET", server.url .. "/api/state")
+				if sAfter.reloadCount >= 1 then
+					reloaded = true
+					break
+				end
+			end
+			t.ok(reloaded, "file edit triggered hot-reload")
+			local _, ev = request("POST", server.url .. "/api/eval", { view = "server", code = "workspace:GetAttribute('Ver')" })
+			t.eq(ev.result, "2")
+			local _, snAfter = request("GET", server.url .. "/api/snapshot?view=client:1")
+			t.eq(snAfter.meta.viewport, { 667, 375 }, "viewport preserved after reload")
+		end)
+		server.stop()
+		pcall(function()
+			server.state.sim:destroy()
+		end)
+		pcall(function()
+			live:destroy()
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("CLI proto and gate (--analyze --strict-ui --capture-dir) succeed across templates", function()
+		for _, tpl in { "basic", "arena", "tycoon" } do
+			local root = tempDir("proto_" .. tpl)
+			local ok, err = pcall(function()
+				local pr = runCli({ "proto", root, "--template", tpl })
+				t.eq(pr.code, 0, pr.stdout .. pr.stderr)
+				local args = { "gate", root, "--analyze", "--strict-ui", "--seconds", "1.2", "--json" }
+				local capDir = root .. "/_preview"
+				if tpl == "arena" then
+					table.insert(args, "--capture-dir")
+					table.insert(args, capDir)
+				end
+				local gt = runCli(args)
+				t.eq(gt.code, 0, tpl .. " gate failed:\n" .. gt.stdout .. gt.stderr)
+				local data = serde.decode("json", gt.stdout)
+				t.eq(data.ok, true)
+				t.eq(data.analyze.ok, true, tpl .. " analyzer: " .. tostring(data.analyze.output))
+				t.eq(data.analyze.warnings, 0, tpl .. " analyzer warnings: " .. tostring(data.analyze.output))
+				t.eq(data.totalUiIssues, 0, tpl .. " UI issues")
+				if tpl == "arena" then
+					for _, name in { "desktop_1280x720.png", "mobile_667x375.png", "overview.png" } do
+						local p = capDir .. "/" .. name
+						t.ok(fs.isFile(p) and #fs.readFile(p) > 1024, "missing/small capture: " .. p)
+					end
+				end
+			end)
+			pcall(fs.removeDir, root)
+			if not ok then
+				error(err, 0)
+			end
+		end
+	end)
+
+	t.test("Templates.scaffold refuses to overwrite non-empty src/ without --force", function()
+		local Templates = require("../src/engine/Templates")
+		local root = tempDir("tplguard")
+		local ok, err = pcall(function()
+			writeFiles(root, {
+				["src/server/Keep.server.luau"] = "-- keep me",
+			})
+			local overwrote = pcall(function()
+				Templates.scaffold(root, { template = "basic" })
+			end)
+			t.eq(overwrote, false, "scaffold must refuse non-empty src without --force")
+			t.eq(fs.readFile(root .. "/src/server/Keep.server.luau"), "-- keep me")
+			local forced = Templates.scaffold(root, { template = "basic", force = true })
+			t.eq(forced.template, "basic")
+			t.ok(fs.isFile(root .. "/default.project.json"))
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("Touch tapScreen activates 3D ClickDetector when no GUI is hit", function()
+		local clickScene = [[
+			local p = Instance.new("Part")
+			p.Name = "TapBox"
+			p.Anchored = true
+			p.Size = Vector3.new(10, 10, 4)
+			p.Position = Vector3.new(0, 3, 0)
+			local cd = Instance.new("ClickDetector")
+			cd.MaxActivationDistance = 128
+			cd.MouseClick:Connect(function(plr)
+				workspace:SetAttribute("TappedBy", plr.Name)
+			end)
+			cd.Parent = p
+			p.Parent = workspace
+		]]
+		local sim, cleanup = boot({ ["src/server/TapBox.server.luau"] = clickScene })
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			c:setInputMode("touch")
+			c:tapScreen(640, 360)
+			t.eq(sim:evalServer("return workspace:GetAttribute('TappedBy')"), "Player1")
+		end)
+	end)
+
+	t.test("Server validates inputMode, exposes reload telemetry, and serves capture action", function()
+		local root = tempDir("srvphaseb")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE .. "\nworkspace:SetAttribute('Tag', 1)",
+			["src/shared/Placeholder.luau"] = "return {}",
+		})
+		local live = SimWorld.boot(root, { players = 1 })
+		local capturedCount = 0
+		local server = Server.start(live, {
+			port = 0,
+			fps = 30,
+			watchPaths = { root .. "/src" },
+			watchInterval = 0.1,
+			reboot = function()
+				return SimWorld.boot(root, { players = 1 })
+			end,
+			onCapture = function(_, view)
+				capturedCount += 1
+				return root .. "/_preview/snap_" .. tostring(capturedCount) .. "_" .. tostring(view) .. ".png"
+			end,
+		})
+		local ok, err = pcall(function()
+			local badMode = request("POST", server.url .. "/api/control", { action = "setInputMode", mode = "banana" })
+			t.eq(badMode.statusCode, 400, "invalid inputMode rejected with 400")
+			local capRes, capBody = request("POST", server.url .. "/api/control", { action = "capture" })
+			t.eq(capRes.statusCode, 200)
+			t.eq(capBody.ok, true)
+			t.contains(capBody.path, "snap_1_")
+
+			fs.writeFile(root .. "/src/server/Scene.server.luau", SCENE .. "\nworkspace:SetAttribute('Tag', 2)")
+			local stAfter
+			for _ = 1, 25 do
+				task.wait(0.1)
+				local _, st = request("GET", server.url .. "/api/state")
+				if st.reloadCount >= 1 then
+					stAfter = st
+					break
+				end
+			end
+			t.ok(stAfter ~= nil, "hot-reload finished")
+			t.eq(type(stAfter.lastReloadMs), "number")
+			t.contains(tostring(stAfter.lastChangedPath), "Scene.server.luau")
+		end)
+		server.stop()
+		pcall(function()
+			server.state.sim:destroy()
+		end)
+		pcall(function()
+			live:destroy()
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("CLI gate --scenario, --analyze-scope touched, and --no-telemetry work end to end", function()
+		local root = tempDir("gatescope")
+		local ov = tempDir("gateov")
+		local capDir = root .. "/_preview"
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE,
+			["src/shared/Placeholder.luau"] = "return {}",
+			["src/shared/UntouchedBroken.luau"] = "--!strict\nlocal bad: number = 'oops'\nreturn bad\n",
+		})
+		writeFiles(ov, {
+			["client/OverlayClean.client.luau"] = "--!nonstrict\nlocal x = 1\nassert(x == 1)\n",
+		})
+		local passScen = root .. "/pass.luau"
+		local failScen = root .. "/fail.luau"
+		fs.writeFile(passScen, "local ctx = ...\nctx.sim:evalServer('workspace:SetAttribute(\"RanScen\", true)')\nreturn true\n")
+		fs.writeFile(failScen, "return false\n")
+		local ok, err = pcall(function()
+			local res = runCli({
+				"gate",
+				root,
+				"--overlay",
+				ov,
+				"--analyze",
+				"--scenario",
+				passScen,
+				"--capture-dir",
+				capDir,
+				"--no-telemetry",
+				"--seconds",
+				"0.2",
+				"--json",
+			})
+			t.eq(res.code, 0, res.stdout .. res.stderr)
+			local data = serde.decode("json", res.stdout)
+			t.eq(data.ok, true)
+			t.eq(data.analyze.scope, "touched")
+			t.eq(data.analyze.ok, true)
+			t.eq(data.analyze.errorCount, 0)
+			t.eq(data.scenario.ok, true)
+			t.ok(fs.isFile(capDir .. "/desktop_1280x720.png"))
+
+			local allRes = runCli({
+				"gate",
+				root,
+				"--overlay",
+				ov,
+				"--analyze",
+				"--analyze-scope",
+				"all",
+				"--seconds",
+				"0.2",
+				"--json",
+			})
+			t.eq(allRes.code, 1, "scope=all catches untouched UntouchedBroken error")
+			local allData = serde.decode("json", allRes.stdout)
+			t.eq(allData.analyze.ok, false)
+			t.ok(allData.analyze.errorCount >= 1)
+
+			local failRes = runCli({ "gate", root, "--scenario", failScen, "--seconds", "0.2", "--json" })
+			t.eq(failRes.code, 1)
+			local failData = serde.decode("json", failRes.stdout)
+			t.eq(failData.ok, false)
+			t.eq(failData.scenario.ok, false)
+		end)
+		pcall(fs.removeDir, root)
+		pcall(fs.removeDir, ov)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	-----------------------------------------------------------------------
+	-- Audit T1: renderer z-buffer regressions (Python, no Lune VM needed)
+	-----------------------------------------------------------------------
+	t.test("renderer z-buffer regressions pass (tests/render_zbuffer.py)", function()
+		local python
+		for _, exe in { "python", "py", "python3" } do
+			local launched, res = pcall(process.exec, exe, { "--version" })
+			if launched and res.ok then
+				python = exe
+				break
+			end
+		end
+		t.ok(python ~= nil, "python not found on PATH")
+		local result = process.exec(python, { ROOT .. "/tests/render_zbuffer.py" })
+		t.ok(result.ok, "render_zbuffer.py exit " .. tostring(result.code) .. ":\n" .. result.stdout .. result.stderr)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Audit T2: CLI argument-parsing contract
+	-----------------------------------------------------------------------
+	t.test("CLI rejects bad arguments with documented exit codes and messages", function()
+		local root = tempDir("cliargs")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Main.server.luau"] = "print('args')",
+			["src/shared/Placeholder.luau"] = "return {}",
+		})
+		local function expect(args: { string }, code: number, text: { string })
+			local res = runCli(args)
+			local out = res.stdout .. res.stderr
+			t.eq(res.code, code, table.concat(args, " ") .. " -> " .. out)
+			for _, needle in text do
+				t.contains(out, needle)
+			end
+		end
+		local ok, err = pcall(function()
+			expect({ "boot", root, "--bogus-flag" }, 2, { "unknown option --bogus-flag" })
+			expect({ "gate", root, "--analyze-scope", "bogus" }, 1, { "--analyze-scope must be 'touched' or 'all'" })
+			expect({ "boot", root, "--port" }, 2, { "expects a value" })
+			expect({ "boot", root, "--audit-resolutions", "12by4" }, 1, { "invalid resolution" })
+			expect({ "proto", root .. "/proto_out", "--template", "nope" }, 1, { "basic", "arena", "tycoon" })
+			t.ok(not fs.isDir(root .. "/proto_out"), "bad template writes nothing")
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	-----------------------------------------------------------------------
+	-- Audit T3: gate policy (what reports vs. what fails) and --fail-assets
+	-----------------------------------------------------------------------
+	t.test("gate reports perf budgets without failing, fails on --strict-ui, and surfaces --fail-assets", function()
+		local root = tempDir("gatepolicy")
+		local project = [[{
+  "name": "GatePolicy",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": { "$className": "ServerScriptService", "$path": "src/server" },
+    "ReplicatedStorage": { "$className": "ReplicatedStorage", "$path": "src/shared" },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": { "$className": "StarterPlayerScripts", "$path": "src/client" }
+    }
+  }
+}]]
+		writeFiles(root, {
+			["default.project.json"] = project,
+			["src/shared/Placeholder.luau"] = "return {}",
+			["src/server/Main.server.luau"] = [[
+				game:GetService("RunService").Heartbeat:Connect(function()
+					local _ = workspace:GetDescendants()
+				end)
+				pcall(function()
+					return game:GetService("AssetService"):CreateMeshPartAsync("rbxassetid://666")
+				end)
+			]],
+			["src/client/Main.client.luau"] = [[
+				local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+				local sg = Instance.new("ScreenGui")
+				sg.Parent = pg
+				local b = Instance.new("TextButton")
+				b.Name = "Lost"
+				b.Text = "Lost"
+				b.Size = UDim2.fromOffset(120, 40)
+				b.Position = UDim2.fromOffset(20, 5000)
+				b.Parent = sg
+			]],
+		})
+		local ok, err = pcall(function()
+			local base = { "gate", root, "--seconds", "0.3", "--max-frame-descendants", "0", "--json" }
+			local function withArgs(...: string)
+				local out = table.clone(base)
+				for _, a in { ... } do
+					table.insert(out, a)
+				end
+				return runCli(out)
+			end
+
+			local perf = withArgs("--fail-assets", "rbxassetid://666")
+			t.eq(perf.code, 0, "perf budgets and failed assets are reported, not fatal: " .. perf.stdout .. perf.stderr)
+			local data = serde.decode("json", perf.stdout)
+			t.eq(data.ok, true)
+			t.ok(type(data.perfFlags) == "table" and #data.perfFlags >= 1, "tight budget fills perfFlags")
+			t.ok(data.assets ~= nil and #data.assets.failed >= 1, "--fail-assets fault surfaces in assets.failed")
+			t.ok(data.totalUiIssues >= 1, "off-screen button is audited even without --strict-ui")
+
+			local strict = withArgs("--strict-ui")
+			t.eq(strict.code, 1, "--strict-ui fails on the off-screen button")
+			t.eq(serde.decode("json", strict.stdout).ok, false)
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	-----------------------------------------------------------------------
+	-- Audit T4: hot-reload recovers from a syntax error
+	-----------------------------------------------------------------------
+	t.test("hot-reload keeps the last snapshot on a syntax error and recovers when fixed", function()
+		local root = tempDir("srvsyntax")
+		local scenePath = root .. "/src/server/Scene.server.luau"
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE .. "\nworkspace:SetAttribute('Ver', 1)",
+			["src/shared/Placeholder.luau"] = "return {}",
+		})
+		local live = SimWorld.boot(root, { players = 1 })
+		local server = Server.start(live, {
+			port = 0,
+			fps = 30,
+			watchPaths = { root .. "/src" },
+			watchInterval = 0.1,
+			reboot = function()
+				return SimWorld.boot(root, { players = 1 })
+			end,
+		})
+		local function poll(pred: (any) -> boolean): any
+			for _ = 1, 40 do
+				task.wait(0.1)
+				local _, st = request("GET", server.url .. "/api/state")
+				if pred(st) then
+					return st
+				end
+			end
+			return nil
+		end
+		local ok, err = pcall(function()
+			fs.writeFile(scenePath, "local x = = 1 -- invalid Luau")
+			local bad = poll(function(st)
+				return st.lastReloadError ~= nil and st.lastReloadError ~= ""
+			end)
+			t.ok(bad ~= nil, "syntax error surfaces as lastReloadError")
+			t.eq(bad.reloadCount, 0, "failed reload does not count")
+			local snap = request("GET", server.url .. "/api/snapshot?view=client:1")
+			t.eq(snap.statusCode, 200, "last snapshot keeps serving")
+			local _, ev = request("POST", server.url .. "/api/eval", { view = "server", code = "workspace:GetAttribute('Ver')" })
+			t.eq(ev.result, "1", "old world still live")
+
+			fs.writeFile(scenePath, SCENE .. "\nworkspace:SetAttribute('Ver', 3)")
+			local good = poll(function(st)
+				return st.reloadCount >= 1 and (st.lastReloadError == nil or st.lastReloadError == "")
+			end)
+			t.ok(good ~= nil, "fixing the file clears lastReloadError and increments reloadCount")
+			local _, ev2 = request("POST", server.url .. "/api/eval", { view = "server", code = "workspace:GetAttribute('Ver')" })
+			t.eq(ev2.result, "3")
+		end)
+		server.stop()
+		pcall(function()
+			server.state.sim:destroy()
+		end)
+		pcall(function()
+			live:destroy()
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
 end

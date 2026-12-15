@@ -12,6 +12,7 @@
 --   sim:getErrors() / sim.errors     { t, text }[]
 --   sim:getRemoteLog() / sim.remoteLog  { t, dir, player, remote, args }[]
 --   sim:getHangingWaits()            pending waits
+local serde = require("@lune/serde")
 local roblox = require("@lune/roblox")
 local Datatypes = require("../core/Datatypes")
 local Types = require("../core/Types")
@@ -561,8 +562,8 @@ local function collectFx(descendants: { any }): any
 	return { beams = beams, particles = particles, billboards = billboards }
 end
 
-local function collectParts(ws: any, wsDescendants: { any }): { any }
-	local highlights = buildHighlightMap(wsDescendants)
+local function collectParts(wsDescendants: { any }, highlights: any?): { any }
+	highlights = highlights or buildHighlightMap(wsDescendants)
 	local hasHighlights = next(highlights) ~= nil
 	local pathCache: { [any]: string } = {}
 	local out = {}
@@ -602,7 +603,69 @@ local function collectParts(ws: any, wsDescendants: { any }): { any }
 	return out
 end
 
-function Snapshot.capture(sim: any, view: string?): any
+-- Each VM owns its cache. A parent or ancestor name change can affect several
+-- paths, and a Highlight can target a whole model outside its own subtree.
+local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
+	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true}
+
+local function partChunks(ws, descendants)
+	local ctx = ws and rawget(ws,"__ctx")
+	if not ctx or not ctx.vm then return serde.encode("json",collectParts(descendants)) end
+	local cache = ctx.snapshotChunks
+	if not cache then
+		cache = {chunks={}, byId={}}
+		ctx.snapshotChunks = cache
+		ctx.snapshotMutation = function(kind,obj,key,old)
+			if kind=="parent" then
+				if (key and (key==ws or key:IsDescendantOf(ws))) or (old and (old==ws or old:IsDescendantOf(ws))) then
+					ctx.snapshotChunks = nil
+					ctx.snapshotMutation = nil
+				end
+			elseif kind=="prop" then
+				if (key=="Name" or obj.__className=="Highlight") and (obj==ws or obj:IsDescendantOf(ws)) then
+					for _,chunk in cache.chunks do chunk.json=nil end
+					cache.highlights=nil
+				elseif partFields[key] then
+					local chunk = cache.byId[obj.__simId]
+					if chunk then chunk.json=nil end
+				end
+			end
+		end
+		local chunk
+		for _,inst in descendants do
+			local cn = rawget(inst,"__className")
+			if cn and cn~="Terrain" and cachedIsA(basePartClassCache,cn,"BasePart") then
+				if not chunk or #chunk.parts==128 then
+					chunk = {parts={},frames={}}
+					table.insert(cache.chunks,chunk)
+				end
+				table.insert(chunk.parts,inst)
+				cache.byId[inst.__simId] = chunk
+			end
+		end
+	end
+	cache.highlights = cache.highlights or buildHighlightMap(descendants)
+	local fragments = {}
+	for _,chunk in cache.chunks do
+		-- BulkMoveTo can silently update CFrame without a mutation notification.
+		for i,part in chunk.parts do
+			local cf = part.__props.CFrame
+			if not rawequal(chunk.frames[i],cf) then
+				chunk.frames[i] = cf
+				chunk.json = nil
+			end
+		end
+		if not chunk.json then
+			local parts = collectParts(chunk.parts,cache.highlights)
+			chunk.json = if #parts>0 then serde.encode("json",parts):sub(2,-2) else ""
+		end
+		if chunk.json~="" then table.insert(fragments,chunk.json) end
+	end
+	if #fragments==0 then return serde.encode("json",{}) end
+	return "[" .. table.concat(fragments,",") .. "]"
+end
+
+local function capture(sim: any, view: string?, encoded: boolean): any
 	view = view or Snapshot.defaultView(sim)
 	local vm, kind, idx = Snapshot.resolveVM(sim, view)
 	local ws = workspaceOf(vm)
@@ -654,11 +717,22 @@ function Snapshot.capture(sim: any, view: string?): any
 		},
 		camera = camera,
 		lighting = lightingInfo(vm),
-		parts = collectParts(ws, wsDescendants),
+		parts = if encoded then partChunks(ws,wsDescendants) else collectParts(wsDescendants),
 		fx = collectFx(wsDescendants),
 		gui = gui,
 		diagnostics = Snapshot.diagnostics(sim),
 	}
+end
+
+function Snapshot.capture(sim: any, view: string?): any
+	return capture(sim,view,false)
+end
+
+function Snapshot.captureJson(sim: any, view: string?): string
+	local frame = capture(sim,view,true)
+	local parts = frame.parts
+	frame.parts = nil
+	return serde.encode("json",frame):sub(1,-2) .. ',"parts":' .. parts .. '}'
 end
 
 ---------------------------------------------------------------------------
@@ -816,6 +890,52 @@ function Snapshot.inspectInstance(sim: any, view: string?, id: string): any
 		tags = inst:GetTags(),
 		children = children,
 	}
+end
+
+function Snapshot.computeOverviewCamera(sim: any, view: string?): (any, any)
+	local vm = Snapshot.resolveVM(sim, view or Snapshot.defaultView(sim))
+	local ws = workspaceOf(vm)
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local parts, focused = {}, {}
+	for _, inst in rawDescendants(ws) do
+		local cn = rawget(inst, "__className")
+		local isBP = if type(cn) == "string"
+			then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
+			else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
+		if isBP then
+			local props = rawget(inst, "__props")
+			local tr = num(if props then props.Transparency else field(inst, "Transparency"), 0)
+			if tr < 1 then
+				local cf = if props and props.CFrame then props.CFrame else inst.CFrame
+				local sz = if props and props.Size then props.Size else inst.Size
+				local item = { pos = cf.Position, size = sz }
+				table.insert(parts, item)
+				if math.max(sz.X, sz.Y, sz.Z) < 350 then
+					table.insert(focused, item)
+				end
+			end
+		end
+	end
+	local chosen = if #focused > 0 then focused else parts
+	if #chosen == 0 then
+		return Vector3.new(-18, 16, 22), Vector3.zero
+	end
+	for _, item in chosen do
+		local p, s = item.pos, item.size
+		local r = 0.5 * math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z)
+		minX = math.min(minX, p.X - r)
+		maxX = math.max(maxX, p.X + r)
+		minY = math.min(minY, p.Y - r)
+		maxY = math.max(maxY, p.Y + r)
+		minZ = math.min(minZ, p.Z - r)
+		maxZ = math.max(maxZ, p.Z + r)
+	end
+	local cx, cy, cz = (minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5
+	local dx, dy, dz = maxX - minX, maxY - minY, maxZ - minZ
+	local span = math.max(10, math.sqrt(dx * dx + dy * dy + dz * dz))
+	local dist = span * 0.72
+	return Vector3.new(cx - dist * 0.65, cy + dist * 0.52, cz + dist * 0.65), Vector3.new(cx, cy, cz)
 end
 
 return Snapshot

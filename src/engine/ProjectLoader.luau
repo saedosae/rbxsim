@@ -59,11 +59,20 @@ local function filesystem(root, overlays)
 		end
 		return choices
 	end
+	local files, listings = {}, {}
 	local function file(path)
+		if files[path] ~= nil then return files[path] or nil end
 		local choices = candidates(path)
-		for i=#choices,1,-1 do if fs.isFile(choices[i]) then return choices[i] end end
+		for i=#choices,1,-1 do
+			if fs.isFile(choices[i]) then
+				files[path] = choices[i]
+				return choices[i]
+			end
+		end
+		files[path] = false
 	end
 	local function list(path)
+		if listings[path] ~= nil then return listings[path] or nil end
 		local entries
 		for _,dir in candidates(path) do
 			if fs.isDir(dir) then
@@ -81,6 +90,7 @@ local function filesystem(root, overlays)
 				end
 			end
 		end
+		listings[path] = entries or false
 		return entries
 	end
 	return file,list

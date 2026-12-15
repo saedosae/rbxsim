@@ -109,28 +109,6 @@ local function rotationOnly(cf: any): any
 	return cf - cf.Position
 end
 
-local function allBaseParts(workspace: any): { any }
-	local cacheable = type(workspace)=="table" and rawget(workspace,"__rbxType")=="Instance"
-	if cacheable and rawget(workspace,"__queryParts") then return workspace.__queryParts end
-	local out = {}
-	local ok, desc = pcall(function()
-		if type(workspace._rawDescendants) == "function" then
-			return workspace:_rawDescendants()
-		end
-		return workspace:GetDescendants()
-	end)
-	if not ok or type(desc) ~= "table" then
-		return out
-	end
-	for _, d in desc do
-		if isA(d, "BasePart") then
-			table.insert(out, d)
-		end
-	end
-	if cacheable then rawset(workspace,"__queryParts",out) end
-	return out
-end
-
 -- World-space AABB of an oriented box.
 local function obbAabb(cf: any, size: any): (any, any)
 	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents()
@@ -529,6 +507,51 @@ function Physics:_rayPart(part: any, origin: any, direction: any): (number?, any
 	return t, cf:VectorToWorldSpace(nL).Unit
 end
 
+-- Static cells are padded so exact face/edge contacts survive roundoff.
+local CELL = 32
+local function cell(x) return math.floor(x / CELL) + 0 end
+local function cellKey(x,y,z) return x .. ":" .. y .. ":" .. z end
+local function cells(lo,hi,pad,limit,visit)
+	local x,y,z = cell(lo.X-pad),cell(lo.Y-pad),cell(lo.Z-pad)
+	local a,b,c = cell(hi.X+pad),cell(hi.Y+pad),cell(hi.Z+pad)
+	local count = (a-x+1)*(b-y+1)*(c-z+1)
+	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return false end
+	for i=x,a do
+		for j=y,b do
+			for k=z,c do visit(cellKey(i,j,k)) end
+		end
+	end
+	return true
+end
+
+local function candidates(index,lo,hi)
+	local found,seen = {},{}
+	local function add(list)
+		for _,p in list do
+			if not seen[p] then
+				seen[p] = true
+				table.insert(found,p)
+			end
+		end
+	end
+	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
+	if not cells(lo,hi,pad,4096,function(key)
+		local list = index.grid[key]
+		if list then add(list) end
+	end) then return index.parts end
+	add(index.moving)
+	-- Restore workspace traversal order before applying MaxParts.
+	table.sort(found,function(a,b) return index.order[a] < index.order[b] end)
+	return found
+end
+
+local function axis(origin,dir,pos)
+	if dir == 0 then return 0,INF,INF end
+	local step = if dir > 0 then 1 else -1
+	local boundary = if dir > 0 then pos+1 else pos
+	return step,(boundary*CELL-origin)/dir,CELL/math.abs(dir)
+end
+
 function Physics:raycast(workspace: any, origin: any, direction: any, raycastParams: any?): any?
 	origin, direction = D.fromRoblox(origin), D.fromRoblox(direction)
 	local len = direction.Magnitude
@@ -538,13 +561,36 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 	local bestT, bestPart, bestN = INF, nil, nil
 	local endpoint = origin + direction
 	local lo,hi = origin:Min(endpoint),origin:Max(endpoint)
-	for _, part in allBaseParts(workspace) do
+	local index = self:_index(workspace)
+	local seen = {}
+	local function test(part)
+		if seen[part] then return end
+		seen[part] = true
 		if self:_near(part,lo,hi) and self:_passesFilter(part, raycastParams, true) then
 			local t, n = self:_rayPart(part, origin, direction)
-			if t and t < bestT then
+			if t and (t < bestT or (t == bestT and index.order[part] < index.order[bestPart])) then
 				bestT, bestPart, bestN = t, part, n
 			end
 		end
+	end
+	for _,p in index.moving do test(p) end
+	local x,y,z = cell(origin.X),cell(origin.Y),cell(origin.Z)
+	local sx,tx,dx = axis(origin.X,direction.X,x)
+	local sy,ty,dy = axis(origin.Y,direction.Y,y)
+	local sz,tz,dz = axis(origin.Z,direction.Z,z)
+	-- Parametric 3D DDA. Bound empty-space traversal for extremely long rays.
+	for i=1,8192 do
+		local list = index.grid[cellKey(x,y,z)]
+		if list then for _,p in list do test(p) end end
+		local nextT = math.min(tx,ty,tz)
+		if nextT > math.min(1,bestT) then break end
+		if i == 8192 then
+			for _,p in index.parts do test(p) end
+			break
+		end
+		if tx == nextT then x+=sx tx+=dx end
+		if ty == nextT then y+=sy ty+=dy end
+		if tz == nextT then z+=sz tz+=dz end
 	end
 	if bestPart == nil then
 		return nil
@@ -562,7 +608,7 @@ function Physics:getPartBoundsInBox(workspace: any, cframe: any, size: any, over
 	cframe, size = D.fromRoblox(cframe), D.fromRoblox(size)
 	local out, limit = {}, maxParts(overlapParams)
 	local lo,hi = obbAabb(cframe,size)
-	for _, part in allBaseParts(workspace) do
+	for _, part in candidates(self:_index(workspace),lo,hi) do
 		if #out >= limit then
 			break
 		end
@@ -581,7 +627,7 @@ function Physics:getPartBoundsInRadius(workspace: any, position: any, radius: nu
 	local out, limit = {}, maxParts(overlapParams)
 	local extent = Vector3.one * radius
 	local lo,hi = position-extent,position+extent
-	for _, part in allBaseParts(workspace) do
+	for _, part in candidates(self:_index(workspace),lo,hi) do
 		if #out >= limit then
 			break
 		end
@@ -601,11 +647,12 @@ function Physics:getPartsInPart(workspace: any, part: any, overlapParams: any?):
 	if cf == nil or size == nil then
 		return out
 	end
-	for _, other in allBaseParts(workspace) do
+	local lo,hi = obbAabb(cf,size)
+	for _, other in candidates(self:_index(workspace),lo,hi) do
 		if #out >= limit then
 			break
 		end
-		if other ~= part and self:_passesFilter(other, overlapParams, true) then
+		if other ~= part and self:_near(other,lo,hi) and self:_passesFilter(other, overlapParams, true) then
 			local ocf, osz = get(other, "CFrame"), get(other, "Size")
 			if ocf and osz and obbOverlap(cf, size, ocf, osz) then
 				table.insert(out, other)
@@ -625,8 +672,9 @@ function Physics:getTouchingParts(workspace: any, part: any): { any }
 		return out
 	end
 	local groupA = get(part, "CollisionGroup", DEFAULT_GROUP)
-	for _, other in allBaseParts(workspace) do
-		if other ~= part and get(other, "CanTouch", true) ~= false then
+	local lo,hi = obbAabb(cf,size)
+	for _, other in candidates(self:_index(workspace),lo,hi) do
+		if other ~= part and self:_near(other,lo,hi) and get(other, "CanTouch", true) ~= false then
 			if self:collisionGroupsAreCollidable(groupA, get(other, "CollisionGroup", DEFAULT_GROUP)) then
 				local ocf, osz = get(other, "CFrame"), get(other, "Size")
 				if ocf and osz and obbOverlap(cf, size, ocf, osz) then
@@ -678,7 +726,7 @@ function Physics:_collect(workspace: any)
 	local parts = {}
 	local joints = {} -- { kind, inst, p0, p1 }
 	local aligns = {}
-	local hasUnanchored = false
+	local constraints = {}
 	local desc = {}
 	pcall(function()
 		if type(workspace._rawDescendants) == "function" then
@@ -690,10 +738,8 @@ function Physics:_collect(workspace: any)
 	for _, d in desc do
 		if isA(d, "BasePart") then
 			table.insert(parts, d)
-			if not hasUnanchored and get(d, "Anchored", false) == false then
-				hasUnanchored = true
-			end
 		elseif isA(d, "WeldConstraint") then
+			constraints[d] = true
 			if get(d, "Enabled", true) ~= false then
 				local p0, p1 = get(d, "Part0"), get(d, "Part1")
 				if p0 and p1 and p0 ~= p1 then
@@ -701,6 +747,7 @@ function Physics:_collect(workspace: any)
 				end
 			end
 		elseif isRigidJoint(d) then
+			constraints[d] = true
 			if get(d, "Enabled", true) ~= false then
 				local p0, p1 = get(d, "Part0"), get(d, "Part1")
 				if p0 and p1 and p0 ~= p1 then
@@ -708,12 +755,13 @@ function Physics:_collect(workspace: any)
 				end
 			end
 		elseif isA(d, "AlignPosition") or isA(d, "AlignOrientation") then
+			constraints[d] = true
 			if get(d, "Enabled", true) ~= false then
 				table.insert(aligns, d)
 			end
 		end
 	end
-	return parts, joints, aligns, hasUnanchored
+	return parts, joints, aligns, constraints
 end
 
 function Physics:_buildAssemblies(parts: { any }, joints: { any })
@@ -762,8 +810,7 @@ function Physics:_buildAssemblies(parts: { any }, joints: { any })
 	return assemblies, partToAsm
 end
 
--- Propagate rigid transforms outward from each assembly root (BFS over joint graph).
-function Physics:_solveJoints(joints: { any }, assemblies: any)
+function Physics:_jointGraph(joints: { any })
 	local adj = {}
 	for _, j in joints do
 		adj[j.p0] = adj[j.p0] or {}
@@ -780,7 +827,12 @@ function Physics:_solveJoints(joints: { any }, assemblies: any)
 			end
 		end
 	end
+	return adj
+end
 
+-- Cache connectivity, but evaluate animated transforms on every solve.
+function Physics:_solveJoints(index)
+	local adj,assemblies = index.adj,index.assemblies
 	local function relative(j): any?
 		if j.kind == "WeldConstraint" then
 			local rec = self._weldConstraintOffsets[j.inst]
@@ -934,7 +986,118 @@ function Physics:_applyAligns(aligns: { any }, partToAsm: any, dt: number, align
 	end
 end
 
-function Physics:_floorSupport(asm: any, anchoredColliders: { any }, oldMinY: number, dt: number)
+-- Instance clears __queryParts on both ancestor chains before parenting signals.
+-- Keep topology on the workspace so removed clients can be collected.
+local spatialKeys = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true}
+local function moved(index,obj)
+	if index.static[obj] then
+		index.static[obj] = nil
+		-- Audit M1: evict the part's stale spatial-hash cells so broadphase no
+		-- longer tests it at its pre-move location.
+		for _, key in index.partCells[obj] or {} do
+			local list = index.grid[key]
+			if list then
+				local j = table.find(list, obj)
+				if j then
+					table.remove(list, j)
+				end
+				if #list == 0 then
+					index.grid[key] = nil
+				end
+			end
+		end
+		index.partCells[obj] = nil
+		-- Audit M1: guard against duplicate entries so index.moving cannot grow
+		-- unboundedly when a static part moves (or is re-observed) repeatedly.
+		if not index.movingSet[obj] then
+			index.movingSet[obj] = true
+			table.insert(index.moving,obj)
+		end
+	end
+end
+
+local function observe(ws)
+	local ctx = ws.__ctx
+	if not ctx.__physicsObserver then
+		ctx.__physicsObserver = true
+		local previous = ctx.onMutate
+		ctx.onMutate = function(kind,obj,key,...)
+			if kind == "prop" and (spatialKeys[key] or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
+				local root = ctx.workspace
+				local index = root and rawget(root,"__physicsIndex")
+				if index then
+					if spatialKeys[key] then
+						moved(index,obj)
+					elseif index.order[obj] or index.constraints[obj] then
+						rawset(root,"__physicsIndex",nil)
+					end
+				end
+			end
+			if previous then return previous(kind,obj,key,...) end
+		end
+	end
+	-- FireCFrameChanged bulk moves bypass the core mutation callback.
+	if not rawget(ws,"BulkMoveTo") then
+		local bulk = ws.BulkMoveTo
+		rawset(ws,"BulkMoveTo",function(root,parts,...)
+			local index = rawget(root,"__physicsIndex")
+			if index and type(parts)=="table" then
+				for _,part in parts do moved(index,part) end
+			end
+			return bulk(root,parts,...)
+		end)
+	end
+end
+
+function Physics:_index(ws)
+	local cacheable = type(ws)=="table" and rawget(ws,"__ctx") ~= nil
+	if cacheable then
+		local cached = rawget(ws,"__physicsIndex")
+		if cached and rawget(ws,"__queryParts")==cached.parts then return cached end
+		observe(ws)
+	end
+	local parts,joints,aligns,constraints = self:_collect(ws)
+	local index = {parts=parts,joints=joints,aligns=aligns,constraints=constraints,
+		grid={},moving={},movingSet={},static={},order={},anchored={},partCells={}}
+	local active = {}
+	for _,j in joints do active[j.p0],active[j.p1] = true,true end
+	local assemblyParts = {}
+	for rank,p in parts do
+		index.order[p] = rank
+		local anchored = get(p,"Anchored",false)
+		if not anchored or active[p] then table.insert(assemblyParts,p) end
+		if anchored then index.anchored[p] = true end
+		if anchored and not active[p] then
+			local size = get(p,"Size")
+			local bounds = self:_partBounds(p,get(p,"CFrame"),size)
+			local pCells = {}
+			if cells(bounds.min,bounds.max,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
+				local list = index.grid[key] or {}
+				index.grid[key] = list
+				table.insert(list,p)
+				table.insert(pCells,key)
+			end) then
+				index.static[p] = true
+				index.partCells[p] = pCells
+				continue
+			end
+		end
+		table.insert(index.moving,p)
+		index.movingSet[p] = true
+	end
+	index.assemblies,index.partToAsm = self:_buildAssemblies(assemblyParts,joints)
+	chooseRoots(index.assemblies,joints)
+	for part,asm in index.partToAsm do
+		if asm.anchored then index.anchored[part] = true end
+	end
+	if cacheable then
+		rawset(ws,"__queryParts",parts)
+		rawset(ws,"__physicsIndex",index)
+	end
+	return index
+end
+
+function Physics:_floorSupport(asm: any, index: any, oldMinY: number, dt: number)
 	local mn, mx = Vector3.new(INF, INF, INF), Vector3.new(-INF, -INF, -INF)
 	local anyCollide = false
 	for _, p in asm.parts do
@@ -952,11 +1115,16 @@ function Physics:_floorSupport(asm: any, anchoredColliders: { any }, oldMinY: nu
 	local rootGroup = get(asm.root, "CollisionGroup", DEFAULT_GROUP)
 	local bestTop = -INF
 	local tolerance = 0.05
-	for _, s in anchoredColliders do
+	local lo = Vector3.new(mn.X,mn.Y-tolerance,mn.Z)
+	local hi = Vector3.new(mx.X,oldMinY+tolerance,mx.Z)
+	if hi.Y < lo.Y then return end
+	for _, part in candidates(index,lo,hi) do
+		if not index.anchored[part] or get(part,"CanCollide",true)==false then continue end
+		local s = self:_partBounds(part,get(part,"CFrame"),get(part,"Size"))
 		local a, b = s.min, s.max
 		local overlapXZ = mx.X > a.X and mn.X < b.X and mx.Z > a.Z and mn.Z < b.Z
 		if overlapXZ and b.Y <= oldMinY + tolerance and b.Y > mn.Y - tolerance and b.Y > bestTop
-			and self:collisionGroupsAreCollidable(rootGroup, get(s.part, "CollisionGroup", DEFAULT_GROUP)) then
+			and self:collisionGroupsAreCollidable(rootGroup, get(part, "CollisionGroup", DEFAULT_GROUP)) then
 			bestTop = b.Y
 		end
 	end
@@ -978,21 +1146,20 @@ function Physics:step(workspace: any, dt: number)
 	if dt <= 0 then
 		return
 	end
-	local parts, joints, aligns, hasUnanchored = self:_collect(workspace)
-	if not hasUnanchored and #joints == 0 and #aligns == 0 then
-		return
-	end
-	local assemblies, partToAsm = self:_buildAssemblies(parts, joints)
-	chooseRoots(assemblies, joints)
+	local index = self:_index(workspace)
+	local assemblies,partToAsm = index.assemblies,index.partToAsm
+	local aligns = index.aligns
+	if not index.adj then index.adj = self:_jointGraph(index.joints) end
+	if not next(assemblies) and #aligns==0 then return end
 
 	-- 1) rigid joints (Motor6D Transform may have changed since last frame)
-	self:_solveJoints(joints, assemblies)
+	self:_solveJoints(index)
 
 	-- 2) constraints
 	local aligned = {}
 	self:_applyAligns(aligns, partToAsm, dt, aligned)
 	if #aligns > 0 then
-		self:_solveJoints(joints, assemblies)
+		self:_solveJoints(index)
 	end
 
 	-- 3) gravity + integration for free assemblies
@@ -1010,21 +1177,6 @@ function Physics:step(workspace: any, dt: number)
 	if type(gravity) ~= "number" then
 		gravity = DEFAULT_GRAVITY
 	end
-	local anchoredColliders = {}
-	for _, asm in assemblies do
-		if asm.anchored then
-			for _, p in asm.parts do
-				if get(p, "CanCollide", true) ~= false then
-					local cf, size = get(p, "CFrame"), get(p, "Size")
-					if cf and size then
-						local bounds = self:_partBounds(p,cf,size)
-						table.insert(anchoredColliders, {part=p, min=bounds.min, max=bounds.max})
-					end
-				end
-			end
-		end
-	end
-
 	for _, asm in freeAssemblies do
 		local root = asm.root
 		local oldMinY = INF
@@ -1042,7 +1194,7 @@ function Physics:step(workspace: any, dt: number)
 		end
 		translateAssembly(asm, v * dt)
 		if oldMinY < INF then
-			self:_floorSupport(asm, anchoredColliders, oldMinY, dt)
+			self:_floorSupport(asm, index, oldMinY, dt)
 		end
 	end
 end

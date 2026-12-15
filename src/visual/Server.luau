@@ -158,31 +158,23 @@ function Server.start(sim: any, opts: any?)
 		fps = fps,
 		view = opts.view or Snapshot.defaultView(sim),
 		stopped = false,
+		reloadCount = 0,
+		lastReloadAt = nil,
+		lastReloadError = nil,
+		watching = false,
+		viewport = { 1280, 720 },
+		inputMode = "desktop",
 	}
 	local generation = 0
-	local revision = 0
-	local snapCache: { [string]: { key: string, body: string } } = {}
-
-	local function bumpRevision()
-		revision += 1
-		table.clear(snapCache)
-	end
-
-	local function snapshotKey(s: any, view: string): string
-		local sched = field(s, "scheduler")
-		local srv = field(s, "server")
-		local svcs = srv and field(srv, "services")
-		local stats = svcs and field(svcs, "Stats")
-		local rawStats = stats and rawget(stats, "__props")
-		local instCount = rawStats and rawStats.InstanceCount or 0
-		return table.concat({
-			view,
-			tostring(revision),
-			tostring(sched and field(sched, "frame") or 0),
-			tostring(sched and field(sched, "now") or 0),
-			tostring(#(s.clients or {})),
-			tostring(instCount),
-		}, "|")
+	local function applyViewportAndMode(targetSim: any)
+		pcall(function()
+			targetSim:setViewport(state.viewport[1], state.viewport[2])
+		end)
+		for _, c in (targetSim.clients or {}) do
+			pcall(function()
+				c:setInputMode(state.inputMode)
+			end)
+		end
 	end
 
 	local function viewFromQuery(query: any): string
@@ -205,7 +197,6 @@ function Server.start(sim: any, opts: any?)
 		local ok, err = pcall(function()
 			state.sim:step(dt)
 		end)
-		bumpRevision()
 		if not ok then
 			warn("[rbxsim] step error: " .. tostring(err))
 		end
@@ -236,6 +227,14 @@ function Server.start(sim: any, opts: any?)
 			fps = state.fps,
 			playerCount = #(s.clients or {}),
 			errorCount = Snapshot.errorCount(s),
+			reloadCount = state.reloadCount,
+			lastReloadAt = state.lastReloadAt,
+			lastReloadMs = state.lastReloadMs,
+			lastChangedPath = state.lastChangedPath,
+			lastReloadError = state.lastReloadError,
+			watching = state.watching,
+			viewport = state.viewport,
+			inputMode = state.inputMode,
 		})
 	end
 
@@ -257,7 +256,16 @@ function Server.start(sim: any, opts: any?)
 	local function routeControl(body: any)
 		local action = body.action
 		local s = state.sim
-		if action == "play" then
+		if action == "capture" then
+			if type(opts.onCapture) ~= "function" then
+				return json(400, {ok=false,error="capture handler unavailable"})
+			end
+			local ok, path = pcall(opts.onCapture,state.sim,state.view)
+			if not ok or type(path) ~= "string" then
+				return json(500, {ok=false,error=tostring(path)})
+			end
+			return json(200, {ok=true,path=path})
+		elseif action == "play" then
 			if not state.running then
 				state.running = true
 				startLoop()
@@ -290,24 +298,43 @@ function Server.start(sim: any, opts: any?)
 			else
 				return json(400, { error = "reset unsupported: no opts.reboot and sim:reset() missing" })
 			end
-			bumpRevision()
+			applyViewportAndMode(state.sim)
 			if wasRunning then
 				state.running = true
 				startLoop()
 			end
 		elseif action == "addPlayer" then
-			s:addPlayer(body.name, body.userId)
-			bumpRevision()
+			local client = s:addPlayer(body.name, body.userId)
+			if client and state.inputMode ~= "desktop" then
+				pcall(function()
+					client:setInputMode(state.inputMode)
+				end)
+			end
 		elseif action == "removePlayer" then
 			local idx = tonumber(body.index) or #(s.clients or {})
 			s:removePlayer(idx)
-			bumpRevision()
 		elseif action == "setView" then
 			state.view = tostring(body.view or state.view)
+		elseif action == "setViewport" then
+			local w = math.clamp(math.floor(tonumber(body.width) or 1280), 240, 3840)
+			local h = math.clamp(math.floor(tonumber(body.height) or 720), 200, 2160)
+			state.viewport = { w, h }
+			s:setViewport(w, h)
+		elseif action == "setInputMode" then
+			local mode = body.mode
+			if type(mode) ~= "string" or not ({desktop=true,touch=true,gamepad=true})[mode] then
+				return json(400, {ok=false,error="invalid input mode"})
+			end
+			state.inputMode = mode
+			for _, c in (s.clients or {}) do
+				pcall(function()
+					c:setInputMode(mode)
+				end)
+			end
 		else
 			return json(400, { error = "unknown control action: " .. tostring(action) })
 		end
-		return json(200, { ok = true, running = state.running, speed = state.speed, view = state.view })
+		return json(200, { ok = true, running = state.running, speed = state.speed, view = state.view, viewport = state.viewport, inputMode = state.inputMode })
 	end
 
 	local function routeInput(body: any)
@@ -321,6 +348,10 @@ function Server.start(sim: any, opts: any?)
 		local result
 		if kind == "click" then
 			result = clientCall(s, idx, "clickScreen", tonumber(body.x) or 0, tonumber(body.y) or 0)
+		elseif kind == "tap" then
+			result = clientCall(s, idx, "tapScreen", tonumber(body.x) or 0, tonumber(body.y) or 0)
+		elseif kind == "gamepad" then
+			result = clientCall(s, idx, "pressGamepad", tostring(body.button or "ButtonA"), tonumber(body.hold))
 		elseif kind == "keyDown" then
 			result = clientCall(s, idx, "keyDown", tostring(body.key))
 		elseif kind == "keyUp" then
@@ -341,7 +372,6 @@ function Server.start(sim: any, opts: any?)
 		else
 			return json(400, { error = "unknown input kind: " .. tostring(kind) })
 		end
-		bumpRevision()
 		return json(200, { ok = true, result = safe(result) })
 	end
 
@@ -391,7 +421,6 @@ function Server.start(sim: any, opts: any?)
 		for i = before + 1, #all do
 			table.insert(logs, normalizeLog(all[i]))
 		end
-		bumpRevision()
 		return json(200, {
 			ok = errorText == nil,
 			result = if #parts > 0 then table.concat(parts, "\t") else nil,
@@ -428,16 +457,7 @@ function Server.start(sim: any, opts: any?)
 				return routeState()
 			elseif path == "/api/snapshot" then
 				local view = viewFromQuery(query)
-				local key = snapshotKey(s, view)
-				local cached = snapCache[view]
-				if cached and cached.key == key then
-					return { status = 200, headers = JSON_HEADERS, body = cached.body }
-				end
-				local res = json(200, Snapshot.capture(s, view))
-				if res.status == 200 then
-					snapCache[view] = { key = key, body = res.body }
-				end
-				return res
+				return { status = 200, headers = JSON_HEADERS, body = Snapshot.captureJson(s, view) }
 			elseif path == "/api/tree" then
 				return json(200, Snapshot.serializeTree(s, viewFromQuery(query), query.root, tonumber(query.depth)))
 			elseif path == "/api/inspect" then
@@ -503,6 +523,115 @@ function Server.start(sim: any, opts: any?)
 
 	local url = string.format("http://127.0.0.1:%d", port)
 	print("[rbxsim] viewer listening at " .. url)
+
+	if type(opts.watchPaths) == "table" and #opts.watchPaths > 0 and type(opts.reboot) == "function" then
+		state.watching = true
+		local SKIP_DIR = { [".git"] = true, artifacts = true, node_modules = true, _preview = true }
+		local function trackedFile(name: string): boolean
+			if name == "sourcemap.json" then return false end
+			return name:match("%.lua[u]?$") ~= nil or name:match("%.json$") ~= nil or name:match("%.rbxmx?$") ~= nil
+		end
+		local function probe(fn, path)
+			local ok, result = pcall(fn, path)
+			if not ok then error(result) end
+			return result
+		end
+		local function walkFp(path: string, acc: { [string]: number })
+			if probe(fs.isFile, path) then
+				local meta = fs.metadata(path)
+				acc[path] = if meta.modifiedAt then meta.modifiedAt.unixTimestampMillis else 0
+				return
+			end
+			if not probe(fs.isDir, path) then return end
+			for _, name in fs.readDir(path) do
+				if SKIP_DIR[name] or name:sub(1, 1) == "." then continue end
+				local child = path .. "/" .. name
+				if trackedFile(name) or probe(fs.isDir, child) then walkFp(child, acc) end
+			end
+		end
+		local function scanFp()
+			local acc = {}
+			for _, p in opts.watchPaths do walkFp(p, acc) end
+			return acc
+		end
+		local function changedPath(before, after)
+			local first
+			for _, files in {before,after} do
+				for path in files do
+					if before[path] ~= after[path] and (not first or path < first) then first = path end
+				end
+			end
+			return first
+		end
+		local ready, initial = pcall(scanFp)
+		if not ready then warn("[rbxsim] watch: " .. tostring(initial)) end
+		local lastFp = if ready then initial else nil
+		local function bootSyntaxError(sim: any): string?
+			if type(sim) ~= "table" or type(sim.getErrors) ~= "function" then
+				return nil
+			end
+			local okErrs, errs = pcall(function()
+				return sim:getErrors()
+			end)
+			if not okErrs or type(errs) ~= "table" then
+				return nil
+			end
+			for _, e in errs do
+				local msg = if type(e) == "table" then tostring(e.message or "") else tostring(e or "")
+				local trace = if type(e) == "table" then tostring(e.trace or "") else ""
+				local lower = string.lower(msg)
+				if
+					string.find(lower, "syntax error", 1, true)
+					or string.find(msg, "Expected ", 1, true)
+					or string.find(msg, "Incomplete ", 1, true)
+					or (msg ~= "" and trace == msg)
+				then
+					return msg
+				end
+			end
+			return nil
+		end
+		local function poll()
+			local nextFp = scanFp()
+			local changed = lastFp and changedPath(lastFp,nextFp)
+			lastFp = nextFp
+			if not changed or state.stopped then return end
+			state.lastChangedPath = changed:match("[^/\\]+$") or changed
+			local t0 = os.clock()
+			local ok, newSim = pcall(opts.reboot)
+			state.lastReloadMs = (os.clock()-t0)*1000
+			local synErr = if ok and newSim ~= nil then bootSyntaxError(newSim) else nil
+			if ok and newSim ~= nil and synErr == nil then
+				local old = state.sim
+				local wasRunning = state.running
+				generation += 1
+				state.sim = newSim
+				applyViewportAndMode(newSim)
+				pcall(function() old:destroy() end)
+				state.reloadCount += 1
+				state.lastReloadAt = os.time()
+				state.lastReloadError = nil
+				print(string.format("[rbxsim] reloaded (#%d)", state.reloadCount))
+				if wasRunning then startLoop() end
+			else
+				if ok and newSim ~= nil and synErr ~= nil then
+					pcall(function()
+						newSim:destroy()
+					end)
+				end
+				state.lastReloadError = synErr or tostring(newSim or "reload failed")
+				warn("[rbxsim] reload failed: " .. state.lastReloadError)
+			end
+		end
+		task.spawn(function()
+			while not state.stopped do
+				task.wait(opts.watchInterval or 0.6)
+				if state.stopped then break end
+				local ok, err = pcall(poll)
+				if not ok then warn("[rbxsim] watch: " .. tostring(err)) end
+			end
+		end)
+	end
 
 	local result = { port = port, url = url, state = state }
 	function result.play()

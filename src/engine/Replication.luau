@@ -30,7 +30,7 @@ local function transfer(value,map,seen)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,queue={},traffic={},latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
+	return setmetatable({world=world,queue={},head=1,traffic={},latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
 local function visible(client,obj)
@@ -52,6 +52,7 @@ local function snapshot(client,root)
 	local entries={}
 	local function add(obj)
 		if not visible(client,obj) then return end
+		client.sent[obj]=true
 		table.insert(entries,{obj=obj,parent=obj.Parent,props=table.clone(obj.__props),tags=obj:GetTags(),attrs=obj:GetAttributes()})
 		for _,child in obj:GetChildren() do add(child) end
 	end
@@ -62,6 +63,10 @@ local function materialize(client,entries)
 	local map=client.serverToClient
 	for _,item in entries do
 		local src=item.obj
+		if map[src] and map[src].__destroyed then
+			client.clientToServer[map[src]]=nil
+			map[src]=nil
+		end
 		if not map[src] then pair(client,src,Instance.new(src.ClassName,client.ctx)) end
 	end
 	for _,item in entries do
@@ -95,6 +100,8 @@ end
 
 function Replication:join(client)
 	local server=self.world.server
+	-- Visibility at the tail of the queue can differ from delivered replicas under latency.
+	client.sent={}
 	client.serverToClient,client.clientToServer,client.roots={},{},{}
 	pair(client,server.game,client.game)
 	local entries={}
@@ -120,8 +127,19 @@ function Replication:mutate(kind,obj,key,value)
 	if kind=="create" or type(value)=="function" or (key=="Source" and obj.ClassName=="Script") then return end
 	for _,client in self.world.clients do
 		local entries
-		if kind=="parent" and visible(client,obj) then entries=snapshot(client,obj) end
-		if not entries and not client.serverToClient[obj] and not visible(client,obj) and kind~="destroy" and kind~="parent" then continue end
+		if kind=="parent" and visible(client,obj) then
+			local replica=client.serverToClient[obj]
+			if client.sent[obj] and not (replica and replica.__destroyed) then
+				table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=key})
+				continue
+			end
+			entries=snapshot(client,obj)
+		elseif not client.sent[obj] then
+			continue
+		elseif kind=="parent" or kind=="destroy" then
+			client.sent[obj]=nil
+			for _,node in obj:_rawDescendants() do client.sent[node]=nil end
+		end
 		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries})
 	end
 end
@@ -131,14 +149,16 @@ local function apply(change)
 	local map=client.serverToClient
 	local dest=map[obj]
 	if change.entries then
-		if not dest then
+		if not dest or dest.__destroyed then
 			materialize(client,change.entries)
 			if obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
 		else dest.Parent=map[key] end
 		return
 	end
 	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
-	if kind=="parent" or kind=="destroy" then
+	if kind=="reparent" then
+		if not dest.__destroyed then dest.Parent=map[key] end
+	elseif kind=="parent" or kind=="destroy" then
 		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
 		local nodes=dest:_rawDescendants()
 		table.insert(nodes,dest)
@@ -163,11 +183,40 @@ local function apply(change)
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
 	elseif kind=="emit" then dest:Emit(key) end
 end
+-- A joining player bypasses latency without advancing earlier clients' writes.
+function Replication:flushJoin(client)
+	if self.latency<=0 then return self:flush() end
+	local due,future={},{}
+	for i=self.head,#self.queue do
+		local change=self.queue[i]
+		if change.client==client or change.at<=self.world.scheduler.now+1e-9 then
+			table.insert(due,change)
+		else
+			table.insert(future,change)
+		end
+	end
+	self.queue,self.head=future,1
+	for _,change in due do apply(change) end
+end
+
 function Replication:flush()
-	local pending=self.queue
-	self.queue={}
-	for _,change in pending do
-		if change.at<=self.world.scheduler.now+1e-9 then apply(change) else table.insert(self.queue,change) end
+	-- Sim time is monotonic and latency is fixed. Keep future entries in place.
+	local queue,now=self.queue,self.world.scheduler.now+1e-9
+	local tail=#queue
+	while self.head<=tail do
+		local change=queue[self.head]
+		if change.at>now then break end
+		queue[self.head]=false
+		self.head+=1
+		apply(change)
+		if self.queue~=queue or #queue<tail then return end
+	end
+	if self.head>#queue then
+		if tail>0 then self.queue={} end
+		self.head=1
+	elseif self.head>256 and self.head>#queue/2 then
+		self.queue=table.move(queue,self.head,#queue,1,{})
+		self.head=1
 	end
 end
 

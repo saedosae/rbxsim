@@ -478,11 +478,11 @@ function Services.build(ctx)
 	function input:IsMouseButtonPressed(key) return ctx.keys[tostring(key)]~=nil end
 	function input:GetFocusedTextBox() return ctx.focus end
 	function input:GetNavigationGamepads() return {} end
-	function input:GetConnectedGamepads() return {} end
+	function input:GetConnectedGamepads() return if input.GamepadEnabled then {E.UserInputType.Gamepad1} else {} end
 	function input:GetGamepadState() return {} end
-	function input:GetGamepadConnected() return false end
-	function input:IsGamepadButtonDown() return false end
-	function input:GetLastInputType() return E.UserInputType.MouseMovement end
+	function input:GetGamepadConnected() return input.GamepadEnabled end
+	function input:IsGamepadButtonDown(_,btn) return ctx.keys[tostring(btn)]~=nil end
+	function input:GetLastInputType() return ctx.lastInputType or E.UserInputType.MouseMovement end
 	local cas=s.ContextActionService
 	function cas:BindActionAtPriority(name,fn,touch,priority,...)
 		ctx.actions[name]={name=name,fn=fn,createTouchButton=touch,priorityLevel=priority,inputTypes={...}}
@@ -497,6 +497,7 @@ function Services.build(ctx)
 	s.GuiService.AutoSelectGuiEnabled=true
 	s.GuiService.CoreGuiNavigationEnabled=true
 	s.GuiService.GuiNavigationEnabled=true
+	s.GuiService:_rawSet("SelectedObject",nil,true)
 	function s.GuiService:GetGuiInset() return ctx.guiInset,V2.zero end
 	local starterGui=s.StarterGui
 	local coreEnabled={}

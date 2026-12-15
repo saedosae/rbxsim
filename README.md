@@ -18,23 +18,30 @@
 `rbxsim` is installed globally on `PATH` at `C:\Users\pwen\.local\bin\rbxsim.cmd`:
 
 ```powershell
-# Self-test all 67 core/engine/multiplayer/GUI/visual specs
+# Self-test all core/engine/multiplayer/GUI/visual specs
 rbxsim selftest
 
-# Boot any Rojo game headless with 2 players and profiling
-rbxsim boot "C:\Users\pwen\Documents\development\roblox\BoxLine" --players 2 --seconds 2 --profile
+# Scaffold a new playable idea in 1 second (basic | arena | tycoon)
+rbxsim proto "C:\path\to\MyIdea" --template arena
+
+# Run the full pre-Studio quality gate (analyzer + 2P sim + perf + mobile UI audit + PNGs)
+rbxsim gate "C:\Users\pwen\Documents\development\roblox\BoxLine" --analyze --capture-dir _preview
+
+# Same gate, plus a scenario run after boot; --no-telemetry drops the status pill from PNGs
+rbxsim gate "C:\Users\pwen\Documents\development\roblox\BoxLine" --analyze --scenario my_check.luau --capture-dir _preview --no-telemetry
 
 # Test a staged patch folder over read-only live game src/ (zero edits to src/)
-rbxsim boot "C:\Users\pwen\Documents\development\roblox\Totally Accurate Battle Simulator ROBLOX" --overlay C:\path\to\staged_patch --profile
+# --analyze defaults to --analyze-scope touched with --overlay (only patched files can fail; baseline errors are ignored); use --analyze-scope all for the whole src/
+rbxsim gate "C:\Users\pwen\Documents\development\roblox\Totally Accurate Battle Simulator ROBLOX" --overlay C:\path\to\staged_patch --analyze --analyze-max 25
+
+# Launch interactive hot-reloading browser Inspector & live Luau console
+rbxsim serve "C:\Users\pwen\Documents\development\roblox\BoxLine" --port 0 --players 2
 
 # Run an end-to-end Lua/Luau scenario script
 rbxsim test "C:\Users\pwen\Documents\development\roblox\Totally Accurate Battle Simulator ROBLOX" C:\Users\pwen\Documents\development\roblox\rbxsim\scenarios\taabs_e2e.luau
 
 # Capture PNG, contact sheet, and H.264 MP4
 rbxsim capture "C:\Users\pwen\Documents\development\roblox\BoxLine" --players 2 --seconds 1.5 --fps 6 --png out.png --sheet sheet.png --cols 2 --mp4 clip.mp4
-
-# Launch interactive browser Inspector & live Luau console on an ephemeral port
-rbxsim serve "C:\Users\pwen\Documents\development\roblox\BoxLine" --port 0 --players 1
 ```
 
 ## Architecture
@@ -42,8 +49,12 @@ rbxsim serve "C:\Users\pwen\Documents\development\roblox\BoxLine" --port 0 --pla
 - [`src/core/`](src/core/): `Types.luau`, `Signal.luau`, `Datatypes.luau` (pure-Luau `Vector3`/`Vector2` fixing Lune 0.10.4 scalar left-multiply + fixed `CFrame.lookAt` + `TweenInfo`/`RaycastParams`/`OverlapParams`/`Random`/`DateTime`), `Scheduler.luau` (deterministic virtual clock + wait tracking), `Instance.luau` (yielding `WaitForChild`, attributes, tags, `BulkMoveTo`, `Humanoid`, `Camera`, profiler hooks).
 - [`src/engine/`](src/engine/): `ProjectLoader.luau` (Rojo `default.project.json`, `.rbxm`/`.rbxlx`, sandboxed `--overlay`), `Services.luau` (34 Roblox services + DataStore/Asset 403 fault injection + Asset Audit log), `Physics.luau` (OBB raycast, SAT overlaps, collision groups, joints, gravity), `TweenEngine.luau`, `GuiLayout.luau` (2D layout, `UIScale`, `UIListLayout`/`UIGridLayout`, `ClipsDescendants`, hit-test, safe-rail audit), `Replication.luau` (Server ↔ N Clients mirroring & Remote traffic log), `SimWorld.luau`.
 - [`src/visual/`](src/visual/): `Snapshot.luau` (Contract B frame exporter), `Server.luau` (Contract C HTTP REST API + static viewer).
-- [`renderer/render.py`](renderer/render.py): Pillow + NumPy headless 3D/2D software renderer (`--png`, `--sheet`, `--mp4`, `--debug-ui`).
-- [`viewer/index.html`](viewer/index.html): Zero-build HTML5 Canvas interactive 3D+2D inspector, Explorer, Properties panel, Network tab, UI Audit tab, and live Server/Client Luau console.
+- [`renderer/render.py`](renderer/render.py): Pillow + NumPy headless 3D/2D software renderer (`--png`, `--sheet`, `--mp4`, `--debug-ui`, `--no-telemetry`). The `t= f= errs=` pill sits top-left.
+- [`viewer/index.html`](viewer/index.html): Zero-build HTML5 Canvas interactive 3D+2D inspector, Explorer, Properties panel, Network tab, UI Audit tab, Tune tab (live `Config` number/boolean edits on Server + Clients; click **Copy as Luau** before editing/saving files, because a hot-reload resets live edits), Desktop/Compact/Phone/Mobile 844x390 viewport presets, Speed / Step 1 / Step 10 / Reset, ±Player, UI Debug, FreeCam Orbit (`WASD`/`Q`/`E`), a Gamepad bar, a View selector, and 3D click selection that is also forwarded to the game, live Server/Client Luau console, a **Snap** button (browser download + `<project>/_preview/snap_<n>.png`), and Alt hotkeys (`Alt+P` play/pause, `Alt+.` step, `Alt+O` Overview, `Alt+R` Reset Cam, `Alt+S` Snap) that are never forwarded to the game.
+
+`rbxsim proto <dir>` refuses to scaffold over an existing project (any target file present or non-empty `src/`); pass `--force` to overwrite. It writes `default.project.json`, `sync.ps1`, `.gitignore`, and `src/{shared,server,client}`.
+
+`rbxsim gate` fails (exit 1) on analyze errors, scenario failures, runtime errors, and `--strict-ui` issues. Perf budgets (`PERF WARN` / `perfFlags`) and `hangingWaits` counts are reported only and never fail the gate.
 
 ## Scope & Honesty Boundary
 

@@ -163,6 +163,11 @@
   .sev.Info, .sev.info { color: var(--cyan); }
 
   .hint { color: var(--muted); font-size: 11px; padding: 6px 10px; }
+  #tuneList { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 14px; padding: 6px 10px; }
+  #tuneList label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: Consolas, monospace; font-size: 12px; }
+  #tuneList label.mod .k { color: var(--yellow); }
+  #tuneList input[type=number] { width: 110px; }
+  #viewportWrap.reloaded, #viewportWrap.reloaded canvas#view { outline: 2px solid #34d399; outline-offset: -2px; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: #3a414a; border-radius: 5px; }
 </style>
@@ -170,8 +175,8 @@
 <body>
   <header id="toolbar">
     <span class="brand">rbxsim</span>
-    <button id="btnPlay" title="Play / Pause">▶</button>
-    <button id="btnStep1" title="Step 1 frame">⏭1</button>
+    <button id="btnPlay" title="Play / Pause (Alt+P)">▶</button>
+    <button id="btnStep1" title="Step 1 frame (Alt+.)">⏭1</button>
     <button id="btnStep10" title="Step 10 frames">⏭10</button>
     <button id="btnReset" title="Reset">⟲</button>
     <span class="sep"></span>
@@ -185,22 +190,46 @@
     </select>
     <span class="stat">View</span>
     <select id="viewSel"></select>
+    <span class="stat">Size</span>
+    <select id="viewportSel" title="Device viewport preset">
+      <option value="1280x720" selected>Desktop (1280x720)</option>
+      <option value="800x450">Compact (800x450)</option>
+      <option value="667x375">Phone (667x375)</option>
+      <option value="844x390">Mobile (844x390)</option>
+    </select>
+    <span class="stat">Input</span>
+    <select id="inputModeSel" title="Input device mode">
+      <option value="desktop" selected>Mouse/Keys</option>
+      <option value="touch">Touch</option>
+      <option value="gamepad">Gamepad</option>
+    </select>
     <button id="btnAddPlayer" title="Add player">+ Add Player</button>
     <button id="btnRemovePlayer" title="Remove player">− Player</button>
     <span class="sep"></span>
     <button id="btnUiDebug" title="Toggle UI debug overlays">UI Debug</button>
     <button id="btnOrbit" title="FreeCam (drag look, wheel dolly, WASD/Q/E move)">FreeCam Orbit</button>
-    <button id="btnOverview" title="Frame entire 3D scene in FreeCam">Overview</button>
-    <button id="btnResetCam" title="Reset camera to game view">Reset Cam</button>
+    <button id="btnOverview" title="Frame entire 3D scene in FreeCam (Alt+O)">Overview</button>
+    <button id="btnResetCam" title="Reset camera to game view (Alt+R)">Reset Cam</button>
+    <button id="btnSnap" title="Save a PNG of the current view (Alt+S): browser download + <project>/_preview/snap_N.png">Snap</button>
     <span class="sep"></span>
     <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
     <span class="stat">players=<b id="statPlayers">0</b></span>
     <span class="stat"><span id="errorBadge" class="zero">errs 0</span></span>
+    <span class="stat"><span id="reloadBadge" style="display:none; padding:1px 7px; border-radius:10px; font-weight:600;"></span></span>
   </header>
 
   <div id="main">
     <div id="viewportWrap">
       <canvas id="view" tabindex="0"></canvas>
+      <div id="gamepadBar" style="display:none; position:absolute; top:10px; right:10px; z-index:20; background:rgba(27,30,35,0.92); border:1px solid var(--border); border-radius:6px; padding:6px; gap:4px; align-items:center;">
+        <span class="dim" style="font-size:11px; margin-right:4px;">Gamepad</span>
+        <button data-gp="DPadLeft" title="D-Pad Left">◀</button>
+        <button data-gp="DPadUp" title="D-Pad Up">▲</button>
+        <button data-gp="DPadDown" title="D-Pad Down">▼</button>
+        <button data-gp="DPadRight" title="D-Pad Right">▶</button>
+        <button data-gp="ButtonA" style="background:#166534;color:#fff;" title="ButtonA (Activate)">A</button>
+        <button data-gp="ButtonB" style="background:#991b1b;color:#fff;" title="ButtonB (Back)">B</button>
+      </div>
     </div>
     <aside id="rightDock">
       <div class="dock-head">Explorer</div>
@@ -215,6 +244,7 @@
       <button data-pane="console" class="active">Console + Luau Eval</button>
       <button data-pane="network">Network Traffic</button>
       <button data-pane="audit">UI Audit</button>
+      <button data-pane="tune">Tune</button>
     </div>
     <div class="pane active" id="pane-console">
       <div id="consoleLog"></div>
@@ -235,6 +265,14 @@
         <button id="btnAudit">Run UI Audit</button>
       </div>
       <div id="auditList"></div>
+    </div>
+    <div class="pane" id="pane-tune">
+      <div style="padding:6px 8px; border-bottom:1px solid var(--border); display:flex; gap:6px; align-items:center; flex-wrap:wrap">
+        <button id="btnTuneLoad">Load Config</button>
+        <button id="btnTuneCopy">Copy as Luau</button>
+        <span class="hint" style="padding:0">Edits apply immediately on Server &amp; Clients for code that reads <code>Config.&lt;Key&gt;</code> at runtime; values cached once at boot still require a reload.</span>
+      </div>
+      <div id="tuneList"></div>
     </div>
   </div>
 
@@ -305,13 +343,21 @@ const App = {
   keysHeld: new Set(),
   highlightId: null,
   auditRect: null,
-  hitFaces: [],
+  zbuf: null,
+  pickZ: null,
+  pickBuf: null,
+  pickW: 0,
+  pickH: 0,
+  pickIds: [null],
   logCursor: 0,
   selectedNode: null,
   nodeCache: {},
   dirty: true,
   statusMsg: "Connecting to rbxsim…",
-  treeLoaded: false
+  treeLoaded: false,
+  inputMode: "desktop",
+  lastReloadCount: null,
+  lastReloadError: null
 };
 
 /* --------------------------- projection (mirrors render.py) --------------------------- */
@@ -467,7 +513,8 @@ function highlightRgb(h) {
 
 /* --------------------------- scene renderer --------------------------- */
 function render(canvas, snap, cam, w, h) {
-  const ctx = canvas.getContext("2d");
+  if (w <= 0 || h <= 0) return;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.clearRect(0, 0, w, h);
   const light = snap.lighting || {};
   const clock = light.clockTime != null ? light.clockTime : 14;
@@ -547,125 +594,460 @@ function render(canvas, snap, cam, w, h) {
     ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
   }
 
-  // ---- collect faces ----
-  const faces = [];
-  App.hitFaces = [];
+  // ---- Z-buffer part rasterization & FX ----
+  if (!App.zbuf || App.pickW !== w || App.pickH !== h) {
+    App.zbuf = new Float32Array(w * h);
+    App.pickZ = new Float32Array(w * h);
+    App.pickBuf = new Int32Array(w * h);
+    App.pickW = w;
+    App.pickH = h;
+  }
+  const zbuf = App.zbuf; zbuf.fill(0);
+  const pickZ = App.pickZ; pickZ.fill(0);
+  const pickBuf = App.pickBuf; pickBuf.fill(0);
+  App.pickIds = [null];
+  const img = ctx.getImageData(0, 0, w, h);
+  const data = img.data;
+  const opaqueEdges = [];
+  const transFaces = [];
+  const fxItems = [];
+  const to255 = (c) => [
+    clamp(Math.round(c[0] * 255), 0, 255),
+    clamp(Math.round(c[1] * 255), 0, 255),
+    clamp(Math.round(c[2] * 255), 0, 255)
+  ];
 
+  function blendRgb(idx, rgb, alpha) {
+    const o = idx * 4, ia = 1 - alpha;
+    data[o] = data[o] * ia + rgb[0] * alpha;
+    data[o + 1] = data[o + 1] * ia + rgb[1] * alpha;
+    data[o + 2] = data[o + 2] * ia + rgb[2] * alpha;
+  }
+
+  function pickPixel(idx, invz, pickIdx) {
+    if (invz > pickZ[idx]) {
+      pickZ[idx] = invz;
+      pickBuf[idx] = pickIdx;
+    }
+  }
+
+  function clipLine2D(x0, y0, w0, x1, y1, w1) {
+    const dx = x1 - x0, dy = y1 - y0;
+    let t0 = 0, t1 = 1;
+    const xmax = w - 1, ymax = h - 1;
+    const tests = [[-dx, x0], [dx, xmax - x0], [-dy, y0], [dy, ymax - y0]];
+    for (let i = 0; i < 4; i++) {
+      const p = tests[i][0], q = tests[i][1];
+      if (Math.abs(p) < 1e-9) {
+        if (q < 0) return null;
+      } else {
+        const r = q / p;
+        if (p < 0) {
+          if (r > t1) return null;
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) return null;
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+    return [
+      x0 + t0 * dx, y0 + t0 * dy, w0 + t0 * (w1 - w0),
+      x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0)
+    ];
+  }
+
+  function rasterTriOpaque(v0, v1, v2, rgb, pickIdx) {
+    const x0 = v0[0], y0 = v0[1], w0 = v0[2];
+    let x1 = v1[0], y1 = v1[1], w1 = v1[2];
+    let x2 = v2[0], y2 = v2[1], w2 = v2[2];
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (area < 0) {
+      const tx = x1, ty = y1, tw = w1;
+      x1 = x2; y1 = y2; w1 = w2;
+      x2 = tx; y2 = ty; w2 = tw;
+      area = -area;
+    }
+    if (area < 1e-4) return;
+    const minx = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+    const maxx = Math.min(w - 1, Math.ceil(Math.max(x0, x1, x2)));
+    const miny = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+    const maxy = Math.min(h - 1, Math.ceil(Math.max(y0, y1, y2)));
+    if (minx > maxx || miny > maxy) return;
+    const invA = 1 / area;
+    const r = rgb[0], g = rgb[1], b = rgb[2];
+    const a0 = y2 - y1, b0 = x2 - x1;
+    const a1 = y0 - y2, b1 = x0 - x2;
+    const a2 = y1 - y0, b2 = x1 - x0;
+    const cx0 = minx + 0.5;
+    for (let py = miny; py <= maxy; py++) {
+      const cy = py + 0.5;
+      const rowBase = py * w;
+      let e0 = b0 * (cy - y1) - a0 * (cx0 - x1);
+      let e1 = b1 * (cy - y2) - a1 * (cx0 - x2);
+      let e2 = b2 * (cy - y0) - a2 * (cx0 - x0);
+      for (let px = minx; px <= maxx; px++) {
+        if (e0 >= 0 && e1 >= 0 && e2 >= 0) {
+          const invz = Math.fround((e0 * w0 + e1 * w1 + e2 * w2) * invA);
+          const idx = rowBase + px;
+          if (invz > zbuf[idx]) {
+            zbuf[idx] = invz;
+            const o = idx * 4;
+            data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
+            pickZ[idx] = invz;
+            pickBuf[idx] = pickIdx;
+          }
+        }
+        e0 -= a0; e1 -= a1; e2 -= a2;
+      }
+    }
+  }
+
+  function faceSlope(verts) {
+    const v0 = verts[0];
+    let minW = v0[2], maxW = v0[2], bestArea = 0, bestTri = null;
+    for (let i = 1; i < verts.length; i++) {
+      const wv = verts[i][2];
+      if (wv < minW) minW = wv;
+      else if (wv > maxW) maxW = wv;
+    }
+    for (let i = 1; i < verts.length - 1; i++) {
+      const v1 = verts[i], v2 = verts[i + 1];
+      const area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+      if (Math.abs(area) > Math.abs(bestArea)) {
+        bestArea = area;
+        bestTri = [v0, v1, v2];
+      }
+    }
+    if (!bestTri || Math.abs(bestArea) < 1e-4) return [0, 0, minW, maxW];
+    const [a, b, c] = bestTri;
+    const dx1 = b[0] - a[0], dy1 = b[1] - a[1], dw1 = b[2] - a[2];
+    const dx2 = c[0] - a[0], dy2 = c[1] - a[1], dw2 = c[2] - a[2];
+    return [
+      (dw1 * dy2 - dy1 * dw2) / bestArea,
+      (dx1 * dw2 - dw1 * dx2) / bestArea,
+      minW,
+      maxW
+    ];
+  }
+
+  function rasterEdge(v0, v1, slope, draw) {
+    const seg = clipLine2D(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2]);
+    if (!seg) return;
+    const xa = seg[0], ya = seg[1], wa = seg[2], xb = seg[3], yb = seg[4], wb = seg[5];
+    const dx = xb - xa, dy = yb - ya, dw = wb - wa;
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) * 1.5));
+    const dwDx = slope[0], dwDy = slope[1], minW = slope[2], maxW = slope[3];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const ex = xa + dx * t, ey = ya + dy * t, ew = wa + dw * t;
+      const px = clamp(Math.floor(ex), 0, w - 1);
+      const py = clamp(Math.floor(ey), 0, h - 1);
+      const idx = py * w + px;
+      const raw = ew + dwDx * ((px + 0.5) - ex) + dwDy * ((py + 0.5) - ey);
+      const iw = Math.fround(Math.min(maxW, Math.max(minW, raw)));
+      if (iw * 1.00005 + 1e-9 >= zbuf[idx]) draw(idx, iw);
+    }
+  }
+
+  function rasterPolyAlpha(verts, rgb, alpha, outRgb, slope, pickIdx) {
+    if (verts.length < 3 || alpha <= 0) return;
+    if (!slope) slope = faceSlope(verts);
+    let fminx = w, fmaxx = -1, fminy = h, fmaxy = -1;
+    for (let k = 0; k < verts.length; k++) {
+      const vx = verts[k][0], vy = verts[k][1];
+      if (vx < fminx) fminx = vx; if (vx > fmaxx) fmaxx = vx;
+      if (vy < fminy) fminy = vy; if (vy > fmaxy) fmaxy = vy;
+    }
+    const minx = Math.max(0, Math.floor(fminx));
+    const maxx = Math.min(w - 1, Math.ceil(fmaxx));
+    const miny = Math.max(0, Math.floor(fminy));
+    const maxy = Math.min(h - 1, Math.ceil(fmaxy));
+    if (minx > maxx || miny > maxy) return;
+    const bw = maxx - minx + 1, bh = maxy - miny + 1;
+    const seen = new Uint8Array(bw * bh);
+    const rim = new Map();
+    if (outRgb) {
+      const markEdge = (idx, invz) => {
+        if (invz > (rim.get(idx) || 0)) rim.set(idx, invz);
+      };
+      for (let k = 0; k < verts.length; k++) {
+        rasterEdge(verts[k], verts[(k + 1) % verts.length], slope, markEdge);
+      }
+    }
+    const x0 = verts[0][0], y0 = verts[0][1], w0 = verts[0][2];
+    for (let i = 1; i < verts.length - 1; i++) {
+      let x1 = verts[i][0], y1 = verts[i][1], w1 = verts[i][2];
+      let x2 = verts[i + 1][0], y2 = verts[i + 1][1], w2 = verts[i + 1][2];
+      let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+      if (area < 0) {
+        const tx = x1, ty = y1, tw = w1;
+        x1 = x2; y1 = y2; w1 = w2;
+        x2 = tx; y2 = ty; w2 = tw;
+        area = -area;
+      }
+      if (area < 1e-4) continue;
+      const tminx = Math.max(minx, Math.floor(Math.min(x0, x1, x2)));
+      const tmaxx = Math.min(maxx, Math.ceil(Math.max(x0, x1, x2)));
+      const tminy = Math.max(miny, Math.floor(Math.min(y0, y1, y2)));
+      const tmaxy = Math.min(maxy, Math.ceil(Math.max(y0, y1, y2)));
+      if (tminx > tmaxx || tminy > tmaxy) continue;
+      const invA = 1 / area;
+      const a0 = y2 - y1, b0 = x2 - x1;
+      const a1 = y0 - y2, b1 = x0 - x2;
+      const a2 = y1 - y0, b2 = x1 - x0;
+      const cx0 = tminx + 0.5;
+      for (let py = tminy; py <= tmaxy; py++) {
+        const cy = py + 0.5;
+        const rowBase = py * w;
+        const sBase = (py - miny) * bw - minx;
+        let e0 = b0 * (cy - y1) - a0 * (cx0 - x1);
+        let e1 = b1 * (cy - y2) - a1 * (cx0 - x2);
+        let e2 = b2 * (cy - y0) - a2 * (cx0 - x0);
+        for (let px = tminx; px <= tmaxx; px++) {
+          if (e0 >= 0 && e1 >= 0 && e2 >= 0) {
+            const sidx = sBase + px;
+            if (!seen[sidx]) {
+              const invz = Math.fround((e0 * w0 + e1 * w1 + e2 * w2) * invA);
+              const idx = rowBase + px;
+              if (invz > zbuf[idx]) {
+                seen[sidx] = 1;
+                blendRgb(idx, rim.delete(idx) ? outRgb : rgb, alpha);
+                pickPixel(idx, invz, pickIdx);
+              }
+            }
+          }
+          e0 -= a0; e1 -= a1; e2 -= a2;
+        }
+      }
+    }
+    for (const [idx, invz] of rim) {
+      blendRgb(idx, outRgb, alpha);
+      if (invz > zbuf[idx]) pickPixel(idx, invz, pickIdx);
+    }
+  }
+
+  function rasterBall(px, py, rad, depth, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, isOpaque) {
+    const minx = Math.max(0, Math.floor(px - rad - 1));
+    const maxx = Math.min(w - 1, Math.ceil(px + rad + 1));
+    const miny = Math.max(0, Math.floor(py - rad - 1));
+    const maxy = Math.min(h - 1, Math.ceil(py + rad + 1));
+    if (minx > maxx || miny > maxy) return;
+    const rr = rad * rad;
+    const sr = rad * 0.5, sr2 = sr * sr;
+    const rimMin2 = rad >= 2.2 ? Math.pow(Math.max(0, rad - 1), 2) : Infinity;
+    const invRr = 1 / Math.max(rr, 1e-6);
+    for (let pyy = miny; pyy <= maxy; pyy++) {
+      const dy = (pyy + 0.5) - py;
+      const dy2 = dy * dy;
+      const sdy2 = (dy - oy) * (dy - oy);
+      const rowBase = pyy * w;
+      for (let pxx = minx; pxx <= maxx; pxx++) {
+        const dx = (pxx + 0.5) - px;
+        const r2 = dx * dx + dy2;
+        if (r2 > rr) continue;
+        const dzNorm = Math.sqrt(Math.max(0, 1 - r2 * invRr));
+        const invz = Math.fround(1 / Math.max(NEAR, depth - worldRad * dzNorm));
+        const idx = rowBase + pxx;
+        if (invz <= zbuf[idx]) continue;
+        let crgb = colRgb;
+        if (r2 >= rimMin2) crgb = outRgb;
+        else if ((dx - ox) * (dx - ox) + sdy2 <= sr2) crgb = specRgb;
+        const o = idx * 4;
+        if (isOpaque) {
+          zbuf[idx] = invz;
+          data[o] = crgb[0]; data[o + 1] = crgb[1]; data[o + 2] = crgb[2]; data[o + 3] = 255;
+          pickZ[idx] = invz;
+          pickBuf[idx] = pickIdx;
+        } else {
+          blendRgb(idx, crgb, alpha);
+          pickPixel(idx, invz, pickIdx);
+        }
+      }
+    }
+  }
+
+  function rasterBeam(a, b, width, rgb, core, alpha) {
+    const r = width / 2, r2 = r * r, core2 = Math.max(0.5, width / 4) ** 2;
+    const minx = Math.max(0, Math.floor(Math.min(a.x, b.x) - r));
+    const maxx = Math.min(w, Math.ceil(Math.max(a.x, b.x) + r));
+    const miny = Math.max(0, Math.floor(Math.min(a.y, b.y) - r));
+    const maxy = Math.min(h, Math.ceil(Math.max(a.y, b.y) + r));
+    const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+    const wa = 1 / a.depth, wb = 1 / b.depth;
+    for (let py = miny; py < maxy; py++) {
+      const y = py + 0.5 - a.y;
+      for (let px = minx; px < maxx; px++) {
+        const x = px + 0.5 - a.x;
+        const t = len2 > 0 ? clamp((x * dx + y * dy) / len2, 0, 1) : Number(wb > wa);
+        const dist2 = (x - dx * t) ** 2 + (y - dy * t) ** 2;
+        if (dist2 > r2) continue;
+        const invz = Math.fround((1 - t) * wa + t * wb);
+        const idx = py * w + px;
+        if (invz > zbuf[idx]) blendRgb(idx, dist2 <= core2 ? core : rgb, alpha);
+      }
+    }
+  }
+
+  function rasterParticles(dots, depth, rgb, alpha) {
+    const invz = Math.fround(1 / depth);
+    const visible = new Set();
+    for (const [x, y, r] of dots) {
+      const minx = Math.max(0, Math.floor(x - r)), maxx = Math.min(w, Math.ceil(x + r));
+      const miny = Math.max(0, Math.floor(y - r)), maxy = Math.min(h, Math.ceil(y + r));
+      for (let py = miny; py < maxy; py++) {
+        const dy2 = (py + 0.5 - y) ** 2;
+        for (let px = minx; px < maxx; px++) {
+          const idx = py * w + px;
+          if (invz > zbuf[idx] && (px + 0.5 - x) ** 2 + dy2 <= r * r) visible.add(idx);
+        }
+      }
+    }
+    for (const idx of visible) blendRgb(idx, rgb, alpha);
+  }
+
+  const tanHalfH = tanHalfV * w / h;
+  const secH = Math.hypot(1, tanHalfH), secV = Math.hypot(1, tanHalfV);
   for (const part of arr(snap.parts)) {
     if (!part || !part.pos) continue;
-    const pos = part.pos, right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
+    const pos = part.pos;
     const size = part.size || [1, 1, 1];
+    const center = camspace(pos, cam);
+    const [cx, cy, cz] = center;
+    const boundRad = 0.5 * Math.hypot(size[0], size[1], size[2]);
+    if (cz + boundRad < NEAR ||
+        Math.abs(cx) > cz * tanHalfH + boundRad * secH ||
+        Math.abs(cy) > cz * tanHalfV + boundRad * secV) continue;
+    const right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
     const color = Array.isArray(part.color) ? part.color : [0.8, 0.8, 0.8];
-    const alpha = 1 - (part.transparency != null ? part.transparency : 0);
+    const alpha = clamp(1 - (part.transparency != null ? part.transparency : 0), 0, 1);
+    if (alpha <= 0.001) continue;
+    const isOpaque = alpha >= 0.996;
+    let pickIdx = 0;
+    if (part.id != null) {
+      App.pickIds.push(part.id);
+      pickIdx = App.pickIds.length - 1;
+    }
     const material = part.material || "";
     const hl = part.highlight != null ? highlightRgb(part.highlight) : (part.id != null && String(part.id) === String(App.highlightId) ? [1, 0.9, 0.2] : null);
     const shape = part.shape || "Block";
+    const localFaces = shapeLocalFaces(shape, size);
 
-    if ((shape.toLowerCase() === "ball" || shape.toLowerCase() === "sphere") || shapeLocalFaces(shape, size) === null) {
-      const pc = project(pos, cam, w, h);
-      if (!pc) continue;
-      const radius = Math.max(size[0], size[1], size[2]) / 2;
-      const r = radius * scale / pc.depth;
-      if (r < 0.6) continue;
+    if (localFaces === null) {
+      if (cz < NEAR) continue;
+      const pc = projectCS(center, cam, w, h);
+      const worldRad = Math.max(size[0], size[1], size[2]) / 2;
+      const rad = worldRad * scale / pc.depth;
+      if (rad < 0.6) continue;
       const nc = norm3(sub(cam.pos, pos));
       let lit = litColor(color, nc, material);
       if (hl) lit = mix3(lit, hl, 0.45);
       lit = mix3(lit, fogColor, fogFactor(pc.depth));
-      faces.push({
-        depth: pc.depth, alpha,
-        draw: function (c) {
-          c.beginPath(); c.arc(pc.x, pc.y, r, 0, Math.PI * 2);
-          c.fillStyle = css01a(lit, alpha); c.fill();
-          c.strokeStyle = css01a([lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35], alpha); c.lineWidth = 1; c.stroke();
-          const sxl = dot3(sun, right), syl = dot3(sun, up);
-          const sl = Math.hypot(sxl, syl);
-          let ox = 0, oy = 0;
-          if (sl > 1e-6) { ox = sxl / sl * r * 0.35; oy = -syl / sl * r * 0.35; }
-          c.beginPath(); c.arc(pc.x + ox, pc.y + oy, r * 0.5, 0, Math.PI * 2);
-          c.fillStyle = css01a(mix3(lit, [1, 1, 1], 0.55), alpha); c.fill();
-        }
-      });
-      if (part.id != null) App.hitFaces.push({ id: part.id, depth: pc.depth, cx: pc.x, cy: pc.y, r: r });
+      const colRgb = to255(lit);
+      const outRgb = to255(hl ? hl : [lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35]);
+      const specRgb = to255(mix3(lit, [1, 1, 1], 0.55));
+      const sxl = dot3(sun, right), syl = dot3(sun, up);
+      const sl = Math.hypot(sxl, syl);
+      let ox = 0, oy = 0;
+      if (sl > 1e-6) { ox = sxl / sl * rad * 0.35; oy = -syl / sl * rad * 0.35; }
+      if (isOpaque) {
+        rasterBall(pc.x, pc.y, rad, pc.depth, worldRad, colRgb, 1, outRgb, specRgb, ox, oy, pickIdx, true);
+      } else {
+        transFaces.push({ depth: pc.depth, kind: "ball", px: pc.x, py: pc.y, rad, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx });
+      }
       continue;
     }
 
-    for (const lf of shapeLocalFaces(shape, size)) {
+    for (const lf of localFaces) {
       const world = lf.map((lp) => localToWorld(pos, right, up, look, lp));
       const n = faceNormal(world, pos);
       if (!n) continue;
       const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
       if (n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;
-      let lit = litColor(color, n, material);
-      if (hl) lit = mix3(lit, hl, 0.45);
       const csPoly = world.map((wp) => camspace(wp, cam));
       const clipped = clipNear(csPoly);
       if (clipped.length < 3) continue;
-      const screen = clipped.map((c) => projectCS(c, cam, w, h));
-      const depth = clipped.reduce((s, c) => s + c[2], 0) / clipped.length;
-      lit = mix3(lit, fogColor, fogFactor(depth));
-      const outline = hl ? hl : [lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35];
-      const poly = screen.map((p) => [p.x, p.y]);
-      faces.push({
-        depth, alpha, poly,
-        draw: function (c) {
-          c.beginPath(); c.moveTo(poly[0][0], poly[0][1]);
-          for (let i = 1; i < poly.length; i++) c.lineTo(poly[i][0], poly[i][1]);
-          c.closePath();
-          c.fillStyle = css01a(lit, alpha); c.fill();
-          c.strokeStyle = css01a(outline, alpha); c.lineWidth = 1; c.stroke();
+      const verts = [];
+      let depthSum = 0;
+      let minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity;
+      for (let i = 0; i < clipped.length; i++) {
+        const c = clipped[i];
+        const p = projectCS(c, cam, w, h);
+        verts.push([p.x, p.y, 1 / c[2]]);
+        minx = Math.min(minx, p.x); maxx = Math.max(maxx, p.x);
+        miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y);
+        depthSum += c[2];
+      }
+      // Include the full screen footprint of the last pixel on each axis.
+      if (maxx < 0 || minx >= w || maxy < 0 || miny >= h) continue;
+      let baseLit = litColor(color, n, material);
+      if (hl) baseLit = mix3(baseLit, hl, 0.45);
+      const depth = depthSum / clipped.length;
+      const tlit = mix3(baseLit, fogColor, fogFactor(depth));
+      const rgb = to255(tlit);
+      const outRgb = to255(hl ? hl : [tlit[0] * 0.35, tlit[1] * 0.35, tlit[2] * 0.35]);
+      const slope = faceSlope(verts);
+      if (isOpaque) {
+        for (let i = 1; i < verts.length - 1; i++) {
+          rasterTriOpaque(verts[0], verts[i], verts[i + 1], rgb, pickIdx);
         }
-      });
-      if (part.id != null) App.hitFaces.push({ id: part.id, depth, poly });
+        for (let k = 0; k < verts.length; k++) {
+          opaqueEdges.push([verts[k], verts[(k + 1) % verts.length], outRgb, slope]);
+        }
+      } else {
+        transFaces.push({ depth, kind: "poly", verts, rgb, alpha, outRgb, slope, pickIdx });
+      }
     }
   }
 
-  // ---- FX ----
+  for (let i = 0; i < opaqueEdges.length; i++) {
+    const [a, b, rgb, slope] = opaqueEdges[i];
+    rasterEdge(a, b, slope, (idx) => blendRgb(idx, rgb, 1));
+  }
+
   const fx = snap.fx || {};
   for (const beam of arr(fx.beams)) {
+    const alpha = clamp(1 - (beam.transparency != null ? beam.transparency : 0), 0, 1);
+    if (alpha <= 0) continue;
     const seg = clipSegment(beam.from, beam.to, cam);
     if (!seg) continue;
     const p1 = projectCS(seg[0], cam, w, h), p2 = projectCS(seg[1], cam, w, h);
     const depth = Math.min(seg[0][2], seg[1][2]);
     const width = beam.width != null ? beam.width : 1;
-    const alpha = 1 - (beam.transparency != null ? beam.transparency : 0);
     const col = mix3(beam.color || [1, 1, 1], fogColor, fogFactor(depth));
-    const wpx = Math.max(1, width * scale / depth);
-    faces.push({
-      depth, alpha,
-      draw: function (c) {
-        c.lineCap = "round";
-        c.strokeStyle = css01a(col, alpha); c.lineWidth = wpx;
-        c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
-        c.strokeStyle = css01a(mix3(col, [1, 1, 1], 0.5), alpha); c.lineWidth = Math.max(1, wpx / 2);
-        c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
-        c.lineCap = "butt";
-      }
+    transFaces.push({
+      depth: (p1.depth + p2.depth) / 2, kind: "beam", p1, p2, alpha,
+      width: Math.max(1, width * scale / depth), rgb: to255(col), core: to255(mix3(col, [1, 1, 1], 0.5))
     });
   }
   for (const pc of arr(fx.particles)) {
+    const alpha = clamp(1 - (pc.transparency != null ? pc.transparency : 0), 0, 1);
+    const count = pc.count != null ? pc.count : 12;
+    if (alpha <= 0 || count <= 0) continue;
     const pr = project(pc.pos, cam, w, h);
     if (!pr) continue;
     const radius = pc.radius != null ? pc.radius : 1.5;
-    const alpha = 1 - (pc.transparency != null ? pc.transparency : 0);
-    const count = pc.count != null ? pc.count : 12;
     const col = mix3(pc.color || [1, 1, 1], fogColor, fogFactor(pr.depth));
     const r = Math.max(1, radius * scale / pr.depth);
-    let s = 0;
-    for (let k = 0; k < pc.pos.length + pc.count; k++) s = (s * 31 + (pc.pos[k] * 997) | 0) >>> 0;
-    const rnd = mulberry(("p" + s) >>> 0);
+    // Keep the existing particle pattern, which used seed 0 after numeric coercion.
+    const rnd = mulberry(0);
     const dots = [];
     for (let k = 0; k < count; k++) {
       const ang = rnd() * Math.PI * 2, rad = Math.sqrt(rnd()) * r;
       dots.push([pr.x + Math.cos(ang) * rad, pr.y + Math.sin(ang) * rad, Math.max(1, r * 0.16 * (0.5 + rnd()))]);
     }
-    faces.push({
-      depth: pr.depth, alpha,
-      draw: function (c) {
-        c.fillStyle = css01a(col, alpha);
-        for (const d of dots) { c.beginPath(); c.arc(d[0], d[1], d[2], 0, Math.PI * 2); c.fill(); }
-      }
-    });
+    transFaces.push({ depth: pr.depth, kind: "particles", dots, rgb: to255(col), alpha });
   }
+
+  transFaces.sort((a, b) => b.depth - a.depth);
+  for (const f of transFaces) {
+    if (f.kind === "poly") rasterPolyAlpha(f.verts, f.rgb, f.alpha, f.outRgb, f.slope, f.pickIdx);
+    else if (f.kind === "ball") rasterBall(f.px, f.py, f.rad, f.depth, f.worldRad, f.colRgb, f.alpha, f.outRgb, f.specRgb, f.ox, f.oy, f.pickIdx, false);
+    else if (f.kind === "beam") rasterBeam(f.p1, f.p2, f.width, f.rgb, f.core, f.alpha);
+    else if (f.kind === "particles") rasterParticles(f.dots, f.depth, f.rgb, f.alpha);
+  }
+  ctx.putImageData(img, 0, 0);
+
   for (const bb of arr(fx.billboards)) {
     const pr = project(bb.pos, cam, w, h);
     if (!pr) continue;
@@ -673,8 +1055,8 @@ function render(canvas, snap, cam, w, h) {
     const fs = Math.max(10, Math.min(42, 620 / Math.max(1, pr.depth)));
     const txt = String(bb.text != null ? bb.text : "");
     const col = bb.color || [1, 1, 1], bg = bb.bgColor || [0.1, 0.1, 0.12];
-    faces.push({
-      depth: pr.depth, alpha: 1,
+    fxItems.push({
+      depth: pr.depth,
       draw: function (c) {
         c.font = fs + "px Segoe UI, Arial, sans-serif";
         const tw = c.measureText(txt).width;
@@ -699,9 +1081,8 @@ function render(canvas, snap, cam, w, h) {
     });
   }
 
-  // painter's sort (far -> near)
-  faces.sort((a, b) => b.depth - a.depth);
-  for (const f of faces) f.draw(ctx);
+  fxItems.sort((a, b) => b.depth - a.depth);
+  for (const f of fxItems) f.draw(ctx);
 
   // ---- 2D GUI ----
   const gui = arr(snap.gui).slice().sort((a, b) =>
@@ -912,7 +1293,7 @@ function drawPlaceholder(msg) {
   if (lastW === 0 || lastH === 0) {
     canvas.width = 1280; canvas.height = 720; lastW = 1280; lastH = 720;
   }
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.fillStyle = "#11151b";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#94a3b8";
@@ -969,6 +1350,26 @@ function tick(now) {
   requestAnimationFrame(tick);
 }
 
+/* --------------------------- reload badge --------------------------- */
+let reloadHideTimer = null, reloadFlashTimer = null;
+function showReloadBadge(text, bg, sticky, title) {
+  const rb = $("reloadBadge");
+  if (!rb) return;
+  rb.style.display = "inline-block";
+  rb.style.background = bg;
+  rb.style.color = "#fff";
+  rb.textContent = text;
+  rb.title = title || "";
+  clearTimeout(reloadHideTimer);
+  if (!sticky) reloadHideTimer = setTimeout(() => { rb.style.display = "none"; }, 4000);
+}
+function flashReloaded() {
+  const wrap = $("viewportWrap");
+  wrap.classList.add("reloaded");
+  clearTimeout(reloadFlashTimer);
+  reloadFlashTimer = setTimeout(() => wrap.classList.remove("reloaded"), 800);
+}
+
 /* --------------------------- polling (serialized, no overlaps) --------------------------- */
 let stateInFlight = false, snapInFlight = false, logsInFlight = false;
 async function pollState() {
@@ -995,6 +1396,44 @@ async function pollState() {
     eb.textContent = "errs " + ec;
     eb.className = ec === 0 ? "zero" : "";
     $("btnPlay").textContent = App.state.running ? "⏸" : "▶";
+    if (Array.isArray(App.state.viewport) && App.state.viewport.length === 2) {
+      const vpStr = App.state.viewport[0] + "x" + App.state.viewport[1];
+      if ($("viewportSel") && $("viewportSel").value !== vpStr) {
+        const hasOpt = Array.from($("viewportSel").options || []).some((o) => o.value === vpStr);
+        if (hasOpt) $("viewportSel").value = vpStr;
+      }
+    }
+    if (App.state.inputMode && App.state.inputMode !== App.inputMode) {
+      App.inputMode = App.state.inputMode;
+      if ($("inputModeSel")) $("inputModeSel").value = App.inputMode;
+      if ($("gamepadBar")) $("gamepadBar").style.display = App.inputMode === "gamepad" ? "flex" : "none";
+    }
+    const rc = App.state.reloadCount != null ? App.state.reloadCount : 0;
+    const rb = $("reloadBadge");
+    if (App.state.lastReloadError) {
+      // keep the last rendered frame on screen; just surface the error in the badge
+      const errText = String(App.state.lastReloadError);
+      showReloadBadge("Reload error: " + errText.split(/\r?\n/)[0].slice(0, 120), "var(--red)", true, errText);
+      if (App.state.lastReloadError !== App.lastReloadError) {
+        App.lastReloadError = App.state.lastReloadError;
+        appendLog({ severity: "error", text: "[reload] " + App.lastReloadError });
+      }
+    } else if (App.lastReloadCount != null && rc > App.lastReloadCount) {
+      App.lastReloadError = null;
+      const file = App.state.lastChangedPath ? String(App.state.lastChangedPath).split(/[\\/]/).pop() : "";
+      const ms = App.state.lastReloadMs != null ? Math.round(App.state.lastReloadMs) : null;
+      showReloadBadge("Reloaded #" + rc + (file ? " \u00b7 " + file : "") + (ms != null ? " \u00b7 " + ms + "ms" : ""), "#166534", false);
+      flashReloaded();
+      appendLog({ severity: "info", text: "[rbxsim] hot-reloaded (#" + rc + ")" + (file ? " " + file : "") });
+      loadTree();
+      pollSnapshot(true);
+      Tune.loaded = false;
+      if ($("pane-tune").classList.contains("active")) tuneLoad();
+    } else if (rb && App.lastReloadError && !App.state.lastReloadError) {
+      rb.style.display = "none";
+      App.lastReloadError = null;
+    }
+    App.lastReloadCount = rc;
   } catch (e) {
     if (!App.snap) { App.statusMsg = "Waiting for rbxsim (" + e.message + ")…"; App.dirty = true; }
   } finally {
@@ -1103,6 +1542,44 @@ $("btnResetCam").onclick = () => {
   App.dirty = true;
 };
 
+$("btnSnap").onclick = async () => {
+  const view = String(App.activeView || "view").replace(/[^\w.-]+/g, "_");
+  const frame = App.state && App.state.frame != null ? App.state.frame : 0;
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "rbxsim_" + view + "_f" + frame + ".png";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, "image/png");
+  try {
+    const r = await post("/api/control", { action: "capture" });
+    const msg = r && r.ok && r.path ? "[snap] saved " + r.path : "[snap] server capture failed: " + ((r && r.error) || "unknown");
+    console.log(msg);
+    appendLog({ severity: r && r.ok ? "info" : "error", text: msg });
+  } catch (e) {
+    console.log("[snap] server capture failed: " + e.message);
+    appendLog({ severity: "error", text: "[snap] server capture failed: " + e.message });
+  }
+};
+
+/* Alt hotkeys: handled before keys are forwarded to the game, so they never clash with game bindings. */
+const ALT_HOTKEYS = { KeyP: "btnPlay", Period: "btnStep1", KeyO: "btnOverview", KeyR: "btnResetCam", KeyS: "btnSnap" };
+function handleHotkey(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey) return false;
+  const t = e.target;
+  if (t && t !== canvas && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return false;
+  const id = ALT_HOTKEYS[e.code] || (e.key === "." || e.key === ">" ? "btnStep1" : null);
+  if (!id) return false;
+  e.preventDefault();
+  if (!e.repeat) $(id).click();
+  return true;
+}
+window.addEventListener("keydown", (e) => { handleHotkey(e); });
+
 function rebuildViewSel() {
   const sel = $("viewSel");
   const cur = sel.value || App.activeView;
@@ -1130,6 +1607,25 @@ $("viewSel").onchange = async (e) => {
   await pollSnapshot(true);
   loadTree();
 };
+$("viewportSel").onchange = async (e) => {
+  const parts = String(e.target.value || "1280x720").split("x");
+  const w = parseInt(parts[0], 10) || 1280, h = parseInt(parts[1], 10) || 720;
+  await post("/api/control", { action: "setViewport", width: w, height: h });
+  await pollSnapshot(true);
+};
+$("inputModeSel").onchange = async (e) => {
+  App.inputMode = String(e.target.value || "desktop");
+  if ($("gamepadBar")) $("gamepadBar").style.display = App.inputMode === "gamepad" ? "flex" : "none";
+  await post("/api/control", { action: "setInputMode", mode: App.inputMode });
+  await pollSnapshot(true);
+};
+for (const gpBtn of document.querySelectorAll("#gamepadBar button[data-gp]")) {
+  gpBtn.onclick = async () => {
+    if (!App.activeView || !App.activeView.startsWith("client:")) return;
+    await post("/api/input", { view: App.activeView, kind: "gamepad", button: gpBtn.dataset.gp });
+    pollSnapshot(true);
+  };
+}
 
 /* --------------------------- eval --------------------------- */
 $("btnEval").onclick = runEval;
@@ -1203,6 +1699,7 @@ canvas.addEventListener("wheel", (e) => {
 canvas.addEventListener("mouseup", () => { canvas.style.cursor = App.orbit ? "grab" : "default"; });
 
 function handleClick(x, y) {
+  const isTouch = App.inputMode === "touch";
   // 1) interactive GUI hit test (topmost)
   const gui = arr(App.snap && App.snap.gui).slice().sort((a, b) =>
     ((a.zIndex || 0) - (b.zIndex || 0)) || ((a.displayOrder || 0) - (b.displayOrder || 0)));
@@ -1210,35 +1707,26 @@ function handleClick(x, y) {
     const g = gui[i];
     const [x0, y0, w, h] = g.rect;
     if (g.interactive && x >= x0 && x <= x0 + w && y >= y0 && y <= y0 + h) {
-      post("/api/input", { view: App.activeView, kind: "clickGui", x, y, guiPath: g.path }).then(() => pollSnapshot(true));
+      const payload = isTouch
+        ? { view: App.activeView, kind: "tap", x, y }
+        : { view: App.activeView, kind: "clickGui", x, y, guiPath: g.path };
+      post("/api/input", payload).then(() => pollSnapshot(true));
       selectByGui(g);
       return;
     }
   }
   // 2) 3D part pick (highlight)
-  let best = null;
-  for (const f of App.hitFaces) {
-    if (f.poly && pointInPoly(x, y, f.poly)) {
-      if (!best || f.depth < best.depth) best = f;
-    } else if (f.r != null && Math.hypot(x - f.cx, y - f.cy) <= f.r) {
-      if (!best || f.depth < best.depth) best = f;
-    }
-  }
-  if (best) {
-    App.highlightId = best.id;
+  const ix = clamp(Math.floor(x), 0, canvas.width - 1);
+  const iy = clamp(Math.floor(y), 0, canvas.height - 1);
+  const bestId = App.pickBuf && App.pickW === canvas.width && App.pickH === canvas.height
+    ? App.pickIds[App.pickBuf[iy * canvas.width + ix]] : null;
+  if (bestId != null) {
+    App.highlightId = bestId;
     App.dirty = true;
-    inspect(best.id);
+    inspect(bestId);
   }
-  // 3) always forward a click input
-  post("/api/input", { view: App.activeView, kind: "click", x, y });
-}
-function pointInPoly(x, y, poly) {
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
-    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
+  // 3) forward click or tap input
+  post("/api/input", { view: App.activeView, kind: isTouch ? "tap" : "click", x, y });
 }
 function selectByGui(g) {
   // highlight GUI node in explorer + inspect
@@ -1251,24 +1739,38 @@ function selectByGui(g) {
 const keyForward = new Set(["w", "a", "s", "d", " ", "e", "f", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
   "arrowup", "arrowdown", "arrowleft", "arrowright", "enter", "shift", "control", "alt"]);
 const freeCamKeys = new Set(["w", "a", "s", "d", "q", "e", "shift"]);
-function normKey(k) { return k === " " ? "Space" : (k.length === 1 ? k.toLowerCase() : k.toLowerCase()); }
+const DIGIT_KEYS = { "0": "Zero", "1": "One", "2": "Two", "3": "Three", "4": "Four", "5": "Five", "6": "Six", "7": "Seven", "8": "Eight", "9": "Nine" };
+const KEY_MAP = {
+  " ": "Space", arrowup: "Up", arrowdown: "Down", arrowleft: "Left", arrowright: "Right",
+  enter: "Return", shift: "LeftShift", control: "LeftControl", alt: "LeftAlt",
+  escape: "Escape", backspace: "Backspace", tab: "Tab"
+};
+function toRobloxKey(k) {
+  if (DIGIT_KEYS[k]) return DIGIT_KEYS[k];
+  const low = k.toLowerCase();
+  if (KEY_MAP[low]) return KEY_MAP[low];
+  if (k.length === 1 && /^[a-zA-Z]$/.test(k)) return k.toUpperCase();
+  return k;
+}
 canvas.addEventListener("keydown", (e) => {
-  const k = normKey(e.key);
-  if (App.orbit && freeCamKeys.has(k)) {
-    App.keysHeld.add(k);
+  if (handleHotkey(e)) { e.stopPropagation(); return; }
+  const low = e.key.toLowerCase();
+  if (App.orbit && freeCamKeys.has(low)) {
+    App.keysHeld.add(low);
     e.preventDefault();
     return;
   }
-  if (keyForward.has(k) || k.length === 1) {
+  if (keyForward.has(low) || e.key.length === 1) {
     if (e.key === " " || e.key.startsWith("Arrow")) e.preventDefault();
-    post("/api/input", { view: App.activeView, kind: "keyDown", key: k });
+    if (e.repeat) return;
+    post("/api/input", { view: App.activeView, kind: "keyDown", key: toRobloxKey(e.key) });
   }
 });
 canvas.addEventListener("keyup", (e) => {
-  const k = normKey(e.key);
-  App.keysHeld.delete(k);
-  if (App.orbit && freeCamKeys.has(k)) return;
-  post("/api/input", { view: App.activeView, kind: "keyUp", key: k });
+  const low = e.key.toLowerCase();
+  App.keysHeld.delete(low);
+  if (App.orbit && freeCamKeys.has(low)) return;
+  post("/api/input", { view: App.activeView, kind: "keyUp", key: toRobloxKey(e.key) });
 });
 canvas.addEventListener("blur", () => { App.keysHeld.clear(); });
 
@@ -1424,11 +1926,73 @@ async function runAudit() {
   }
 }
 
+/* --------------------------- tune (live Config edits) --------------------------- */
+const Tune = { loaded: false, orig: {}, vals: {}, mod: new Set() };
+const CONFIG_REF = 'game:GetService("ReplicatedStorage").Shared.Config';
+async function evalOn(view, code) {
+  return post("/api/eval", { view, code });
+}
+async function tuneLoad() {
+  const list = $("tuneList");
+  list.textContent = "";
+  try {
+    const res = await evalOn("server",
+      "return (function() local C = require(" + CONFIG_REF + ") local out = {} " +
+      "for k, v in pairs(C) do if type(k) == 'string' and (type(v) == 'number' or type(v) == 'boolean') then out[k] = v end end " +
+      "return game:GetService('HttpService'):JSONEncode(out) end)()");
+    if (!res.ok) throw new Error(res.error || "eval failed");
+    const data = JSON.parse(res.result);
+    Tune.orig = data; Tune.vals = Object.assign({}, data); Tune.mod = new Set(); Tune.loaded = true;
+    const keys = Object.keys(data).sort();
+    if (!keys.length) list.appendChild(el("div", "hint", "No top-level number/boolean keys in Config."));
+    for (const k of keys) {
+      const row = el("label"); row.dataset.key = k;
+      row.appendChild(el("span", "k", k));
+      const inp = document.createElement("input");
+      if (typeof data[k] === "boolean") { inp.type = "checkbox"; inp.checked = data[k]; }
+      else { inp.type = "number"; inp.step = "any"; inp.value = data[k]; }
+      inp.onchange = () => tuneSet(k, typeof data[k] === "boolean" ? inp.checked : parseFloat(inp.value), row);
+      row.appendChild(inp);
+      list.appendChild(row);
+    }
+  } catch (e) {
+    list.appendChild(el("div", "hint", "Config load failed: " + e.message));
+  }
+}
+async function tuneSet(k, v, row) {
+  if (typeof v === "number" && !isFinite(v)) return;
+  const code = "local C = require(" + CONFIG_REF + ") C[" + JSON.stringify(k) + "] = " + String(v);
+  const targets = ["server"].concat(App.views.filter((x) => x.indexOf("client:") === 0));
+  const errs = [];
+  for (const view of targets) {
+    try { const r = await evalOn(view, code); if (!r.ok) errs.push(view + ": " + (r.error || "?")); }
+    catch (e) { errs.push(view + ": " + e.message); }
+  }
+  if (errs.length) appendLog({ severity: "error", text: "[tune] " + k + " -> " + errs.join("; ") });
+  Tune.vals[k] = v;
+  if (v === Tune.orig[k]) Tune.mod.delete(k); else Tune.mod.add(k);
+  row.classList.toggle("mod", Tune.mod.has(k));
+  pollSnapshot(true);
+}
+$("btnTuneLoad").onclick = tuneLoad;
+$("btnTuneCopy").onclick = async () => {
+  const text = Array.from(Tune.mod).sort().map((k) => "\t" + k + " = " + Tune.vals[k] + ",").join("\n");
+  if (!text) { appendLog({ severity: "info", text: "[tune] no modified values" }); return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    appendLog({ severity: "info", text: "[tune] copied " + Tune.mod.size + " line(s) to clipboard" });
+  } catch (e) {
+    console.log(text);
+    appendLog({ severity: "info", text: "[tune] clipboard unavailable; modified values:\n" + text });
+  }
+};
+
 /* --------------------------- dock tabs --------------------------- */
 for (const btn of document.querySelectorAll("#dockTabs button")) {
   btn.onclick = () => {
     for (const b of document.querySelectorAll("#dockTabs button")) b.classList.toggle("active", b === btn);
     for (const p of document.querySelectorAll(".pane")) p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane);
+    if (btn.dataset.pane === "tune" && !Tune.loaded) tuneLoad();
   };
 }
 

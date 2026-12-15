@@ -37,6 +37,7 @@ local runtime = {
 	Model = {WorldPivot=CF.identity, Scale=1},
 	Workspace = {Gravity=196.2, FallenPartsDestroyHeight=-500, FilteringEnabled=true},
 	GuiBase2d = {AbsolutePosition=V2.zero, AbsoluteSize=V2.zero, AbsoluteRotation=0},
+	GuiService = {SelectedObject=nil, TouchControlsEnabled=false, AutoSelectGuiEnabled=true, CoreGuiNavigationEnabled=true, GuiNavigationEnabled=true},
 	GuiObject = {AutomaticSize=E.AutomaticSize.None, SizeConstraint=E.SizeConstraint.RelativeXY,
 		BorderMode=E.BorderMode.Outline, GuiState=E.GuiState.Idle},
 	LayerCollector = {ZIndexBehavior=E.ZIndexBehavior.Sibling},

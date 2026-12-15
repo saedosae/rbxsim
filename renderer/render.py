@@ -300,12 +300,13 @@ def highlight_rgb(h):
 
 
 class Renderer:
-    def __init__(self, snap, width=None, height=None, debug_ui=False):
+    def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False):
         self.snap = snap
         vp = (snap.get("meta") or {}).get("viewport", [1280, 720])
         self.width = int(width or vp[0])
         self.height = int(height or vp[1])
         self.debug_ui = debug_ui
+        self.no_telemetry = no_telemetry
 
         cam = snap["camera"]
         self.cpos = tuple(float(x) for x in cam["pos"])
@@ -316,6 +317,9 @@ class Renderer:
 
         self.aspect = self.width / max(1, self.height)
         self.tanHalfV = math.tan(math.radians(self.fov) / 2.0)
+        self.tanHalfH = self.tanHalfV * self.aspect
+        self.secH = math.hypot(1.0, self.tanHalfH)
+        self.secV = math.hypot(1.0, self.tanHalfV)
         self.scale = self.height / (2.0 * self.tanHalfV)
 
         light = snap.get("lighting") or {}
@@ -436,17 +440,32 @@ class Renderer:
     # -- top level ---------------------------------------------------------
 
     def render(self):
-        self.opaque = []
-        self.trans = []
+        self.opaque_edges = []
+        self.trans_faces = []
+        self.billboards = []
         canvas = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
         self.draw_sky(canvas)
+        self.rgba = np.array(canvas, dtype=np.uint8)
+        self.rgba[:, :, 3] = 255
+        self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
+        self._xs = np.arange(self.width, dtype=np.float64) + 0.5
+        self._ys = np.arange(self.height, dtype=np.float64) + 0.5
         self.draw_parts()
+        self._draw_opaque_edges()
         self.draw_fx()
-        # combined painter's sort (far -> near) so transparent faces blend
-        # correctly against opaque geometry regardless of depth.
-        canvas = self.draw_sorted(canvas, self.opaque + self.trans)
+        for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
+            if kind == "poly":
+                self._raster_poly_alpha(*payload)
+            elif kind == "ball":
+                self._raster_ball(*payload, is_opaque=False)
+            elif kind == "beam":
+                self._raster_beam(*payload)
+            elif kind == "particles":
+                self._raster_particles(*payload)
+        canvas = self.draw_sorted(Image.fromarray(self.rgba, "RGBA"), self.billboards)
         canvas = self.draw_gui(canvas)
-        canvas = self.draw_telemetry(canvas)
+        if not self.no_telemetry:
+            canvas = self.draw_telemetry(canvas)
         return canvas
 
     @staticmethod
@@ -513,13 +532,21 @@ class Renderer:
     def add_part(self, part):
         shape = part.get("shape", "Block")
         pos = tuple(float(x) for x in part["pos"])
+        size = tuple(float(x) for x in part.get("size", [1, 1, 1]))
+        cx, cy, cz = self.camspace(pos)
+        rad = 0.5 * math.hypot(*size)
+        if (cz + rad < NEAR
+                or abs(cx) > cz * self.tanHalfH + rad * self.secH
+                or abs(cy) > cz * self.tanHalfV + rad * self.secV):
+            return
         right = tuple(float(x) for x in part.get("right", [1, 0, 0]))
         up = tuple(float(x) for x in part.get("up", [0, 1, 0]))
         look = tuple(float(x) for x in part.get("look", [0, 0, -1]))
-        size = tuple(float(x) for x in part.get("size", [1, 1, 1]))
         color = tuple(float(x) for x in part.get("color", [0.8, 0.8, 0.8]))
         transparency = float(part.get("transparency", 0.0))
         alpha = int(round((1.0 - transparency) * 255.0))
+        if alpha <= 0:
+            return
         material = part.get("material", "") or ""
         hl = highlight_rgb(part.get("highlight"))
 
@@ -543,27 +570,65 @@ class Renderer:
             vz = world[0][2] - self.cpos[2]
             if n[0] * vx + n[1] * vy + n[2] * vz >= 0:
                 continue
-            lit = self.lit_color(color, n, material)
-            if hl is not None:
-                lit = mix3(lit, hl, 0.45)
             cspoly = [self.camspace(wp) for wp in world]
             clipped = self.clip_near(cspoly)
             if len(clipped) < 3:
                 continue
-            screen = [self._project_cs(c) for c in clipped]
+            verts = []
+            for c in clipped:
+                p = self._project_cs(c)
+                verts.append((p[0], p[1], 1.0 / c[2]))
+            # A pixel's screen footprint extends from its index to the next index.
+            if (max(v[0] for v in verts) < 0 or min(v[0] for v in verts) >= self.width
+                    or max(v[1] for v in verts) < 0 or min(v[1] for v in verts) >= self.height):
+                continue
+            base_lit = self.lit_color(color, n, material)
+            if hl is not None:
+                base_lit = mix3(base_lit, hl, 0.45)
             depth = sum(c[2] for c in clipped) / len(clipped)
             fogf = self.fog_factor(depth)
-            lit = mix3(lit, self.fog_color, fogf)
-            col = c255(lit)
-            outline = (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
-            if hl is not None:
-                outline = c255(hl)
-            poly = [(p[0], p[1]) for p in screen]
-            fn = self._face_drawer(poly, col, alpha, outline)
+            tlit = mix3(base_lit, self.fog_color, fogf)
+            col = c255(tlit)
+            outline = c255(hl) if hl is not None else (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
+
             if alpha >= 255:
-                self.opaque.append((depth, fn))
+                slope = self._face_slope(verts)
+                v0 = verts[0]
+                for i in range(1, len(verts) - 1):
+                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], col)
+                m = len(verts)
+                for k in range(m):
+                    self.opaque_edges.append((verts[k], verts[(k + 1) % m], outline, slope))
             else:
-                self.trans.append((depth, fn))
+                self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, self._face_slope(verts))))
+
+    @staticmethod
+    def _face_slope(verts):
+        v0 = verts[0]
+        min_w = v0[2]
+        max_w = v0[2]
+        best_area = 0.0
+        best_tri = None
+        for i in range(1, len(verts)):
+            w = verts[i][2]
+            if w < min_w:
+                min_w = w
+            elif w > max_w:
+                max_w = w
+        for i in range(1, len(verts) - 1):
+            v1, v2 = verts[i], verts[i + 1]
+            area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0])
+            if abs(area) > abs(best_area):
+                best_area = area
+                best_tri = (v0, v1, v2)
+        if best_tri is None or abs(best_area) < 1e-4:
+            return (0.0, 0.0, min_w, max_w)
+        a, b, c = best_tri
+        dx1, dy1, dw1 = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        dx2, dy2, dw2 = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        dw_dx = (dw1 * dy2 - dy1 * dw2) / best_area
+        dw_dy = (dx1 * dw2 - dw1 * dx2) / best_area
+        return (dw_dx, dw_dy, min_w, max_w)
 
     def _face_normal(self, world, center):
         a, b, c = world[0], world[1], world[2]
@@ -580,26 +645,192 @@ class Renderer:
             n = (-n[0], -n[1], -n[2])
         return n
 
-    def _face_drawer(self, poly, col, alpha, outline):
-        w, h = self.width, self.height
-        if alpha >= 255:
-            def fn(canvas):
-                d = ImageDraw.Draw(canvas)
-                d.polygon(poly, fill=col)
-                if outline is not None:
-                    d.line(poly + [poly[0]], fill=outline, width=1)
-                return canvas
+    def _clip_line_2d(self, x0, y0, w0, x1, y1, w1):
+        dx = x1 - x0
+        dy = y1 - y0
+        t0, t1 = 0.0, 1.0
+        xmax = float(self.width - 1)
+        ymax = float(self.height - 1)
+        for p, q in ((-dx, x0), (dx, xmax - x0), (-dy, y0), (dy, ymax - y0)):
+            if abs(p) < 1e-9:
+                if q < 0.0:
+                    return None
+            else:
+                r = q / p
+                if p < 0.0:
+                    if r > t1:
+                        return None
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return None
+                    if r < t1:
+                        t1 = r
+        return (
+            x0 + t0 * dx, y0 + t0 * dy, w0 + t0 * (w1 - w0),
+            x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0),
+        )
+
+    def _raster_tri_opaque(self, v0, v1, v2, col):
+        x0, y0, w0 = v0
+        x1, y1, w1 = v1
+        x2, y2, w2 = v2
+        area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if area < 0.0:
+            x1, y1, w1, x2, y2, w2 = x2, y2, w2, x1, y1, w1
+            area = -area
+        if area < 1e-4:
+            return
+        minx = max(0, int(math.floor(min(x0, x1, x2))))
+        maxx = min(self.width - 1, int(math.ceil(max(x0, x1, x2))))
+        miny = max(0, int(math.floor(min(y0, y1, y2))))
+        maxy = min(self.height - 1, int(math.ceil(max(y0, y1, y2))))
+        if minx > maxx or miny > maxy:
+            return
+        xs = self._xs[minx:maxx + 1][None, :]
+        ys = self._ys[miny:maxy + 1][:, None]
+        e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+        e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+        e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+        mask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
+        if not mask.any():
+            return
+        invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+        subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        vis = mask & (invz > subz)
+        if vis.any():
+            subz[vis] = invz[vis]
+            self.rgba[miny:maxy + 1, minx:maxx + 1][vis] = (col[0], col[1], col[2], 255)
+
+    def _edge_pixels_visible(self, va, vb, slope):
+        seg = self._clip_line_2d(va[0], va[1], va[2], vb[0], vb[1], vb[2])
+        if seg is None:
+            return None
+        xa, ya, wa, xb, yb, wb = seg
+        steps = max(1, int(math.ceil(max(abs(xb - xa), abs(yb - ya)) * 1.5)))
+        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float64)
+        ex = xa + (xb - xa) * t
+        ey = ya + (yb - ya) * t
+        ew = wa + (wb - wa) * t
+        px = np.clip(ex.astype(np.int32), 0, self.width - 1)
+        py = np.clip(ey.astype(np.int32), 0, self.height - 1)
+        dw_dx, dw_dy, min_w, max_w = slope
+        cx = px.astype(np.float64) + 0.5
+        cy = py.astype(np.float64) + 0.5
+        iw_c = np.minimum(max_w, np.maximum(min_w, ew + dw_dx * (cx - ex) + dw_dy * (cy - ey))).astype(np.float32)
+        evis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf[py, px]
+        if not evis.any():
+            return None
+        return px[evis], py[evis]
+
+    def _draw_opaque_edges(self):
+        rgba = self.rgba
+        for v0, v1, outline, slope in self.opaque_edges:
+            pts = self._edge_pixels_visible(v0, v1, slope)
+            if pts is not None:
+                pxv, pyv = pts
+                rgba[pyv, pxv] = (outline[0], outline[1], outline[2], 255)
+
+    def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None):
+        if len(verts) < 3 or alpha <= 0:
+            return
+        if slope is None:
+            slope = self._face_slope(verts)
+        minx = max(0, int(math.floor(min(v[0] for v in verts))))
+        maxx = min(self.width - 1, int(math.ceil(max(v[0] for v in verts))))
+        miny = max(0, int(math.floor(min(v[1] for v in verts))))
+        maxy = min(self.height - 1, int(math.ceil(max(v[1] for v in verts))))
+        if minx > maxx or miny > maxy:
+            return
+        bw = maxx - minx + 1
+        bh = maxy - miny + 1
+        hit = np.zeros((bh, bw), dtype=bool)
+        invz_map = np.zeros((bh, bw), dtype=np.float32)
+        xs = self._xs[minx:maxx + 1][None, :]
+        ys = self._ys[miny:maxy + 1][:, None]
+        v0 = verts[0]
+        for i in range(1, len(verts) - 1):
+            x0, y0, w0 = v0
+            x1, y1, w1 = verts[i]
+            x2, y2, w2 = verts[i + 1]
+            area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            if area < 0.0:
+                x1, y1, w1, x2, y2, w2 = x2, y2, w2, x1, y1, w1
+                area = -area
+            if area < 1e-4:
+                continue
+            e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+            e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+            e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+            tmask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
+            if tmask.any():
+                tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+                hit |= tmask
+                invz_map[tmask] = tinvz[tmask]
+        vis = hit & (invz_map > self.zbuf[miny:maxy + 1, minx:maxx + 1])
+        sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
+        if outline is not None:
+            rim = np.zeros_like(vis)
+            m = len(verts)
+            for k in range(m):
+                pts = self._edge_pixels_visible(verts[k], verts[(k + 1) % m], slope)
+                if pts is not None:
+                    pxv, pyv = pts
+                    rim[pyv - miny, pxv - minx] = True
+            vis &= ~rim
+            self._blend_rgb(sub_rgb, rim, outline, alpha)
+        self._blend_rgb(sub_rgb, vis, col, alpha)
+
+    @staticmethod
+    def _blend_rgb(rgb, mask, color, alpha):
+        a = alpha / 255.0
+        dst = rgb[mask].astype(np.float32)
+        src = np.asarray(color, dtype=np.float32)
+        rgb[mask] = np.clip(dst * (1.0 - a) + src * a + 0.5, 0, 255).astype(np.uint8)
+
+    def _raster_ball(self, px, py, r, depth, radius, col, alpha, outline, spec, offx, offy, is_opaque):
+        minx = max(0, int(math.floor(px - r - 1.0)))
+        maxx = min(self.width - 1, int(math.ceil(px + r + 1.0)))
+        miny = max(0, int(math.floor(py - r - 1.0)))
+        maxy = min(self.height - 1, int(math.ceil(py + r + 1.0)))
+        if minx > maxx or miny > maxy:
+            return
+        dx = self._xs[minx:maxx + 1][None, :] - px
+        dy = self._ys[miny:maxy + 1][:, None] - py
+        r2 = dx * dx + dy * dy
+        inside = r2 <= (r * r)
+        if not inside.any():
+            return
+        dz_norm = np.sqrt(np.maximum(0.0, 1.0 - r2 / max(r * r, 1e-6)))
+        invz = (1.0 / np.maximum(NEAR, depth - radius * dz_norm)).astype(np.float32)
+        subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        vis = inside & (invz > subz)
+        if not vis.any():
+            return
+        sr = r * 0.5
+        smask = vis & (((dx - offx) ** 2 + (dy - offy) ** 2) <= (sr * sr))
+        rmask = vis & (r2 >= max(0.0, r - 1.0) ** 2) if r >= 2.2 else None
+        if is_opaque:
+            subz[vis] = invz[vis]
+            sub = self.rgba[miny:maxy + 1, minx:maxx + 1]
+            sub[vis] = (col[0], col[1], col[2], 255)
+            if smask.any():
+                sub[smask] = (spec[0], spec[1], spec[2], 255)
+            if rmask is not None and rmask.any():
+                sub[rmask] = (outline[0], outline[1], outline[2], 255)
         else:
-            def fn(canvas):
-                layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-                d = ImageDraw.Draw(layer)
-                d.polygon(poly, fill=col + (alpha,))
-                if outline is not None:
-                    d.line(poly + [poly[0]], fill=outline + (alpha,), width=1)
-                return Image.alpha_composite(canvas, layer)
-        return fn
+            sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
+            src = np.empty((np.count_nonzero(vis), 3), dtype=np.uint8)
+            src[:] = col
+            src[smask[vis]] = spec
+            if rmask is not None:
+                src[rmask[vis]] = outline
+            self._blend_rgb(sub_rgb, vis, src, alpha)
 
     def add_ball(self, pos, size, color, alpha, hl):
+        if alpha <= 0:
+            return
         radius = max(size) / 2.0
         pc = self.project(pos)
         if pc is None:
@@ -631,39 +862,30 @@ class Renderer:
             offx = sx / sl * r * 0.35
             offy = -sy / sl * r * 0.35
         spec = c255(mix3((col[0] / 255.0, col[1] / 255.0, col[2] / 255.0), (1, 1, 1), 0.55))
-        w, h = self.width, self.height
-
-        def fn(canvas):
-            layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            d = ImageDraw.Draw(layer)
-            d.ellipse([px - r, py - r, px + r, py + r], fill=col + (alpha,), outline=outline + (alpha,))
-            sr = r * 0.5
-            d.ellipse([px + offx - sr, py + offy - sr, px + offx + sr, py + offy + sr],
-                      fill=spec + (alpha,))
-            return Image.alpha_composite(canvas, layer)
-
         if alpha >= 255:
-            self.opaque.append((depth, fn))
+            self._raster_ball(px, py, r, depth, radius, col, alpha, outline, spec, offx, offy, True)
         else:
-            self.trans.append((depth, fn))
+            self.trans_faces.append((depth, "ball", (px, py, r, depth, radius, col, alpha, outline, spec, offx, offy)))
 
     # -- FX ----------------------------------------------------------------
 
     def draw_fx(self):
         fx = self.snap.get("fx") or {}
-        for i, beam in enumerate(_as_list(fx.get("beams"))):
-            self.add_beam(beam, i)
+        for beam in _as_list(fx.get("beams")):
+            self.add_beam(beam)
         for i, p in enumerate(_as_list(fx.get("particles"))):
             self.add_particles(p, i)
-        for i, bb in enumerate(_as_list(fx.get("billboards"))):
-            self.add_billboard(bb, i)
+        for bb in _as_list(fx.get("billboards")):
+            self.add_billboard(bb)
 
-    def add_beam(self, beam, idx):
+    def add_beam(self, beam):
         a = tuple(float(x) for x in beam["from"])
         b = tuple(float(x) for x in beam["to"])
         width = float(beam.get("width", 1.0))
         color = tuple(float(x) for x in beam.get("color", [1, 1, 1]))
-        alpha = int(round((1.0 - float(beam.get("transparency", 0.0))) * 255.0))
+        alpha = int(round(clamp(1.0 - float(beam.get("transparency", 0.0))) * 255.0))
+        if alpha <= 0:
+            return
         seg = self.clip_segment(a, b)
         if seg is None:
             return
@@ -671,36 +893,43 @@ class Renderer:
         pa = self._project_cs(ca)
         pb = self._project_cs(cb)
         depth = min(ca[2], cb[2])
-        wpx = max(1, int(width * self.scale / depth))
+        wpx = max(1.0, width * self.scale / depth)
         fogf = self.fog_factor(depth)
         col = c255(mix3(color, self.fog_color, fogf))
         core = c255(mix3((col[0] / 255.0, col[1] / 255.0, col[2] / 255.0), (1, 1, 1), 0.5))
-        W, H = self.width, self.height
-        p1 = (pa[0], pa[1])
-        p2 = (pb[0], pb[1])
+        self.trans_faces.append(((ca[2] + cb[2]) / 2, "beam", (pa, pb, wpx, col, core, alpha)))
 
-        def fn(canvas):
-            layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            d = ImageDraw.Draw(layer)
-            d.line([p1, p2], fill=col + (alpha,), width=wpx)
-            cw = max(1, wpx // 2)
-            d.line([p1, p2], fill=core + (alpha,), width=cw)
-            rr = wpx / 2.0
-            d.ellipse([p1[0] - rr, p1[1] - rr, p1[0] + rr, p1[1] + rr], fill=col + (alpha,))
-            d.ellipse([p2[0] - rr, p2[1] - rr, p2[0] + rr, p2[1] + rr], fill=col + (alpha,))
-            return Image.alpha_composite(canvas, layer)
-
-        if alpha >= 255:
-            self.opaque.append((depth, fn))
-        else:
-            self.trans.append((depth, fn))
+    def _raster_beam(self, pa, pb, width, col, core, alpha):
+        ax, ay, az = pa
+        bx, by, bz = pb
+        radius = width / 2
+        x0 = max(0, math.floor(min(ax, bx) - radius))
+        x1 = min(self.width, math.ceil(max(ax, bx) + radius))
+        y0 = max(0, math.floor(min(ay, by) - radius))
+        y1 = min(self.height, math.ceil(max(ay, by) + radius))
+        if x0 >= x1 or y0 >= y1:
+            return
+        dx, dy = bx - ax, by - ay
+        xs = self._xs[x0:x1][None, :] - ax
+        ys = self._ys[y0:y1][:, None] - ay
+        length_sq = dx * dx + dy * dy
+        t = np.clip((xs * dx + ys * dy) / length_sq, 0.0, 1.0) if length_sq else float(bz < az)
+        dist_sq = (xs - t * dx) ** 2 + (ys - t * dy) ** 2
+        invz = np.float32((1 - t) / az + t / bz)
+        visible = (dist_sq <= radius * radius) & (invz > self.zbuf[y0:y1, x0:x1])
+        center = dist_sq <= max(0.5, width / 4) ** 2
+        rgb = self.rgba[y0:y1, x0:x1, :3]
+        self._blend_rgb(rgb, visible & ~center, col, alpha)
+        self._blend_rgb(rgb, visible & center, core, alpha)
 
     def add_particles(self, p, idx):
         pos = tuple(float(x) for x in p["pos"])
         radius = float(p.get("radius", 1.5))
         color = tuple(float(x) for x in p.get("color", [1, 1, 1]))
-        alpha = int(round((1.0 - float(p.get("transparency", 0.0))) * 255.0))
+        alpha = int(round(clamp(1.0 - float(p.get("transparency", 0.0))) * 255.0))
         count = int(p.get("count", 12))
+        if alpha <= 0 or count <= 0:
+            return
         pc = self.project(pos)
         if pc is None:
             return
@@ -716,21 +945,30 @@ class Renderer:
             x = px + math.cos(ang) * rad
             y = py + math.sin(ang) * rad
             dots.append((x, y, max(1.0, r * 0.16 * (0.5 + rng.random()))))
-        W, H = self.width, self.height
+        self.trans_faces.append((depth, "particles", (dots, np.float32(1 / depth), col, alpha)))
 
-        def fn(canvas):
-            layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            d = ImageDraw.Draw(layer)
-            for x, y, rr in dots:
-                d.ellipse([x - rr, y - rr, x + rr, y + rr], fill=col + (alpha,))
-            return Image.alpha_composite(canvas, layer)
+    def _raster_particles(self, dots, invz, col, alpha):
+        x0 = max(0, math.floor(min(x - r for x, _, r in dots)))
+        x1 = min(self.width, math.ceil(max(x + r for x, _, r in dots)))
+        y0 = max(0, math.floor(min(y - r for _, y, r in dots)))
+        y1 = min(self.height, math.ceil(max(y + r for _, y, r in dots)))
+        if x0 >= x1 or y0 >= y1:
+            return
+        hit = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        for x, y, r in dots:
+            left = max(x0, math.floor(x - r))
+            right = min(x1, math.ceil(x + r))
+            top = max(y0, math.floor(y - r))
+            bottom = min(y1, math.ceil(y + r))
+            if left >= right or top >= bottom:
+                continue
+            dx = self._xs[left:right][None, :] - x
+            dy = self._ys[top:bottom][:, None] - y
+            hit[top - y0:bottom - y0, left - x0:right - x0] |= dx * dx + dy * dy <= r * r
+        visible = hit & (invz > self.zbuf[y0:y1, x0:x1])
+        self._blend_rgb(self.rgba[y0:y1, x0:x1, :3], visible, col, alpha)
 
-        if alpha >= 255:
-            self.opaque.append((depth, fn))
-        else:
-            self.trans.append((depth, fn))
-
-    def add_billboard(self, bb, idx):
+    def add_billboard(self, bb):
         pos = tuple(float(x) for x in bb["pos"])
         text = str(bb.get("text", ""))
         color = tuple(float(x) for x in bb.get("color", [1, 1, 1]))
@@ -757,10 +995,7 @@ class Renderer:
             d.text((px - tw / 2, py - th / 2 - 1), text, font=font, fill=col + (255,))
             return Image.alpha_composite(canvas, layer)
 
-        if bg_alpha >= 255:
-            self.opaque.append((depth, fn))
-        else:
-            self.trans.append((depth, fn))
+        self.billboards.append((depth, fn))
 
     # -- 2D GUI ------------------------------------------------------------
 
@@ -904,13 +1139,17 @@ class Renderer:
 
     def draw_telemetry(self, canvas):
         meta = self.snap.get("meta") or {}
-        txt = (f"{meta.get('project', '?')} | {meta.get('view', '?')} | "
-               f"t={meta.get('simTime', 0.0):.2f}s | f={meta.get('frame', 0)} | "
-               f"players={meta.get('playerCount', 0)} | errs={meta.get('errorCount', 0)}")
+        if self.width < 900:  # short form for phone-sized frames
+            txt = (f"t={meta.get('simTime', 0.0):.2f}s | f={meta.get('frame', 0)} | "
+                   f"errs={meta.get('errorCount', 0)}")
+        else:
+            txt = (f"{meta.get('project', '?')} | {meta.get('view', '?')} | "
+                   f"t={meta.get('simTime', 0.0):.2f}s | f={meta.get('frame', 0)} | "
+                   f"players={meta.get('playerCount', 0)} | errs={meta.get('errorCount', 0)}")
         font = load_font(12)
         tw = text_width(font, txt)
         th = line_height(font)
-        x, y = 6, self.height - th - 14
+        x, y = 6, 6  # top-left: bottom edge holds mobile action buttons
         layer = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
         d.rounded_rectangle([x - 4, y - 4, x + tw + 8, y + th + 5], radius=4,
@@ -962,7 +1201,7 @@ def _dims(snap, width, height):
     return (width or vp[0], height or vp[1])
 
 
-def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui):
+def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemetry=False):
     n = len(snaps)
     if n == 0:
         return
@@ -976,7 +1215,7 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui):
     sheet = Image.new("RGB", (cols * cw, rows * ch), (20, 22, 26))
     d = ImageDraw.Draw(sheet)
     for i, fi in enumerate(idx):
-        img = Renderer(snaps[fi], cw, ch, debug_ui).render().convert("RGB")
+        img = Renderer(snaps[fi], cw, ch, debug_ui, no_telemetry).render().convert("RGB")
         r, c = divmod(i, cols)
         sheet.paste(img, (c * cw, r * ch))
         m = snaps[fi].get("meta") or {}
@@ -991,14 +1230,14 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui):
     print(f"wrote {out} ({k} frames)")
 
 
-def make_mp4(snaps, out, fps, width, height, debug_ui):
+def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False):
     tmp = tempfile.mkdtemp(prefix="rbxsim_mp4_")
     try:
         cw, ch = None, None
         for i, s in enumerate(snaps):
             if cw is None:
                 cw, ch = _dims(s, width, height)
-            img = Renderer(s, cw, ch, debug_ui).render().convert("RGB")
+            img = Renderer(s, cw, ch, debug_ui, no_telemetry).render().convert("RGB")
             img.save(os.path.join(tmp, f"frame_{i:05d}.png"))
         ff = find_ffmpeg()
         cmd = [
@@ -1029,6 +1268,7 @@ def main(argv=None):
     p.add_argument("--cols", type=int, default=3, help="contact-sheet columns")
     p.add_argument("--max-frames", type=int, default=12, help="contact-sheet max frames")
     p.add_argument("--debug-ui", action="store_true", help="draw UI debug overlays")
+    p.add_argument("--no-telemetry", action="store_true", help="omit the t/frame/errors pill")
     args = p.parse_args(argv)
 
     snaps = load_snapshots(args.input)
@@ -1039,16 +1279,16 @@ def main(argv=None):
     if args.png:
         idx = min(args.frame, len(snaps) - 1)
         w, h = _dims(snaps[idx], args.width, args.height)
-        img = Renderer(snaps[idx], w, h, args.debug_ui).render()
+        img = Renderer(snaps[idx], w, h, args.debug_ui, args.no_telemetry).render()
         img.convert("RGB").save(args.png)
         print(f"wrote {args.png} ({w}x{h}, frame {idx})")
 
     if args.sheet:
         make_sheet(snaps, args.sheet, args.cols, args.max_frames,
-                   args.width, args.height, args.debug_ui)
+                   args.width, args.height, args.debug_ui, args.no_telemetry)
 
     if args.mp4:
-        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui)
+        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui, args.no_telemetry)
 
     return 0
 
