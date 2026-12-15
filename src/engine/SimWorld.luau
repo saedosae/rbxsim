@@ -221,6 +221,40 @@ function World:_spawn(player)
 	player.CharacterAdded:Fire(char)
 end
 
+local function subjectPosition(obj)
+	if not obj then return nil end
+	if obj:IsA("BasePart") then return obj.Position end
+	if obj:IsA("Humanoid") then
+		local model=obj.Parent
+		if model then
+			local root=model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChild("Head")
+			if root and root:IsA("BasePart") then return root.Position end
+		end
+	elseif obj:IsA("Model") then
+		return obj:GetPivot().Position
+	end
+end
+local function updateDefaultCamera(client)
+	local cam=client.workspace and client.workspace.CurrentCamera
+	if not cam or rawget(cam,"__userCFrame")==true then return end
+	local camType=cam:_rawGet("CameraType")
+	if camType~=E.CameraType.Custom and tostring(camType)~="Enum.CameraType.Custom" then return end
+	local char=(client.player and client.player.Character) or (client.workspace and client.workspace:FindFirstChild(client.Name))
+	local subject=cam:_rawGet("CameraSubject")
+	if subject==nil and char then
+		subject=char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+		if subject then cam:_rawSet("CameraSubject",subject,true) end
+	end
+	local pos=subjectPosition(subject)
+	if not pos and char then
+		local root=char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChild("Head")
+		if root and root:IsA("BasePart") then pos=root.Position end
+	end
+	if pos then
+		cam:_rawSet("CFrame",D.CFrame.lookAt(pos+V.new(0,4,14),pos),true)
+	end
+end
+
 function World:addPlayer(name,userId)
 	self.nextId+=1
 	name=name or "Player"..self.nextId
@@ -248,7 +282,8 @@ function World:addPlayer(name,userId)
 	end
 	self.replication:flush()
 	client.player.GetJoinData=player.GetJoinData
-	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() startLocal(client) end) end)
+	updateDefaultCamera(client)
+	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() updateDefaultCamera(client) startLocal(client) end) end)
 	client.game.Loaded:Fire()
 	startLocal(client)
 	self.scheduler:flushDeferred()
@@ -347,6 +382,7 @@ function World:step(dt)
 	self.server.tweens:step(dt)
 	self.replication:flush()
 	for _,client in self.clients do
+		updateDefaultCamera(client)
 		local cr=client.services.RunService
 		cr.PreRender:Fire(dt)
 		cr.RenderStepped:Fire(dt)

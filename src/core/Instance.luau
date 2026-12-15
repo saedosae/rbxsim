@@ -404,6 +404,8 @@ function Methods:_rawSet(key, value, silent)
 		sync("IsPlaying", value)
 	elseif self:IsA("BaseScript") and (key == "Enabled" or key == "Disabled") then
 		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
+	elseif not silent and self.__className == "Camera" and key == "CFrame" then
+		rawset(self, "__userCFrame", true)
 	end
 	props[key] = value
 	if self:IsA("GuiBase") or self:IsA("UIBase") then invalidate(self) end

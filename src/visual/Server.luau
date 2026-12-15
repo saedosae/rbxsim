@@ -160,6 +160,30 @@ function Server.start(sim: any, opts: any?)
 		stopped = false,
 	}
 	local generation = 0
+	local revision = 0
+	local snapCache: { [string]: { key: string, body: string } } = {}
+
+	local function bumpRevision()
+		revision += 1
+		table.clear(snapCache)
+	end
+
+	local function snapshotKey(s: any, view: string): string
+		local sched = field(s, "scheduler")
+		local srv = field(s, "server")
+		local svcs = srv and field(srv, "services")
+		local stats = svcs and field(svcs, "Stats")
+		local rawStats = stats and rawget(stats, "__props")
+		local instCount = rawStats and rawStats.InstanceCount or 0
+		return table.concat({
+			view,
+			tostring(revision),
+			tostring(sched and field(sched, "frame") or 0),
+			tostring(sched and field(sched, "now") or 0),
+			tostring(#(s.clients or {})),
+			tostring(instCount),
+		}, "|")
+	end
 
 	local function viewFromQuery(query: any): string
 		local v = query and query.view
@@ -181,6 +205,7 @@ function Server.start(sim: any, opts: any?)
 		local ok, err = pcall(function()
 			state.sim:step(dt)
 		end)
+		bumpRevision()
 		if not ok then
 			warn("[rbxsim] step error: " .. tostring(err))
 		end
@@ -265,15 +290,18 @@ function Server.start(sim: any, opts: any?)
 			else
 				return json(400, { error = "reset unsupported: no opts.reboot and sim:reset() missing" })
 			end
+			bumpRevision()
 			if wasRunning then
 				state.running = true
 				startLoop()
 			end
 		elseif action == "addPlayer" then
 			s:addPlayer(body.name, body.userId)
+			bumpRevision()
 		elseif action == "removePlayer" then
 			local idx = tonumber(body.index) or #(s.clients or {})
 			s:removePlayer(idx)
+			bumpRevision()
 		elseif action == "setView" then
 			state.view = tostring(body.view or state.view)
 		else
@@ -313,6 +341,7 @@ function Server.start(sim: any, opts: any?)
 		else
 			return json(400, { error = "unknown input kind: " .. tostring(kind) })
 		end
+		bumpRevision()
 		return json(200, { ok = true, result = safe(result) })
 	end
 
@@ -362,6 +391,7 @@ function Server.start(sim: any, opts: any?)
 		for i = before + 1, #all do
 			table.insert(logs, normalizeLog(all[i]))
 		end
+		bumpRevision()
 		return json(200, {
 			ok = errorText == nil,
 			result = if #parts > 0 then table.concat(parts, "\t") else nil,
@@ -397,7 +427,17 @@ function Server.start(sim: any, opts: any?)
 			if path == "/api/state" then
 				return routeState()
 			elseif path == "/api/snapshot" then
-				return json(200, Snapshot.capture(s, viewFromQuery(query)))
+				local view = viewFromQuery(query)
+				local key = snapshotKey(s, view)
+				local cached = snapCache[view]
+				if cached and cached.key == key then
+					return { status = 200, headers = JSON_HEADERS, body = cached.body }
+				end
+				local res = json(200, Snapshot.capture(s, view))
+				if res.status == 200 then
+					snapCache[view] = { key = key, body = res.body }
+				end
+				return res
 			elseif path == "/api/tree" then
 				return json(200, Snapshot.serializeTree(s, viewFromQuery(query), query.root, tonumber(query.depth)))
 			elseif path == "/api/inspect" then

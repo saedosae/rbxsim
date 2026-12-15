@@ -60,6 +60,10 @@ def _mix3(a, b, c, wb, wc):
     return mix3(m, c, wc)
 
 
+def _as_list(v):
+    return v if isinstance(v, list) else []
+
+
 # --------------------------------------------------------------------------
 # Fonts
 # --------------------------------------------------------------------------
@@ -503,7 +507,7 @@ class Renderer:
     # -- parts -------------------------------------------------------------
 
     def draw_parts(self):
-        for part in self.snap.get("parts", []):
+        for part in _as_list(self.snap.get("parts")):
             self.add_part(part)
 
     def add_part(self, part):
@@ -533,11 +537,11 @@ class Renderer:
             n = self._face_normal(world, pos)
             if n is None:
                 continue
-            # backface cull
+            # backface cull (n is outward normal; front faces have n·v < 0)
             vx = world[0][0] - self.cpos[0]
             vy = world[0][1] - self.cpos[1]
             vz = world[0][2] - self.cpos[2]
-            if n[0] * vx + n[1] * vy + n[2] * vz < 0:
+            if n[0] * vx + n[1] * vy + n[2] * vz >= 0:
                 continue
             lit = self.lit_color(color, n, material)
             if hl is not None:
@@ -647,11 +651,11 @@ class Renderer:
 
     def draw_fx(self):
         fx = self.snap.get("fx") or {}
-        for i, beam in enumerate(fx.get("beams", [])):
+        for i, beam in enumerate(_as_list(fx.get("beams"))):
             self.add_beam(beam, i)
-        for i, p in enumerate(fx.get("particles", [])):
+        for i, p in enumerate(_as_list(fx.get("particles"))):
             self.add_particles(p, i)
-        for i, bb in enumerate(fx.get("billboards", [])):
+        for i, bb in enumerate(_as_list(fx.get("billboards"))):
             self.add_billboard(bb, i)
 
     def add_beam(self, beam, idx):
@@ -761,7 +765,7 @@ class Renderer:
     # -- 2D GUI ------------------------------------------------------------
 
     def draw_gui(self, canvas):
-        items = sorted(self.snap.get("gui", []),
+        items = sorted(_as_list(self.snap.get("gui")),
                        key=lambda g: (g.get("displayOrder", 0), g.get("zIndex", 0)))
         for g in items:
             canvas = self.draw_gui_item(canvas, g)

@@ -656,6 +656,28 @@ return function(t)
 		end)
 	end)
 
+	t.test("Custom camera follows SpawnLocation character until scripted", function()
+		local spawnServer = [[
+			local sp = Instance.new("SpawnLocation")
+			sp.Size = Vector3.new(8, 1, 8)
+			sp.Position = Vector3.new(30, 0.5, 50)
+			sp.Anchored = true
+			sp.Parent = workspace
+		]]
+		local sim, cleanup = boot({ ["src/server/Spawn.server.luau"] = spawnServer })
+		guard(cleanup, function()
+			local snap = Snapshot.capture(sim, "client:1")
+			t.vec(Vector3.new(snap.camera.pos[1], snap.camera.pos[2], snap.camera.pos[3]), 30, 8, 64, 1e-2)
+			sim:advance(0.1, 30)
+			local afterStep = Snapshot.capture(sim, "client:1")
+			t.vec(Vector3.new(afterStep.camera.pos[1], afterStep.camera.pos[2], afterStep.camera.pos[3]), 30, 8, 64, 1e-2)
+			sim.clients[1]:eval("workspace.CurrentCamera.CFrame = CFrame.new(1, 2, 3)")
+			sim:advance(0.1, 30)
+			local scripted = Snapshot.capture(sim, "client:1")
+			t.vec(Vector3.new(scripted.camera.pos[1], scripted.camera.pos[2], scripted.camera.pos[3]), 1, 2, 3, 1e-2)
+		end)
+	end)
+
 	t.test("Snapshot.serializeTree and inspectInstance", function()
 		local sim, cleanup = boot({ ["src/server/Scene.server.luau"] = SCENE })
 		guard(cleanup, function()
@@ -876,6 +898,37 @@ return function(t)
 		end
 		local after = pcall(net.request, url .. "/api/state")
 		t.eq(after, false, "port is closed after stop()")
+	end)
+
+	t.test("Server caches GET /api/snapshot per revision and invalidates on step", function()
+		local root = tempDir("srvcache")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE,
+			["src/shared/Placeholder.luau"] = "return {}",
+		})
+		local live = SimWorld.boot(root, { players = 1 })
+		local server = Server.start(live, { port = 0, fps = 30 })
+		local ok, err = pcall(function()
+			local r1, s1 = request("GET", server.url .. "/api/snapshot?view=client:1")
+			local r2, s2 = request("GET", server.url .. "/api/snapshot?view=client:1")
+			t.eq(r1.statusCode, 200)
+			t.eq(r2.statusCode, 200)
+			t.eq(r2.body, r1.body, "cached snapshot matches within same revision")
+			t.eq(s2.meta.frame, s1.meta.frame)
+			request("POST", server.url .. "/api/control", { action = "step", frames = 2 })
+			local r3, s3 = request("GET", server.url .. "/api/snapshot?view=client:1")
+			t.eq(s3.meta.frame, s1.meta.frame + 2)
+			t.ok(r3.body ~= r1.body, "snapshot invalidated after step")
+		end)
+		server.stop()
+		pcall(function()
+			live:destroy()
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
 	end)
 
 	t.test("Server degrades gracefully when the viewer file is missing", function()

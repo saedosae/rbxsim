@@ -378,7 +378,9 @@ function Services.build(ctx)
 	ws.GlobalWind=V.zero
 	ws.CurrentCamera=create(ctx,"Camera",ws)
 	ws.CurrentCamera.ViewportSize=ctx.viewport
-	ws.CurrentCamera.CFrame=D.CFrame.lookAt(V.new(0,7,14),V.new(0,3,0))
+	ws.CurrentCamera:_rawSet("CameraType",E.CameraType.Custom,true)
+	ws.CurrentCamera:_rawSet("CFrame",D.CFrame.lookAt(V.new(0,7,14),V.new(0,3,0)),true)
+	rawset(ws.CurrentCamera,"__userCFrame",false)
 	ws.CurrentCamera.FieldOfView=70
 	local terrain=create(ctx,"Terrain",ws)
 	ws.Terrain=terrain

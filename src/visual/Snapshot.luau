@@ -14,12 +14,34 @@
 --   sim:getHangingWaits()            pending waits
 local roblox = require("@lune/roblox")
 local Datatypes = require("../core/Datatypes")
+local Types = require("../core/Types")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
 local Snapshot = {}
 
 local RECENT = 20
+
+local basePartClassCache: { [string]: boolean } = {}
+local highlightClassCache: { [string]: boolean } = {}
+local beamClassCache: { [string]: boolean } = {}
+local particleClassCache: { [string]: boolean } = {}
+local billboardClassCache: { [string]: boolean } = {}
+local wedgeClassCache: { [string]: boolean } = {}
+local cornerWedgeClassCache: { [string]: boolean } = {}
+local partClassCache: { [string]: boolean } = {}
+local modelClassCache: { [string]: boolean } = {}
+local textGuiClassCache: { [string]: boolean } = {}
+local guiObjectClassCache: { [string]: boolean } = {}
+
+local function cachedIsA(cache: { [string]: boolean }, className: string, target: string): boolean
+	local v = cache[className]
+	if v == nil then
+		v = Types.isA(className, target)
+		cache[className] = v
+	end
+	return v
+end
 
 ---------------------------------------------------------------------------
 -- Safe accessors
@@ -100,6 +122,14 @@ local function isA(inst: any, class: string): boolean
 	return ok and res == true
 end
 
+local function fastIsA(inst: any, cache: { [string]: boolean }, target: string): boolean
+	local cn = rawget(inst, "__className")
+	if type(cn) == "string" then
+		return cachedIsA(cache, cn, target)
+	end
+	return isA(inst, target)
+end
+
 local function simId(inst: any): string
 	return tostring(rawget(inst, "__simId") or "")
 end
@@ -125,6 +155,23 @@ local function fullPath(inst: any): string
 		node = node.Parent
 	end
 	return table.concat(names, ".")
+end
+
+local function cachedPath(inst: any, cache: { [any]: string }): string
+	local hit = cache[inst]
+	if hit ~= nil then
+		return hit
+	end
+	local props = rawget(inst, "__props")
+	local name = tostring(if props then props.Name else field(inst, "Name") or "")
+	local parent = rawget(inst, "__parent")
+	if parent == nil then
+		parent = field(inst, "Parent")
+	end
+	local cn = parent and (rawget(parent, "__className") or field(parent, "ClassName"))
+	local res = if parent and cn ~= "DataModel" then cachedPath(parent, cache) .. "." .. name else name
+	cache[inst] = res
+	return res
 end
 
 ---------------------------------------------------------------------------
@@ -360,13 +407,13 @@ local function lightingInfo(vm: any): any
 	}
 end
 
-local function shapeOf(part: any): string
-	if isA(part, "WedgePart") then
+local function shapeOf(inst: any): string
+	if isA(inst, "WedgePart") then
 		return "Wedge"
-	elseif isA(part, "CornerWedgePart") then
+	elseif isA(inst, "CornerWedgePart") then
 		return "CornerWedge"
-	elseif isA(part, "Part") then
-		local name = enumName(field(part, "Shape"), "Block")
+	elseif isA(inst, "Part") then
+		local name = enumName(field(inst, "Shape"), "Block")
 		if name == "Ball" or name == "Cylinder" or name == "Wedge" or name == "CornerWedge" then
 			return name
 		end
@@ -374,16 +421,38 @@ local function shapeOf(part: any): string
 	return "Block"
 end
 
+local function shapeOfFast(inst: any, cn: string?, props: any): string
+	if cn then
+		if cachedIsA(wedgeClassCache, cn, "WedgePart") then
+			return "Wedge"
+		elseif cachedIsA(cornerWedgeClassCache, cn, "CornerWedgePart") then
+			return "CornerWedge"
+		elseif cachedIsA(partClassCache, cn, "Part") then
+			local name = enumName(props and props.Shape, "Block")
+			if name == "Ball" or name == "Cylinder" or name == "Wedge" or name == "CornerWedge" then
+				return name
+			end
+		end
+		return "Block"
+	end
+	return shapeOf(inst)
+end
+
 -- Maps an instance to the first enabled Highlight's colour that applies to it.
 local function buildHighlightMap(descendants: { any }): { [any]: { number } }
 	local map = {}
 	for _, inst in descendants do
-		if isA(inst, "Highlight") and field(inst, "Enabled") ~= false then
-			local target = field(inst, "Adornee") or inst.Parent
-			local fillT = num(field(inst, "FillTransparency"), 0.5)
-			if target and not isA(target, "Workspace") and not isA(target, "DataModel") and (isA(target, "Model") or isA(target, "BasePart")) then
-				if fillT < 1 and map[target] == nil then
-					map[target] = color3(field(inst, "FillColor"), { 1, 0.9, 0.2 })
+		if fastIsA(inst, highlightClassCache, "Highlight") then
+			local props = rawget(inst, "__props")
+			local enabled = if props then props.Enabled ~= false else field(inst, "Enabled") ~= false
+			if enabled then
+				local parent = rawget(inst, "__parent") or field(inst, "Parent")
+				local target = (if props then props.Adornee else field(inst, "Adornee")) or parent
+				local fillT = num(if props then props.FillTransparency else field(inst, "FillTransparency"), 0.5)
+				if target and (fastIsA(target, modelClassCache, "Model") or fastIsA(target, basePartClassCache, "BasePart")) then
+					if fillT < 1 and map[target] == nil then
+						map[target] = color3(if props then props.FillColor else field(inst, "FillColor"), { 1, 0.9, 0.2 })
+					end
 				end
 			end
 		end
@@ -397,7 +466,7 @@ local function highlightFor(part: any, map: any): { number }?
 		if map[node] then
 			return map[node]
 		end
-		node = node.Parent
+		node = rawget(node, "__parent") or field(node, "Parent")
 	end
 	return nil
 end
@@ -406,8 +475,9 @@ local function worldPosOf(inst: any): any?
 	if inst == nil then
 		return nil
 	end
-	if isA(inst, "BasePart") then
-		return inst.Position
+	if fastIsA(inst, basePartClassCache, "BasePart") then
+		local props = rawget(inst, "__props")
+		return if props and props.Position then props.Position else inst.Position
 	elseif isA(inst, "Attachment") then
 		return field(inst, "WorldPosition")
 	end
@@ -417,7 +487,7 @@ end
 local function collectFx(descendants: { any }): any
 	local beams, particles, billboards = {}, {}, {}
 	for _, inst in descendants do
-		if isA(inst, "Beam") then
+		if fastIsA(inst, beamClassCache, "Beam") then
 			if field(inst, "Enabled") ~= false then
 				local a0, a1 = field(inst, "Attachment0"), field(inst, "Attachment1")
 				if a0 and a1 then
@@ -433,10 +503,10 @@ local function collectFx(descendants: { any }): any
 					end
 				end
 			end
-		elseif isA(inst, "ParticleEmitter") then
+		elseif fastIsA(inst, particleClassCache, "ParticleEmitter") then
 			local emitted = num(rawget(inst, "__emitted"), 0)
 			if field(inst, "Enabled") == true or emitted > 0 then
-				local parent = inst.Parent
+				local parent = rawget(inst, "__parent") or inst.Parent
 				local pos = worldPosOf(parent)
 				if pos then
 					local size = num(firstKeypoint(field(inst, "Size")), 1)
@@ -453,20 +523,20 @@ local function collectFx(descendants: { any }): any
 					})
 				end
 			end
-		elseif isA(inst, "BillboardGui") then
+		elseif fastIsA(inst, billboardClassCache, "BillboardGui") then
 			if field(inst, "Enabled") ~= false then
-				local anchor = field(inst, "Adornee") or inst.Parent
+				local anchor = field(inst, "Adornee") or rawget(inst, "__parent") or inst.Parent
 				local pos = worldPosOf(anchor)
 				if pos then
 					local text, textColor, bg, bgT = "", { 1, 1, 1 }, { 0.1, 0.1, 0.12 }, 0.35
 					local foundText, foundBg = false, false
 					for _, child in rawDescendants(inst) do
-						if not foundText and (isA(child, "TextLabel") or isA(child, "TextButton")) then
+						if not foundText and (fastIsA(child, textGuiClassCache, "TextLabel") or isA(child, "TextButton")) then
 							text = tostring(field(child, "Text") or "")
 							textColor = color3(field(child, "TextColor3"), textColor)
 							foundText = true
 						end
-						if not foundBg and isA(child, "GuiObject") and not foundBg then
+						if not foundBg and fastIsA(child, guiObjectClassCache, "GuiObject") then
 							local bt = field(child, "BackgroundTransparency")
 							if type(bt) == "number" and bt < 1 then
 								bg = color3(field(child, "BackgroundColor3"), bg)
@@ -493,26 +563,38 @@ end
 
 local function collectParts(ws: any, wsDescendants: { any }): { any }
 	local highlights = buildHighlightMap(wsDescendants)
+	local hasHighlights = next(highlights) ~= nil
+	local pathCache: { [any]: string } = {}
 	local out = {}
 	for _, inst in wsDescendants do
-		if isA(inst, "BasePart") and inst.ClassName ~= "Terrain" then
-			local transparency = num(field(inst, "Transparency"), 0)
+		local cn = rawget(inst, "__className")
+		local isBasePart = if type(cn) == "string"
+			then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
+			else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
+		if isBasePart then
+			local props = rawget(inst, "__props")
+			local transparency = num(if props then props.Transparency else field(inst, "Transparency"), 0)
 			if transparency < 1 then
-				local cf = inst.CFrame
+				local cf = if props and props.CFrame then props.CFrame else inst.CFrame
+				local size = if props and props.Size then props.Size else inst.Size
+				local pos = cf.Position
+				local rv = cf.RightVector
+				local uv = cf.UpVector
+				local lv = cf.LookVector
 				table.insert(out, {
 					id = simId(inst),
-					name = tostring(inst.Name),
-					path = fullPath(inst),
-					shape = shapeOf(inst),
-					pos = arr3(cf.Position),
-					right = arr3(cf.RightVector),
-					up = arr3(cf.UpVector),
-					look = arr3(cf.LookVector),
-					size = arr3(inst.Size),
-					color = color3(field(inst, "Color"), { 0.64, 0.64, 0.64 }),
+					name = tostring(if props then props.Name else inst.Name),
+					path = cachedPath(inst, pathCache),
+					shape = shapeOfFast(inst, cn, props),
+					pos = { pos.X, pos.Y, pos.Z },
+					right = { rv.X, rv.Y, rv.Z },
+					up = { uv.X, uv.Y, uv.Z },
+					look = { lv.X, lv.Y, lv.Z },
+					size = { size.X, size.Y, size.Z },
+					color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
 					transparency = transparency,
-					material = enumName(field(inst, "Material"), "Plastic"),
-					highlight = highlightFor(inst, highlights),
+					material = enumName(if props then props.Material else field(inst, "Material"), "Plastic"),
+					highlight = if hasHighlights then highlightFor(inst, highlights) else nil,
 				})
 			end
 		end
@@ -546,8 +628,15 @@ function Snapshot.capture(sim: any, view: string?): any
 		end
 	end
 
-	local gameRoot = gameOf(vm)
-	local instanceCount = #rawDescendants(gameRoot)
+	local instanceCount
+	local services = field(vm, "services")
+	local stats = services and field(services, "Stats")
+	local rawStats = stats and rawget(stats, "__props")
+	if rawStats and type(rawStats.InstanceCount) == "number" then
+		instanceCount = rawStats.InstanceCount
+	else
+		instanceCount = #rawDescendants(gameOf(vm))
+	end
 	local simTime = scheduler and field(scheduler, "now") or 0
 	local frame = scheduler and field(scheduler, "frame") or 0
 	return {

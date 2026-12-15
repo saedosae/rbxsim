@@ -187,8 +187,9 @@
     <button id="btnRemovePlayer" title="Remove player">− Player</button>
     <span class="sep"></span>
     <button id="btnUiDebug" title="Toggle UI debug overlays">UI Debug</button>
-    <button id="btnOrbit" title="FreeCam orbit (inspect 3D from any angle locally)">FreeCam Orbit</button>
-    <button id="btnResetCam" title="Reset camera">Reset Cam</button>
+    <button id="btnOrbit" title="FreeCam (drag look, wheel dolly, WASD/Q/E move)">FreeCam Orbit</button>
+    <button id="btnOverview" title="Frame entire 3D scene in FreeCam">Overview</button>
+    <button id="btnResetCam" title="Reset camera to game view">Reset Cam</button>
     <span class="sep"></span>
     <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
     <span class="stat">players=<b id="statPlayers">0</b></span>
@@ -247,6 +248,7 @@ const API = "";  // same origin
 
 /* --------------------------- tiny utilities --------------------------- */
 function $(id) { return document.getElementById(id); }
+function arr(x) { return Array.isArray(x) ? x : []; }
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -256,7 +258,9 @@ function el(tag, cls, text) {
 function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
 function lerp(a, b, t) { return a + (b - a) * t; }
 function mix3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+function add3(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
 function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function mul3(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
 function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 function cross3(a, b) {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -295,13 +299,17 @@ const App = {
   uiDebug: false,
   orbit: false,
   yaw: 0, pitch: 0,
-  baseCam: null,
+  freeCam: null,
+  keysHeld: new Set(),
   highlightId: null,
   auditRect: null,
   hitFaces: [],
   logCursor: 0,
   selectedNode: null,
-  nodeCache: {}
+  nodeCache: {},
+  dirty: true,
+  statusMsg: "Connecting to rbxsim…",
+  treeLoaded: false
 };
 
 /* --------------------------- projection (mirrors render.py) --------------------------- */
@@ -541,10 +549,11 @@ function render(canvas, snap, cam, w, h) {
   const faces = [];
   App.hitFaces = [];
 
-  for (const part of (snap.parts || [])) {
+  for (const part of arr(snap.parts)) {
+    if (!part || !part.pos) continue;
     const pos = part.pos, right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
     const size = part.size || [1, 1, 1];
-    const color = part.color || [0.8, 0.8, 0.8];
+    const color = Array.isArray(part.color) ? part.color : [0.8, 0.8, 0.8];
     const alpha = 1 - (part.transparency != null ? part.transparency : 0);
     const material = part.material || "";
     const hl = part.highlight != null ? highlightRgb(part.highlight) : (part.id != null && String(part.id) === String(App.highlightId) ? [1, 0.9, 0.2] : null);
@@ -583,7 +592,7 @@ function render(canvas, snap, cam, w, h) {
       const n = faceNormal(world, pos);
       if (!n) continue;
       const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
-      if (n[0] * vx + n[1] * vy + n[2] * vz < 0) continue;
+      if (n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;
       let lit = litColor(color, n, material);
       if (hl) lit = mix3(lit, hl, 0.45);
       const csPoly = world.map((wp) => camspace(wp, cam));
@@ -610,7 +619,7 @@ function render(canvas, snap, cam, w, h) {
 
   // ---- FX ----
   const fx = snap.fx || {};
-  for (const beam of (fx.beams || [])) {
+  for (const beam of arr(fx.beams)) {
     const seg = clipSegment(beam.from, beam.to, cam);
     if (!seg) continue;
     const p1 = projectCS(seg[0], cam, w, h), p2 = projectCS(seg[1], cam, w, h);
@@ -631,7 +640,7 @@ function render(canvas, snap, cam, w, h) {
       }
     });
   }
-  for (const pc of (fx.particles || [])) {
+  for (const pc of arr(fx.particles)) {
     const pr = project(pc.pos, cam, w, h);
     if (!pr) continue;
     const radius = pc.radius != null ? pc.radius : 1.5;
@@ -655,7 +664,7 @@ function render(canvas, snap, cam, w, h) {
       }
     });
   }
-  for (const bb of (fx.billboards || [])) {
+  for (const bb of arr(fx.billboards)) {
     const pr = project(bb.pos, cam, w, h);
     if (!pr) continue;
     const bgAlpha = 1 - (bb.bgTransparency != null ? bb.bgTransparency : 0.35);
@@ -693,7 +702,7 @@ function render(canvas, snap, cam, w, h) {
   for (const f of faces) f.draw(ctx);
 
   // ---- 2D GUI ----
-  const gui = (snap.gui || []).slice().sort((a, b) =>
+  const gui = arr(snap.gui).slice().sort((a, b) =>
     ((a.displayOrder || 0) - (b.displayOrder || 0)) || ((a.zIndex || 0) - (b.zIndex || 0)));
   for (const g of gui) drawGui(ctx, g, w, h);
 
@@ -810,7 +819,7 @@ function wrapText(ctx, text, maxW) {
   return lines.length ? lines : [""];
 }
 
-/* --------------------------- orbit camera --------------------------- */
+/* --------------------------- orbit / freecam camera --------------------------- */
 function rotateY(v, a) {
   const c = Math.cos(a), s = Math.sin(a);
   return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
@@ -823,53 +832,159 @@ function rotateAxis(v, axis, a) {
           v[1] * c + cr[1] * s + axis[1] * d * (1 - c),
           v[2] * c + cr[2] * s + axis[2] * d * (1 - c)];
 }
-function currentCamera() {
-  if (!App.snap) return null;
-  const base = App.snap.camera;
-  if (!App.orbit) return base;
-  const yawed = {
-    pos: base.pos.slice(),
-    right: rotateY(base.right, App.yaw),
-    up: rotateY(base.up, App.yaw),
-    look: rotateY(base.look, App.yaw),
-    fov: base.fov
-  };
-  const r = yawed.right;
+function ensureFreeCam() {
+  if (!App.freeCam && App.snap && App.snap.camera) {
+    const b = App.snap.camera;
+    App.freeCam = {
+      pos: b.pos.slice(),
+      refRight: b.right.slice(),
+      refUp: b.up.slice(),
+      refLook: b.look.slice(),
+      yaw: App.yaw,
+      pitch: App.pitch,
+      fov: b.fov || 70
+    };
+  }
+}
+function computeFreeCam(fc) {
+  const r0 = rotateY(fc.refRight, fc.yaw);
+  const u0 = rotateY(fc.refUp, fc.yaw);
+  const l0 = rotateY(fc.refLook, fc.yaw);
+  const r = norm3(r0);
   return {
-    pos: yawed.pos,
+    pos: fc.pos.slice(),
     right: r,
-    up: norm3(rotateAxis(yawed.up, r, App.pitch)),
-    look: norm3(rotateAxis(yawed.look, r, App.pitch)),
-    fov: base.fov
+    up: norm3(rotateAxis(u0, r, fc.pitch)),
+    look: norm3(rotateAxis(l0, r, fc.pitch)),
+    fov: fc.fov || 70
   };
+}
+function currentCamera() {
+  if (!App.snap || !App.snap.camera) return null;
+  if (!App.orbit) return App.snap.camera;
+  ensureFreeCam();
+  if (App.freeCam) return computeFreeCam(App.freeCam);
+  return App.snap.camera;
+}
+function frameOverview() {
+  if (!App.snap) return;
+  const all = arr(App.snap.parts).filter((p) => p && p.pos);
+  if (!all.length) return;
+  const focused = all.filter((p) => {
+    const s = p.size || [1, 1, 1];
+    return Math.max(s[0], s[1], s[2]) < 350;
+  });
+  const parts = focused.length ? focused : all;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const p of parts) {
+    const pos = p.pos, sz = p.size || [1, 1, 1];
+    const r = 0.5 * Math.hypot(sz[0], sz[1], sz[2]);
+    minX = Math.min(minX, pos[0] - r); maxX = Math.max(maxX, pos[0] + r);
+    minY = Math.min(minY, pos[1] - r); maxY = Math.max(maxY, pos[1] + r);
+    minZ = Math.min(minZ, pos[2] - r); maxZ = Math.max(maxZ, pos[2] + r);
+  }
+  const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+  const span = Math.max(10, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ));
+  const dist = span * 0.72;
+  const eye = [cx - dist * 0.65, cy + dist * 0.52, cz + dist * 0.65];
+  const target = [cx, cy, cz];
+  const look = norm3(sub(target, eye));
+  let right = norm3(cross3(look, [0, 1, 0]));
+  if (Math.hypot(right[0], right[1], right[2]) < 1e-6) right = [1, 0, 0];
+  const up = norm3(cross3(right, look));
+  App.orbit = true;
+  $("btnOrbit").classList.add("active");
+  canvas.style.cursor = "grab";
+  App.freeCam = {
+    pos: eye, refRight: right, refUp: up, refLook: look,
+    yaw: 0, pitch: 0, fov: (App.snap.camera && App.snap.camera.fov) || 70
+  };
+  App.dirty = true;
 }
 
 /* --------------------------- rendering loop --------------------------- */
 const canvas = $("view");
-let lastW = 0, lastH = 0;
-function tick() {
-  if (App.snap) {
-    const vp = (App.snap.meta && App.snap.meta.viewport) || [1280, 720];
-    const w = vp[0], h = vp[1];
-    if (w !== lastW || h !== lastH) {
-      canvas.width = w; canvas.height = h; lastW = w; lastH = h;
-    }
+let lastW = 0, lastH = 0, lastTickMs = 0;
+function drawPlaceholder(msg) {
+  if (lastW === 0 || lastH === 0) {
+    canvas.width = 1280; canvas.height = 720; lastW = 1280; lastH = 720;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#11151b";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "18px Segoe UI, Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(msg, canvas.width / 2, canvas.height / 2);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+function tick(now) {
+  const ts = now || performance.now();
+  const dt = lastTickMs ? clamp((ts - lastTickMs) / 1000, 0.001, 0.05) : 0.016;
+  lastTickMs = ts;
+
+  if (App.orbit && App.keysHeld.size > 0) {
+    ensureFreeCam();
     const cam = currentCamera();
-    if (cam) render(canvas, App.snap, cam, w, h);
+    if (cam && App.freeCam) {
+      const spd = (App.keysHeld.has("shift") ? 90 : 45) * dt;
+      let delta = [0, 0, 0];
+      if (App.keysHeld.has("w")) delta = add3(delta, mul3(cam.look, spd));
+      if (App.keysHeld.has("s")) delta = add3(delta, mul3(cam.look, -spd));
+      if (App.keysHeld.has("d")) delta = add3(delta, mul3(cam.right, spd));
+      if (App.keysHeld.has("a")) delta = add3(delta, mul3(cam.right, -spd));
+      if (App.keysHeld.has("e")) delta[1] += spd;
+      if (App.keysHeld.has("q")) delta[1] -= spd;
+      if (delta[0] || delta[1] || delta[2]) {
+        App.freeCam.pos = add3(App.freeCam.pos, delta);
+        App.dirty = true;
+      }
+    }
+  }
+
+  if (App.dirty) {
+    App.dirty = false;
+    if (App.snap) {
+      const vp = (App.snap.meta && App.snap.meta.viewport) || [1280, 720];
+      const w = vp[0], h = vp[1];
+      if (w !== lastW || h !== lastH) {
+        canvas.width = w; canvas.height = h; lastW = w; lastH = h;
+      }
+      try {
+        const cam = currentCamera();
+        if (cam) render(canvas, App.snap, cam, w, h);
+      } catch (err) {
+        appendLog({ severity: "error", text: "Viewer render error: " + (err && err.message ? err.message : String(err)) });
+        drawPlaceholder("Render error: " + (err && err.message ? err.message : String(err)));
+      }
+    } else {
+      drawPlaceholder(App.statusMsg || "Connecting to rbxsim…");
+    }
   }
   requestAnimationFrame(tick);
 }
 
-/* --------------------------- polling --------------------------- */
+/* --------------------------- polling (serialized, no overlaps) --------------------------- */
+let stateInFlight = false, snapInFlight = false, logsInFlight = false;
 async function pollState() {
+  if (stateInFlight) return;
+  stateInFlight = true;
   try {
     App.state = await api("/api/state");
-    if (App.views.length !== App.state.views.length ||
-        JSON.stringify(App.views) !== JSON.stringify(App.state.views)) {
-      App.views = App.state.views || [];
+    const nextViews = arr(App.state.views);
+    if (App.views.length !== nextViews.length ||
+        JSON.stringify(App.views) !== JSON.stringify(nextViews)) {
+      App.views = nextViews;
       rebuildViewSel();
     }
     if (App.activeView == null) App.activeView = App.state.view || (App.views[0] || "server");
+    if (!App.treeLoaded && App.activeView) {
+      App.treeLoaded = true;
+      loadTree();
+    }
     $("statTime").textContent = (App.state.simTime != null ? App.state.simTime : 0).toFixed(2);
     $("statFrame").textContent = App.state.frame != null ? App.state.frame : 0;
     $("statPlayers").textContent = App.state.playerCount != null ? App.state.playerCount : 0;
@@ -878,25 +993,61 @@ async function pollState() {
     eb.textContent = "errs " + ec;
     eb.className = ec === 0 ? "zero" : "";
     $("btnPlay").textContent = App.state.running ? "⏸" : "▶";
-  } catch (e) { /* server not ready yet */ }
+  } catch (e) {
+    if (!App.snap) { App.statusMsg = "Waiting for rbxsim (" + e.message + ")…"; App.dirty = true; }
+  } finally {
+    stateInFlight = false;
+  }
 }
-async function pollSnapshot() {
+async function pollSnapshot(force) {
   if (!App.activeView) return;
+  if (!force && typeof document !== "undefined" && document.hidden) return;
+  if (snapInFlight) return;
+  snapInFlight = true;
   try {
-    App.snap = await api("/api/snapshot?view=" + encodeURIComponent(App.activeView));
-  } catch (e) { /* ignore */ }
+    const snap = await api("/api/snapshot?view=" + encodeURIComponent(App.activeView));
+    const prev = App.snap && App.snap.meta;
+    const nextM = snap && snap.meta;
+    const changed = !prev || !nextM ||
+      prev.frame !== nextM.frame || prev.simTime !== nextM.simTime ||
+      prev.view !== nextM.view || prev.instanceCount !== nextM.instanceCount ||
+      prev.errorCount !== nextM.errorCount ||
+      arr(App.snap && App.snap.parts).length !== arr(snap && snap.parts).length ||
+      arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length;
+    App.snap = snap;
+    if (changed || force) App.dirty = true;
+  } catch (e) {
+    if (!App.snap) { App.statusMsg = "Snapshot error: " + e.message; App.dirty = true; }
+  } finally {
+    snapInFlight = false;
+  }
 }
 async function pollLogs() {
+  if (logsInFlight) return;
+  logsInFlight = true;
   try {
     const res = await api("/api/logs?since=" + App.logCursor);
     if (res.cursor != null) App.logCursor = res.cursor;
-    for (const log of (res.logs || [])) appendLog(log);
-    for (const rm of (res.remotes || [])) appendRemote(rm);
-  } catch (e) { /* ignore */ }
+    for (const log of arr(res.logs)) appendLog(log);
+    for (const rm of arr(res.remotes)) appendRemote(rm);
+  } catch (e) { /* ignore */ } finally {
+    logsInFlight = false;
+  }
 }
-setInterval(pollState, 500);
-setInterval(pollSnapshot, 250);
-setInterval(pollLogs, 1000);
+function scheduleState() {
+  setTimeout(async () => { await pollState(); scheduleState(); }, 600);
+}
+function scheduleSnapshot() {
+  const delay = (App.state && App.state.running === false) ? 750 : 250;
+  setTimeout(async () => { await pollSnapshot(false); scheduleSnapshot(); }, delay);
+}
+function scheduleLogs() {
+  setTimeout(async () => { await pollLogs(); scheduleLogs(); }, 1000);
+}
+async function refreshNow() {
+  await pollState();
+  await pollSnapshot(true);
+}
 
 /* --------------------------- console --------------------------- */
 function appendLog(log) {
@@ -927,20 +1078,28 @@ function safeArgs(a) {
 }
 
 /* --------------------------- toolbar actions --------------------------- */
-$("btnPlay").onclick = () => post("/api/control", { action: App.state && App.state.running ? "pause" : "play" });
-$("btnStep1").onclick = () => post("/api/control", { action: "step" });
-$("btnStep10").onclick = () => post("/api/control", { action: "step", frames: 10 });
-$("btnReset").onclick = () => post("/api/control", { action: "reset" });
+$("btnPlay").onclick = async () => { await post("/api/control", { action: App.state && App.state.running ? "pause" : "play" }); refreshNow(); };
+$("btnStep1").onclick = async () => { await post("/api/control", { action: "step" }); refreshNow(); };
+$("btnStep10").onclick = async () => { await post("/api/control", { action: "step", frames: 10 }); refreshNow(); };
+$("btnReset").onclick = async () => { App.freeCam = null; await post("/api/control", { action: "reset" }); refreshNow(); };
 $("speedSel").onchange = (e) => post("/api/control", { action: "speed", speed: parseFloat(e.target.value) });
-$("btnAddPlayer").onclick = () => post("/api/control", { action: "addPlayer" });
-$("btnRemovePlayer").onclick = () => post("/api/control", { action: "removePlayer" });
-$("btnUiDebug").onclick = () => { App.uiDebug = !App.uiDebug; $("btnUiDebug").classList.toggle("active", App.uiDebug); };
+$("btnAddPlayer").onclick = async () => { await post("/api/control", { action: "addPlayer" }); refreshNow(); loadTree(); };
+$("btnRemovePlayer").onclick = async () => { await post("/api/control", { action: "removePlayer" }); refreshNow(); loadTree(); };
+$("btnUiDebug").onclick = () => { App.uiDebug = !App.uiDebug; $("btnUiDebug").classList.toggle("active", App.uiDebug); App.dirty = true; };
 $("btnOrbit").onclick = () => {
   App.orbit = !App.orbit;
   $("btnOrbit").classList.toggle("active", App.orbit);
   canvas.style.cursor = App.orbit ? "grab" : "default";
+  if (App.orbit) ensureFreeCam();
+  App.dirty = true;
 };
-$("btnResetCam").onclick = () => { App.yaw = 0; App.pitch = 0; };
+$("btnOverview").onclick = frameOverview;
+$("btnResetCam").onclick = () => {
+  App.yaw = 0; App.pitch = 0; App.freeCam = null; App.orbit = false;
+  $("btnOrbit").classList.remove("active");
+  canvas.style.cursor = "default";
+  App.dirty = true;
+};
 
 function rebuildViewSel() {
   const sel = $("viewSel");
@@ -962,9 +1121,11 @@ function rebuildViewSel() {
   }
   if (App.views.length === 0) { const o = document.createElement("option"); o.value = "server"; o.textContent = "server"; evalSel.appendChild(o); }
 }
-$("viewSel").onchange = (e) => {
+$("viewSel").onchange = async (e) => {
   App.activeView = e.target.value;
-  post("/api/control", { action: "setView", view: App.activeView });
+  App.freeCam = null;
+  await post("/api/control", { action: "setView", view: App.activeView });
+  await pollSnapshot(true);
   loadTree();
 };
 
@@ -982,8 +1143,9 @@ async function runEval() {
     const out = el("div", "line result");
     out.textContent = res.ok ? String(res.result != null ? res.result : "ok") : ("error: " + (res.error || "?"));
     box.appendChild(out);
-    for (const lg of (res.logs || [])) appendLog(lg);
+    for (const lg of arr(res.logs)) appendLog(lg);
     box.scrollTop = box.scrollHeight;
+    pollSnapshot(true);
   } catch (e) {
     const out = el("div", "line error"); out.textContent = "eval failed: " + e.message;
     box.appendChild(out); box.scrollTop = box.scrollHeight;
@@ -1013,23 +1175,40 @@ window.addEventListener("mouseup", (e) => {
 });
 window.addEventListener("mousemove", (e) => {
   if (!dragging || !App.orbit) return;
+  ensureFreeCam();
   const dx = e.clientX - downX, dy = e.clientY - downY;
   downX = e.clientX; downY = e.clientY;
-  App.yaw -= dx * 0.005;
-  App.pitch = clamp(App.pitch + dy * 0.005, -1.5, 1.5);
+  if (App.freeCam) {
+    App.freeCam.yaw -= dx * 0.005;
+    App.freeCam.pitch = clamp(App.freeCam.pitch + dy * 0.005, -1.5, 1.5);
+  } else {
+    App.yaw -= dx * 0.005;
+    App.pitch = clamp(App.pitch + dy * 0.005, -1.5, 1.5);
+  }
+  App.dirty = true;
   canvas.style.cursor = "grabbing";
 });
+canvas.addEventListener("wheel", (e) => {
+  if (!App.orbit) return;
+  e.preventDefault();
+  ensureFreeCam();
+  const cam = currentCamera();
+  if (!cam || !App.freeCam) return;
+  const step = -Math.sign(e.deltaY) * 6;
+  App.freeCam.pos = add3(App.freeCam.pos, mul3(cam.look, step));
+  App.dirty = true;
+}, { passive: false });
 canvas.addEventListener("mouseup", () => { canvas.style.cursor = App.orbit ? "grab" : "default"; });
 
 function handleClick(x, y) {
   // 1) interactive GUI hit test (topmost)
-  const gui = (App.snap.gui || []).slice().sort((a, b) =>
+  const gui = arr(App.snap && App.snap.gui).slice().sort((a, b) =>
     ((a.zIndex || 0) - (b.zIndex || 0)) || ((a.displayOrder || 0) - (b.displayOrder || 0)));
   for (let i = gui.length - 1; i >= 0; i--) {
     const g = gui[i];
     const [x0, y0, w, h] = g.rect;
     if (g.interactive && x >= x0 && x <= x0 + w && y >= y0 && y <= y0 + h) {
-      post("/api/input", { view: App.activeView, kind: "clickGui", x, y, guiPath: g.path });
+      post("/api/input", { view: App.activeView, kind: "clickGui", x, y, guiPath: g.path }).then(() => pollSnapshot(true));
       selectByGui(g);
       return;
     }
@@ -1045,6 +1224,7 @@ function handleClick(x, y) {
   }
   if (best) {
     App.highlightId = best.id;
+    App.dirty = true;
     inspect(best.id);
   }
   // 3) always forward a click input
@@ -1061,15 +1241,22 @@ function pointInPoly(x, y, poly) {
 function selectByGui(g) {
   // highlight GUI node in explorer + inspect
   App.selectedNode = g.id;
+  App.dirty = true;
   renderTree();
   inspect(g.id);
 }
 
 const keyForward = new Set(["w", "a", "s", "d", " ", "e", "f", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
   "arrowup", "arrowdown", "arrowleft", "arrowright", "enter", "shift", "control", "alt"]);
-function normKey(k) { return k === " " ? "Space" : (k.length === 1 ? k.toLowerCase() : k); }
+const freeCamKeys = new Set(["w", "a", "s", "d", "q", "e", "shift"]);
+function normKey(k) { return k === " " ? "Space" : (k.length === 1 ? k.toLowerCase() : k.toLowerCase()); }
 canvas.addEventListener("keydown", (e) => {
   const k = normKey(e.key);
+  if (App.orbit && freeCamKeys.has(k)) {
+    App.keysHeld.add(k);
+    e.preventDefault();
+    return;
+  }
   if (keyForward.has(k) || k.length === 1) {
     if (e.key === " " || e.key.startsWith("Arrow")) e.preventDefault();
     post("/api/input", { view: App.activeView, kind: "keyDown", key: k });
@@ -1077,8 +1264,11 @@ canvas.addEventListener("keydown", (e) => {
 });
 canvas.addEventListener("keyup", (e) => {
   const k = normKey(e.key);
+  App.keysHeld.delete(k);
+  if (App.orbit && freeCamKeys.has(k)) return;
   post("/api/input", { view: App.activeView, kind: "keyUp", key: k });
 });
+canvas.addEventListener("blur", () => { App.keysHeld.clear(); });
 
 /* --------------------------- explorer tree --------------------------- */
 async function loadTree() {
@@ -1098,8 +1288,9 @@ function makeNode(node, level) {
   const wrap = el("div");
   const row = el("div", "tnode" + (String(App.selectedNode) === String(node.id) ? " selected" : ""));
   const twist = el("span", "twist");
-  const hasKids = node.childCount > 0 || (node.children && node.children.length);
-  if (hasKids && node.children) twist.textContent = "▾";
+  const kidsArr = arr(node.children);
+  const hasKids = node.childCount > 0 || kidsArr.length > 0;
+  if (hasKids && kidsArr.length > 0) twist.textContent = "▾";
   else if (hasKids) twist.textContent = "▸";
   row.appendChild(twist);
   row.appendChild(el("span", "ticon", iconFor(node.className)));
@@ -1108,6 +1299,7 @@ function makeNode(node, level) {
   row.onclick = () => {
     App.selectedNode = node.id;
     App.highlightId = node.id;
+    App.dirty = true;
     inspect(node.id);
     renderTree();
   };
@@ -1116,9 +1308,9 @@ function makeNode(node, level) {
     toggleChildren(node, row, wrap, level);
   };
   wrap.appendChild(row);
-  if (node.children && node.children.length) {
+  if (kidsArr.length > 0) {
     const kids = el("div", "children");
-    for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
+    for (const c of kidsArr) kids.appendChild(makeNode(c, level + 1));
     wrap.appendChild(kids);
   }
   return wrap;
@@ -1126,15 +1318,16 @@ function makeNode(node, level) {
 async function toggleChildren(node, row, wrap, level) {
   const existing = wrap.querySelector(":scope > .children");
   if (existing) { existing.remove(); return; }
-  if (node.children && node.children.length) {
+  const cachedKids = arr(node.children);
+  if (cachedKids.length > 0) {
     const kids = el("div", "children");
-    for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
+    for (const c of cachedKids) kids.appendChild(makeNode(c, level + 1));
     wrap.appendChild(kids);
     return;
   }
   try {
     const res = await api("/api/tree?view=" + encodeURIComponent(App.activeView) + "&root=" + encodeURIComponent(node.id) + "&depth=1");
-    node.children = res.children || [];
+    node.children = arr(res.children);
     App.nodeCache[node.id] = res;
     const kids = el("div", "children");
     for (const c of node.children) kids.appendChild(makeNode(c, level + 1));
@@ -1172,8 +1365,8 @@ function renderProps(res) {
   box.appendChild(meta);
 
   const tags = el("div"); tags.style.padding = "4px 8px";
-  for (const t of (res.tags || [])) tags.appendChild(el("span", "pill tag", t));
-  for (const a of (res.attributes || [])) tags.appendChild(el("span", "pill attr", a));
+  for (const t of arr(res.tags)) tags.appendChild(el("span", "pill tag", t));
+  for (const a of arr(res.attributes)) tags.appendChild(el("span", "pill attr", a));
   if (tags.children.length) box.appendChild(tags);
 
   const tbl = el("table");
@@ -1189,8 +1382,9 @@ function renderProps(res) {
   }
   tbl.appendChild(tb);
   box.appendChild(tbl);
-  if (res.children && res.children.length) {
-    const n = el("div", "hint", "children: " + res.children.length);
+  const childArr = arr(res.children);
+  if (childArr.length) {
+    const n = el("div", "hint", "children: " + childArr.length);
     box.appendChild(n);
   }
 }
@@ -1204,9 +1398,10 @@ function fmtVal(v) {
 $("btnAudit").onclick = runAudit;
 async function runAudit() {
   const list = $("auditList");
-  list.innerHTML = el("div", "hint", "Running audit…");
+  list.innerHTML = "";
+  list.appendChild(el("div", "hint", "Running audit…"));
   try {
-    const items = await api("/api/audit?view=" + encodeURIComponent(App.activeView));
+    const items = arr(await api("/api/audit?view=" + encodeURIComponent(App.activeView)));
     list.innerHTML = "";
     if (!items.length) list.appendChild(el("div", "hint", "No issues found ✓"));
     for (const it of items) {
@@ -1217,6 +1412,7 @@ async function runAudit() {
       row.onclick = () => {
         App.auditRect = it.rect || null;
         if (it.id) { App.selectedNode = it.id; App.highlightId = it.id; inspect(it.id); renderTree(); }
+        App.dirty = true;
       };
       list.appendChild(row);
     }
@@ -1236,11 +1432,11 @@ for (const btn of document.querySelectorAll("#dockTabs button")) {
 
 /* --------------------------- boot --------------------------- */
 (async function boot() {
-  await pollState();
-  await pollSnapshot();
-  await loadTree();
-  pollLogs();
   tick();
+  await pollState();
+  scheduleState();
+  pollSnapshot(true).then(scheduleSnapshot);
+  pollLogs().then(scheduleLogs);
 })();
 </script>
 </body>
