@@ -329,6 +329,16 @@ local function connections(world)
 	return total
 end
 
+local function updateServerCamera(world)
+	local cam=world.server.workspace and world.server.workspace.CurrentCamera
+	if not cam or rawget(cam,"__userCFrame")==true then return end
+	local spawn=world.server.workspace:FindFirstChildWhichIsA("SpawnLocation",true)
+	if spawn then
+		local pos=spawn.Position+V.new(0,spawn.Size.Y/2+3,0)
+		cam:_rawSet("CFrame",D.CFrame.lookAt(pos+V.new(0,4,14),pos),true)
+	end
+end
+
 function World.boot(path,opts)
 	local start=os.clock()
 	opts=opts or {}
@@ -359,6 +369,7 @@ function World.boot(path,opts)
 	self:step(0)
 	for i=1,opts.players or 1 do self:addPlayer((opts.playerNames or {})[i]) end
 	self:step(0)
+	updateServerCamera(self)
 	self.profiler.bootWallMs=(os.clock()-start)*1000
 	self.profiler.startConnections=connections(self)
 	self.profiler.endConnections=self.profiler.startConnections

@@ -147,6 +147,8 @@
   .children { margin-left: 14px; border-left: 1px solid var(--border); }
 
   /* ---------- props ---------- */
+  #props table { table-layout: fixed; }
+  #props table td { word-break: break-word; overflow-wrap: anywhere; }
   #props table td:first-child { color: var(--muted); width: 120px; }
   .pill { border-radius: 3px; padding: 1px 6px; font-size: 11px; margin-left: 4px; }
   .pill.tag { background: #243b2e; color: var(--green); }
@@ -975,12 +977,12 @@ async function pollState() {
   try {
     App.state = await api("/api/state");
     const nextViews = arr(App.state.views);
+    if (App.activeView == null) App.activeView = App.state.view || (nextViews[0] || "server");
     if (App.views.length !== nextViews.length ||
         JSON.stringify(App.views) !== JSON.stringify(nextViews)) {
       App.views = nextViews;
       rebuildViewSel();
     }
-    if (App.activeView == null) App.activeView = App.state.view || (App.views[0] || "server");
     if (!App.treeLoaded && App.activeView) {
       App.treeLoaded = true;
       loadTree();
