@@ -518,6 +518,21 @@ local function scenarioContext(SimWorld: any, projectPath: string, parsed, sim: 
 	}
 end
 
+local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
+	return pcall(function()
+		local src = string.gsub(fs.readFile(scenarioPath), "^\239\187\191", "")
+		local chunk = luau.load(src, {
+			debugName = scenarioPath,
+			environment = { require = require },
+		})
+		local res = chunk(ctx)
+		if type(res) == "function" then
+			return res(ctx)
+		end
+		return res
+	end)
+end
+
 function commands.test(parsed): number
 	local projectPath, scenarioPath = parsed.positional[2], parsed.positional[3]
 	if not projectPath or not scenarioPath then
@@ -528,11 +543,7 @@ function commands.test(parsed): number
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed))
 	local ctx = scenarioContext(SimWorld, projectPath, parsed, sim)
 
-	local chunk = luau.load(fs.readFile(scenarioPath), {
-		debugName = scenarioPath,
-		environment = { require = require },
-	})
-	local ok, res = pcall(chunk, ctx)
+	local ok, res = runScenario(scenarioPath, ctx)
 	local scenarioOk = ok and res ~= false
 	local wall = os.clock() - started
 	local summary = summarize(sim, parsed)
@@ -577,11 +588,10 @@ function commands.capture(parsed): number
 
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
 	if parsed.opts.script then
-		local chunk = luau.load(fs.readFile(parsed.opts.script), {
-			debugName = parsed.opts.script,
-			environment = { require = require },
-		})
-		chunk(scenarioContext(SimWorld, projectPath, parsed, sim))
+		local okScript, errScript = runScenario(parsed.opts.script, scenarioContext(SimWorld, projectPath, parsed, sim))
+		if not okScript then
+			error(errScript, 0)
+		end
 	end
 
 	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d.jsonl", os.time())
@@ -1079,10 +1089,7 @@ function commands.gate(parsed): number
 	local scenarioResult = nil
 	if parsed.opts.scenario then
 		local scenarioPath = parsed.opts.scenario
-		local okRun, res = pcall(function()
-			local chunk = luau.load(fs.readFile(scenarioPath), { debugName = scenarioPath, environment = { require = require } })
-			return chunk(scenarioContext(SimWorld, projectPath, parsed, sim))
-		end)
+		local okRun, res = runScenario(scenarioPath, scenarioContext(SimWorld, projectPath, parsed, sim))
 		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 	end
 

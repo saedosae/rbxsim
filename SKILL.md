@@ -57,6 +57,17 @@ When a game calls a Roblox property, signal, or service method that `rbxsim` doe
    - Missing Service method/property -> `src/engine/Services.luau`
 2. Re-run `rbxsim selftest` and your game scenario after updating `rbxsim`.
 
+## Case-by-Case: When to Use `rbxsim` vs Studio / Blender
+
+| Situation | Use | Why |
+|---|---|---|
+| Queued threads waiting for a repo `src/` write lock | `rbxsim gate <proj> --overlay <staged> --analyze --strict-ui` | Tests staged `.luau` edits without modifying live `src/` or locking Studio (`--analyze-scope touched` ignores untouched baseline errors). |
+| HUD / Store / Mobile layout & safe-rail QA | `rbxsim gate --strict-ui --capture-dir _preview` or `rbxsim serve` | Audits `Desktop 1280x720`, `Compact 800x450`, `Phone 667x375` (`Mobile 844x390` in viewer) in seconds without Play Solo boot. |
+| Gameplay loops, economy, DataStore, remotes, 403 faults | `rbxsim test` / `gate --scenario` / `--fail-assets` | Deterministic Server + N Clients replication, `RemoteEvent`/`RemoteFunction`, `Humanoid`, `PivotTo`, `WeldConstraint`/`Motor6D`, raycasts, `desktop`/`touch`/`gamepad` input. |
+| Rapid mechanic prototyping & live config balancing | `rbxsim proto <dir> --template arena\|basic\|tycoon` + `serve` | 1s Rojo scaffold + instant `--watch` reload (syntax errors keep last working frame) + live `Tune` tab (`Copy as Luau`). |
+| Coarse 3D spawn, arena layout, camera framing | `rbxsim capture --overview` or `serve` FreeCam / 3D picking | Verifies world bounds, walls/spawns/camera rays, and per-pixel part properties without waiting on Studio. |
+| Uploaded meshes, `SurfaceAppearance`, lighting, VFX look, ragdolls | **Roblox Studio (`studioctl`) / Blender** | `rbxsim` uses a software 3D preview and does not evaluate `EditableMesh`, textures, Studio Lighting shaders, or native ragdoll feel. |
+
 ## When Studio (`studioctl`) Is Still Needed
 
 Use `rbxsim` first for fast parallel testing; reserve `studioctl` for final visual checks that depend on Roblox's native renderer (`EditableMesh`, `SurfaceAppearance`, uploaded asset appearance, Lighting post-processing, and native Roblox ragdoll physics).

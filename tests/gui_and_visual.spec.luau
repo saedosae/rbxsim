@@ -1603,4 +1603,31 @@ return function(t)
 			error(err, 0)
 		end
 	end)
+
+	t.test("scenario loader invokes returned functions and strips UTF-8 BOM", function()
+		local root = tempDir("scenwrap")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/shared/Placeholder.luau"] = "return {}",
+			["src/server/Scene.server.luau"] = SCENE,
+		})
+		local failScen = root .. "/fail.luau"
+		local passScen = root .. "/pass.luau"
+		fs.writeFile(failScen, "\239\187\191return function(ctx)\n  return false\nend\n")
+		fs.writeFile(passScen, "\239\187\191return function(ctx)\n  ctx.sim:evalServer(\"workspace:SetAttribute('Ran', true)\")\n  return ctx.sim:evalServer(\"return workspace:GetAttribute('Ran')\") == true\nend\n")
+		local ok, err = pcall(function()
+			local tFail = runCli({ "test", root, failScen })
+			t.eq(tFail.code, 1, "returned function returning false fails test")
+			local gFail = runCli({ "gate", root, "--scenario", failScen, "--seconds", "0.1" })
+			t.eq(gFail.code, 1, "returned function returning false fails gate")
+			local tPass = runCli({ "test", root, passScen })
+			t.eq(tPass.code, 0, "BOM + returned function executes and passes test: " .. tPass.stdout .. tPass.stderr)
+			local gPass = runCli({ "gate", root, "--scenario", passScen, "--seconds", "0.1" })
+			t.eq(gPass.code, 0, "BOM + returned function executes and passes gate: " .. gPass.stdout .. gPass.stderr)
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
 end
