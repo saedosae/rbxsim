@@ -17,10 +17,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +37,13 @@ NEAR = 0.1
 # --------------------------------------------------------------------------
 # Small math / colour helpers
 # --------------------------------------------------------------------------
+
+
+_RICH_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_richtext(text):
+    return html.unescape(_RICH_TAG_RE.sub("", text))
 
 
 def clamp(x, a=0.0, b=1.0):
@@ -350,6 +359,14 @@ class Renderer:
             return None
         return self._project_cs((cx, cy, depth))
 
+    def project_raw(self, p):
+        cx, cy, depth = self.camspace(p)
+        if depth < NEAR:
+            return None
+        nx = cx / (depth * self.tanHalfV * self.aspect)
+        ny = cy / (depth * self.tanHalfV)
+        return ((nx * 0.5 + 0.5) * self.width, (0.5 - ny * 0.5) * self.height, depth)
+
     def _project_cs(self, cs):
         cx, cy, depth = cs
         nx = cx / (depth * self.tanHalfV * self.aspect)
@@ -452,6 +469,7 @@ class Renderer:
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
         self.draw_parts()
         self._draw_opaque_edges()
+        self.on_top = []
         self.draw_fx()
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
             if kind == "poly":
@@ -462,6 +480,10 @@ class Renderer:
                 self._raster_beam(*payload)
             elif kind == "particles":
                 self._raster_particles(*payload)
+            elif kind == "surface":
+                self._raster_surface(*payload)
+        for _, payload in sorted(self.on_top, key=lambda t: -t[0]):
+            self._raster_surface(*payload)
         canvas = self.draw_sorted(Image.fromarray(self.rgba, "RGBA"), self.billboards)
         canvas = self.draw_gui(canvas)
         if not self.no_telemetry:
@@ -871,12 +893,99 @@ class Renderer:
 
     def draw_fx(self):
         fx = self.snap.get("fx") or {}
+        for sg in _as_list(fx.get("surfaceGuis")):
+            self.add_surface_gui(sg)
         for beam in _as_list(fx.get("beams")):
             self.add_beam(beam)
         for i, p in enumerate(_as_list(fx.get("particles"))):
             self.add_particles(p, i)
         for bb in _as_list(fx.get("billboards")):
             self.add_billboard(bb)
+
+    def add_surface_gui(self, sg):
+        """Textured world quad. Depth-sorted with transparent geometry unless alwaysOnTop."""
+        corners = [np.array(c, dtype=np.float64) for c in sg["corners"]]
+        tl, tr, _, bl = corners
+        on_top = bool(sg.get("alwaysOnTop"))
+        normal = np.cross(bl - tl, tr - tl)
+        if not on_top and float(np.dot(normal, tl - np.array(self.cpos))) >= 0:
+            return
+        pts = [self.project_raw(tuple(c)) for c in corners]
+        if any(p is None for p in pts):
+            return  # shortcut: a quad crossing the near plane is skipped, not clipped
+        cw, ch = [float(v) for v in sg.get("canvasSize", [800, 600])]
+        items = _as_list(sg.get("items"))
+        if cw <= 0 or ch <= 0 or not items:
+            return
+        k = min(1.0, 1024.0 / max(cw, ch))
+        tex = Image.new("RGBA", (max(1, int(round(cw * k))), max(1, int(round(ch * k)))), (0, 0, 0, 0))
+        for item in items:
+            g = dict(item)
+            g["rect"] = [v * k for v in item["rect"]]
+            if item.get("clip"):
+                g["clip"] = [v * k for v in item["clip"]]
+            for key in ("cornerRadius", "strokeThickness", "textSize"):
+                g[key] = float(item.get(key, 0)) * k
+            tex = self.draw_gui_item(tex, g)
+        z_off = float(sg.get("zOffset", 0.0))
+        avg_depth = sum(p[2] for p in pts) / 4.0
+        payload = (pts, np.array(tex), on_top)
+        if on_top:
+            self.on_top.append((avg_depth - z_off * 1e-3, payload))
+        else:
+            self.trans_faces.append((avg_depth - 1e-4 - z_off * 1e-3, "surface", payload))
+
+    def _raster_surface(self, pts, tex, on_top):
+        minx = max(0, int(math.floor(min(p[0] for p in pts))))
+        maxx = min(self.width - 1, int(math.ceil(max(p[0] for p in pts))))
+        miny = max(0, int(math.floor(min(p[1] for p in pts))))
+        maxy = min(self.height - 1, int(math.ceil(max(p[1] for p in pts))))
+        if minx > maxx or miny > maxy:
+            return
+        # Homography screen -> (u, v), with tl as origin so the denominator is 1 there.
+        ox, oy = pts[0][0], pts[0][1]
+        rows, rhs = [], []
+        for (sx, sy, _), (u, v) in zip(pts, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            x, y = sx - ox, sy - oy
+            rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+            rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+            rhs.extend([u, v])
+        try:
+            h = np.linalg.solve(np.array(rows, dtype=np.float64), np.array(rhs, dtype=np.float64))
+        except np.linalg.LinAlgError:
+            return  # edge-on
+        # 1/z is affine in screen space across a planar quad.
+        plane = np.linalg.lstsq(
+            np.array([[p[0] - ox, p[1] - oy, 1.0] for p in pts]),
+            np.array([1.0 / p[2] for p in pts]),
+            rcond=None,
+        )[0]
+        xs = self._xs[minx:maxx + 1][None, :] - ox
+        ys = self._ys[miny:maxy + 1][:, None] - oy
+        den = h[6] * xs + h[7] * ys + 1.0
+        safe = np.where(den > 1e-9, den, 1.0)
+        u = (h[0] * xs + h[1] * ys + h[2]) / safe
+        v = (h[3] * xs + h[4] * ys + h[5]) / safe
+        mask = (den > 1e-9) & (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
+        invz = (plane[0] * xs + plane[1] * ys + plane[2]).astype(np.float32)
+        subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        if not on_top:
+            mask &= invz * np.float32(1.001) >= subz
+        if not mask.any():
+            return
+        th, tw = tex.shape[:2]
+        texels = tex[
+            np.clip((v[mask] * th).astype(np.int64), 0, th - 1),
+            np.clip((u[mask] * tw).astype(np.int64), 0, tw - 1),
+        ]
+        a = texels[:, 3:4].astype(np.float32) / 255.0
+        rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
+        rgb[mask] = (rgb[mask] * (1.0 - a) + texels[:, :3] * a + 0.5).astype(np.uint8)
+        if not on_top:
+            # Opaque texels occupy depth so a transparent adornee face does not tint them.
+            solid = np.zeros_like(mask)
+            solid[mask] = texels[:, 3] == 255
+            subz[solid] = invz[solid] * np.float32(1.001)
 
     def add_beam(self, beam):
         a = tuple(float(x) for x in beam["from"])
@@ -1019,6 +1128,8 @@ class Renderer:
         st_w = float(g.get("strokeThickness", 0.0))
         st_a = int(round((1.0 - float(g.get("strokeTransparency", 0.0))) * 255.0))
         text = str(g.get("text", ""))
+        if text and bool(g.get("richText", False)):
+            text = strip_richtext(text)
         tcol = c255(g.get("textColor", [0, 0, 0]))
         t_a = int(round((1.0 - float(g.get("textTransparency", 0.0))) * 255.0))
         tsize = float(g.get("textSize", 14.0))
@@ -1027,7 +1138,7 @@ class Renderer:
         txalign = g.get("textXAlign", "Center")
         tyalign = g.get("textYAlign", "Center")
 
-        layer = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
+        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
 
         if bg_a > 0:
@@ -1073,15 +1184,16 @@ class Renderer:
         cx0, cy0, cw, ch = [float(v) for v in clip]
         x0 = max(0, int(round(cx0)))
         y0 = max(0, int(round(cy0)))
-        x1 = min(self.width, int(round(cx0 + cw)))
-        y1 = min(self.height, int(round(cy0 + ch)))
+        width, height = layer.size
+        x1 = min(width, int(round(cx0 + cw)))
+        y1 = min(height, int(round(cy0 + ch)))
         if x1 <= x0 or y1 <= y0:
             arr = np.array(layer)
             arr[:] = 0
             layer.paste(Image.fromarray(arr))
             return
         arr = np.array(layer)
-        mask = np.zeros((self.height, self.width), dtype=bool)
+        mask = np.zeros((height, width), dtype=bool)
         mask[y0:y1, x0:x1] = True
         arr[~mask] = 0
         layer.paste(Image.fromarray(arr))

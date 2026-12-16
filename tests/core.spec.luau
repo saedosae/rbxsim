@@ -62,6 +62,22 @@ return function(t)
 		t.ok(not Types.hasProperty("Part", "NotAProperty"))
 	end)
 
+	t.test("UI classes expose simulator runtime defaults", function()
+		t.eq(Types.defaultsFor("GuiService").ReducedMotionEnabled, false)
+		local input = Types.defaultsFor("UserInputService")
+		t.eq(input.OnScreenKeyboardSize, Vector2.zero)
+		t.eq(input.OnScreenKeyboardVisible, false)
+		local surface = Types.defaultsFor("SurfaceGui")
+		t.eq(surface.CanvasSize, Vector2.new(800, 600))
+		t.eq(surface.SizingMode, Enum.SurfaceGuiSizingMode.FixedSize)
+		t.eq(surface.PixelsPerStud, 50)
+		t.eq(surface.Enabled, true)
+		t.eq(surface.AlwaysOnTop, false)
+		t.eq(surface.Adornee, nil)
+		t.eq(surface.Face, Enum.NormalId.Front)
+		t.ok(Types.hasProperty("SurfaceGui", "Adornee"))
+	end)
+
 	-----------------------------------------------------------------------
 	-- Datatypes
 	-----------------------------------------------------------------------

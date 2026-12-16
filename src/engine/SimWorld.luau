@@ -12,6 +12,33 @@ local Loader=require("./ProjectLoader")
 local Replication=require("./Replication")
 local V,V2,E=D.Vector3,D.Vector2,r.Enum
 local World,Client={},{}
+local defaultPlayerModule=[[
+local controls = {
+	Enable = function() end,
+	Disable = function() end,
+	GetMoveVector = function() return Vector3.zero end,
+}
+local cameras = {
+	GetActiveCameraController = function() return nil end,
+}
+return {
+	GetControls = function() return controls end,
+	GetCameras = function() return cameras end,
+}
+]]
+local defaultCameraModule="return {}\n"
+local defaultCameraInputModule=[[
+return {
+	getRotation = function() return Vector2.zero end,
+}
+]]
+local defaultControlModule=[[
+return {
+	Enable = function() end,
+	Disable = function() end,
+	GetMoveVector = function() return Vector3.zero end,
+}
+]]
 World.__index,Client.__index=World,Client
 
 local function record(world,vm,scriptInst,level,message,trace)
@@ -52,7 +79,7 @@ local function tagMutation(ctx,kind,obj,key,value)
 end
 
 local function newVM(world,role,id)
-	local vm=setmetatable({world=world,id=id,role=role,globals={},shared={},cache={},loading={},started={},
+	local vm=setmetatable({world=world,id=id,role=role,inputMode="desktop",globals={},shared={},cache={},loading={},started={},
 		tweens=TweenEngine.new(world.scheduler),layout=GuiLayout.new()},Client)
 	local ctx={vmRole=role,vmId=id,vm=vm,world=world,profiler=world.profiler,scheduler=world.scheduler,
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
@@ -265,6 +292,24 @@ function World:addPlayer(name,userId)
 	player.Name,player.DisplayName,player.UserId=name,name,userId or self.nextId
 	for _,class in {"PlayerGui","PlayerScripts","Backpack"} do Instance.new(class,self.server.ctx).Parent=player end
 	cloneChildren(s.StarterPlayer.StarterPlayerScripts,player.PlayerScripts)
+	if not player.PlayerScripts:FindFirstChild("PlayerModule") then
+		local module=Instance.new("ModuleScript",self.server.ctx)
+		module.Name="PlayerModule"
+		module.Source=defaultPlayerModule
+		for childName,childSource in {CameraModule=defaultCameraModule,ControlModule=defaultControlModule} do
+			local sub=Instance.new("ModuleScript",self.server.ctx)
+			sub.Name=childName
+			sub.Source=childSource
+			if childName=="CameraModule" then
+				local camInput=Instance.new("ModuleScript",self.server.ctx)
+				camInput.Name="CameraInput"
+				camInput.Source=defaultCameraInputModule
+				camInput.Parent=sub
+			end
+			sub.Parent=module
+		end
+		module.Parent=player.PlayerScripts
+	end
 	cloneChildren(s.StarterPack,player.Backpack)
 	player.LoadCharacter=function() self:_spawn(player) end
 	player.LoadCharacterAsync=player.LoadCharacter
@@ -507,6 +552,19 @@ local function lookup(root,key,class)
 		if obj.Name==key or full==path or full:sub(-#path-1)=="."..path then return obj end
 	end
 	error(class.." not found: "..key,3)
+end
+
+function Client:setTextBox(key,text)
+	local box=lookup(self.playerGui,key,"TextBox")
+	assert(box.TextEditable~=false,"TextBox is not editable: "..box:GetFullName())
+	local rec=self.layout:getRecord(box,self.playerGui,self.viewport,self.guiInset)
+	assert(rec and rec.effectiveVisible,"Invisible TextBox: "..box:GetFullName())
+	self.ctx.focus=box
+	box.Focused:Fire()
+	box.Text=tostring(text)
+	self.ctx.focus=nil
+	box.FocusLost:Fire(true,nil)
+	return box
 end
 
 local function dispatch(client,kind,key,state,processed)
@@ -770,11 +828,52 @@ local function since(items,t)
 	for _,entry in items do if entry.t>=t then table.insert(out,entry) end end
 	return out
 end
+local layoutProperties={"AbsoluteSize","AbsolutePosition","AbsoluteContentSize"}
+
+local function measureLayoutListeners(root,previous,changed)
+	if not root then return end
+	local objects=root:_rawDescendants()
+	table.insert(objects,1,root)
+	for _,obj in objects do
+		for _,prop in layoutProperties do
+			local signal=obj.__propSignals[prop]
+			if not signal or signal:GetConnectionCount()==0 then continue end
+			local values=previous[obj]
+			local old=values and values[prop]
+			if not changed and old~=nil then continue end
+			local ok,value=pcall(function() return obj[prop] end)
+			if not ok or value==nil then continue end
+			if not values then
+				values={}
+				previous[obj]=values
+			end
+			values[prop]=value
+			if not changed or old==nil then continue end
+			if (type(value)=="number" and type(old)=="number" and math.abs(value-old)>1e-3)
+				or (D.typeof(value)=="Vector2" and D.typeof(old)=="Vector2" and (value-old).Magnitude>1e-3) then
+				table.insert(changed,signal)
+			end
+		end
+	end
+end
+
 function Client:setViewport(viewport)
 	local size=D.fromRoblox(viewport)
+	local previous={}
+	measureLayoutListeners(self.playerGui,previous)
 	self.ctx.viewport,self.viewport=size,size
 	self.workspace.CurrentCamera.ViewportSize=size
 	self.layout:invalidate()
+	for _=1,3 do
+		local changed={}
+		measureLayoutListeners(self.playerGui,previous,changed)
+		if #changed==0 then break end
+		for _,signal in changed do signal:Fire() end
+		-- Capture listeners created during dispatch before deferred callbacks can resize their objects.
+		measureLayoutListeners(self.playerGui,previous)
+		self.scheduler:flushDeferred()
+		self.layout:invalidate()
+	end
 end
 function World:setViewport(width,height)
 	local size=if D.typeof(width)=="Vector2" then D.fromRoblox(width) else V2.new(width,height)
@@ -813,12 +912,24 @@ function World:auditUI(index,opts)
 	opts=opts or {}
 	local c=assert(self:getClient(index),"No client")
 	local vp=D.fromRoblox(opts.viewport) or c.viewport
-	local issues=c.layout:audit(c.playerGui,vp,c.guiInset)
-	for _,row in c.layout:buildDrawList(c.playerGui,vp,c.guiInset) do
-		if row.interactive and row.rect[2]+row.rect[4]>vp.Y-(opts.safeMarginBottom or 8) then
-			table.insert(issues,{severity="warning",kind="safe_margin_bottom",path=row.path,rect=row.rect,message="Control extends into bottom safe margin"})
+	local function audit()
+		local issues=c.layout:audit(c.playerGui,vp,c.guiInset)
+		for _,row in c.layout:buildDrawList(c.playerGui,vp,c.guiInset) do
+			if row.interactive and row.rect[2]+row.rect[4]>vp.Y-(opts.safeMarginBottom or 8) then
+				table.insert(issues,{severity="warning",kind="safe_margin_bottom",path=row.path,rect=row.rect,message="Control extends into bottom safe margin"})
+			end
 		end
+		return issues
 	end
+	local prevViewport=c.viewport
+	if not opts.viewport or opts.responsive==false or (vp-prevViewport).Magnitude<=1e-3 then return audit() end
+	local ok,issues=pcall(function()
+		c:setViewport(vp)
+		return audit()
+	end)
+	local restored,restoreError=pcall(c.setViewport,c,prevViewport)
+	if not ok then error(issues,0) end
+	if not restored then error(restoreError,0) end
 	return issues
 end
 function World:assertNoErrors()

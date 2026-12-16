@@ -1,5 +1,8 @@
+local fs = require("@lune/fs")
 local Luau = require("@lune/luau")
+local serde = require("@lune/serde")
 local Datatypes = require("../core/Datatypes")
+local GuiLayout = require("./GuiLayout")
 
 local AgentTools = {}
 local Vector2 = Datatypes.Vector2
@@ -38,10 +41,95 @@ local clientCommands = {
 	keyUp = "keyUp",
 	gamepad = "pressGamepad",
 	mode = "setInputMode",
+	prompt = "triggerPrompt",
 }
 
 local function trim(value)
 	return value:match("^%s*(.-)%s*$")
+end
+
+local function splitActions(line)
+	local actions, parts = {}, {}
+	local start = 1
+	while true do
+		local separator = line:find(";", start, true)
+		if not separator then break end
+		local escapes = separator
+		while escapes > start and line:sub(escapes - 1, escapes - 1) == "\\" do
+			escapes -= 1
+		end
+		local count = separator - escapes
+		table.insert(parts, line:sub(start, escapes - 1) .. string.rep("\\", math.floor(count / 2)))
+		if count % 2 == 1 then
+			table.insert(parts, ";")
+		else
+			table.insert(actions, table.concat(parts))
+			table.clear(parts)
+		end
+		start = separator + 1
+	end
+	table.insert(parts, line:sub(start))
+	table.insert(actions, table.concat(parts))
+	return actions
+end
+
+local function viewportFromArg(arg)
+	local w, h = arg:match("^(%d+)[xX](%d+)$")
+	w, h = tonumber(w), tonumber(h)
+	assert(w and h and w > 0 and h > 0, "Expected a positive viewport WxH")
+	return Vector2.new(w, h)
+end
+
+local function findScreenGui(root, key)
+	local needle, matches = key:lower(), {}
+	for _, gui in root:_rawDescendants() do
+		if not gui:IsA("ScreenGui") then continue end
+		local path = gui:GetFullName()
+		if path == key or gui.Name == key then return gui end
+		if path:lower():find(needle, 1, true) then table.insert(matches, gui) end
+	end
+	if #matches > 1 then
+		error("Ambiguous ScreenGui '" .. key .. "' matched " .. #matches .. " ScreenGuis", 0)
+	end
+	return matches[1]
+end
+
+local function auditUI(sim, clientIdx, viewport)
+	local issues = sim:auditUI(clientIdx, { viewport = viewport })
+	return { total = #issues, issues = issues }
+end
+
+local function cameraVector(arg)
+	local x, y, z = arg:match("^([^,]+),([^,]+),([^,]+)$")
+	x, y, z = tonumber(x), tonumber(y), tonumber(z)
+	assert(x and y and z, "Expected camera coordinates x,y,z")
+	return Vector3.new(x, y, z)
+end
+
+local function setCamera(sim, arg, view)
+	if arg == "clear" then
+		return sim:clearCameraOverride()
+	elseif arg == "overview" then
+		local eye, target = require("../visual/Snapshot").computeOverviewCamera(sim, view)
+		return sim:setCamera(eye, target)
+	end
+	local pos, look, fov = arg:match("^([^:]+):([^:]+):([^:]+)$")
+	if not pos then pos, look = arg:match("^([^:]+):([^:]+)$") end
+	assert(pos and look, "Expected camera position:lookAt[:fov]")
+	local degrees = tonumber(fov)
+	assert(not fov or (degrees and degrees > 0 and degrees < 180), "Expected a camera FOV between 0 and 180 degrees")
+	return sim:setCamera(cameraVector(pos), cameraVector(look), degrees)
+end
+
+local function fireRemote(client, arg)
+	local remote, json = arg:match("^([^:]+):(.*)$")
+	if not remote then return client:fireRemote(arg) end
+	local ok, decoded = pcall(serde.decode, "json", json)
+	assert(ok, "Invalid JSON arguments for " .. remote .. ": " .. tostring(decoded))
+	if json:match("^%s*%[") then
+		return client:fireRemote(remote, table.unpack(decoded))
+	end
+	return client:fireRemote(remote, decoded)
 end
 
 local function runAction(sim, token, opts)
@@ -63,7 +151,16 @@ local function runAction(sim, token, opts)
 	elseif command == "assert" then
 		return checkAssertion(sim, sim, sim.evalServer, arg)
 	elseif command == "snap" then
-		return assert(opts.capture, "No capture callback supplied")(sim, arg)
+		local capture = assert(opts.capture, "No capture callback supplied")
+		local parent = arg:match("^(.*[/\\])[^/\\]+$")
+		if parent and not fs.isDir(parent) then fs.writeDir(parent) end
+		local result = capture(sim, arg, { view = opts.view, noTelemetry = opts.noTelemetry })
+		if type(result) == "table" and result.ok == false then
+			error("Capture failed: " .. tostring(result.stderr or arg), 0)
+		end
+		return result
+	elseif command == "camera" then
+		return setCamera(sim, arg, opts.view)
 	end
 
 	local client = sim.clients[opts.clientIdx or 1]
@@ -89,10 +186,24 @@ local function runAction(sim, token, opts)
 		return client:tapScreen(x, y)
 	elseif command == "viewport" then
 		assert(client, "Client not found")
-		local w, h = arg:match("^(%d+)[xX](%d+)$")
-		w, h = tonumber(w), tonumber(h)
-		assert(w and h and w > 0 and h > 0, "Expected a positive viewport WxH")
-		return client:setViewport(Vector2.new(w, h))
+		return client:setViewport(viewportFromArg(arg))
+	elseif command == "hideGui" or command == "showGui" then
+		assert(client, "Client not found")
+		assert(arg ~= "", "Expected a ScreenGui name or path")
+		local gui = assert(findScreenGui(client.playerGui, arg), "ScreenGui not found: " .. arg)
+		gui.Enabled = command == "showGui"
+		return gui.Enabled
+	elseif command == "setText" then
+		assert(client, "Client not found")
+		local guiPath, value = arg:match("^([^=]+)=(.*)$")
+		assert(guiPath, "Expected setText:<guiPath>=<value>")
+		return client:setTextBox(trim(guiPath), value)
+	elseif command == "audit" then
+		assert(client, "Client not found")
+		return auditUI(sim, opts.clientIdx or 1, if arg == "" then opts.viewport else viewportFromArg(arg))
+	elseif command == "fireRemote" then
+		assert(client, "Client not found")
+		return fireRemote(client, arg)
 	elseif command == "eval" then
 		assert(client, "Client not found")
 		return evaluate(sim, client, client.eval, arg)
@@ -145,7 +256,7 @@ function AgentTools.runActions(sim, actions, opts)
 	opts = opts or {}
 	local log = {}
 	for _, line in if type(actions) == "string" then { actions } else actions do
-		for part in line:gmatch("[^;]+") do
+		for _, part in splitActions(line) do
 			local token = trim(part)
 			if token == "" then continue end
 			local step = #log + 1
@@ -215,6 +326,62 @@ local function inspectGui(client, opts)
 	return gui
 end
 
+local function inspectScreenGuis(client, viewport)
+	local screens = {}
+	if not client then return screens end
+	local layout = client.layout:computeAll(client.playerGui, Datatypes.fromRoblox(viewport) or client.viewport, client.guiInset)
+	local visibleCounts = {}
+	for _, row in layout.order do
+		if row.effectiveVisible then
+			visibleCounts[row.screenGui] = (visibleCounts[row.screenGui] or 0) + 1
+		end
+	end
+	for _, gui in client.playerGui:_rawDescendants() do
+		if gui:IsA("ScreenGui") then
+			table.insert(screens, {
+				name = gui.Name, path = gui:GetFullName(), enabled = gui.Enabled, displayOrder = gui.DisplayOrder,
+				ignoreGuiInset = gui.IgnoreGuiInset, visibleCount = visibleCounts[gui] or 0,
+			})
+		end
+	end
+	table.sort(screens, function(a, b)
+		if a.displayOrder ~= b.displayOrder then return a.displayOrder < b.displayOrder end
+		if a.name ~= b.name then return a.name < b.name end
+		return a.path < b.path
+	end)
+	return screens
+end
+
+local surfaceLayout = GuiLayout.new()
+
+local function inspectSurfaceGuis(workspace, client)
+	local surfaces = {}
+	local function collect(root, useParent)
+		for _, gui in root:_rawDescendants() do
+			if not gui:IsA("SurfaceGui") or not gui.Enabled then continue end
+			local adornee = gui.Adornee or (useParent and gui.Parent)
+			if not (adornee and adornee:IsA("BasePart")) then
+				if not useParent then continue end
+				adornee = nil
+			end
+			local canvas, texts = gui.CanvasSize, {}
+			for _, row in surfaceLayout:buildSurfaceDrawList(gui) do
+				if (row.className == "TextLabel" or row.className == "TextButton") and row.text ~= "" then
+					table.insert(texts, row.text)
+				end
+			end
+			table.insert(surfaces, {
+				path = gui:GetFullName(), enabled = gui.Enabled, face = gui.Face.Name,
+				adornee = adornee and adornee:GetFullName(), canvasSize = { canvas.X, canvas.Y }, texts = texts,
+			})
+		end
+	end
+	collect(workspace, true)
+	if client then collect(client.playerGui, false) end
+	table.sort(surfaces, function(a, b) return a.path < b.path end)
+	return surfaces
+end
+
 local function absolute(v)
 	return Vector3.new(math.abs(v.X), math.abs(v.Y), math.abs(v.Z))
 end
@@ -276,20 +443,32 @@ end
 
 function AgentTools.inspect(sim, opts)
 	opts = opts or {}
+	local clientIdx = opts.clientIdx or 1
+	local client = sim.clients[clientIdx]
+	local uiAudit = if opts.audit == true and client then auditUI(sim, clientIdx, opts.viewport) else nil
 	local errors, assets = sim:getErrors(), sim:getAssetLog()
-	local failed = {}
+	local failed, waits = {}, {}
 	for _, entry in assets do
 		if entry.ok == false then table.insert(failed, entry) end
+	end
+	for _, w in sim:getHangingWaits() do
+		table.insert(waits, {
+			parent = tostring(w.parent or ""), name = tostring(w.childName or w.name or ""),
+			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil,
+		})
 	end
 	return sanitize({
 		project = sim.projectName,
 		clock = sim.scheduler.now,
 		players = inspectPlayers(sim),
-		gui = inspectGui(sim.clients[opts.clientIdx or 1], opts),
+		gui = inspectGui(client, opts),
+		screenGuis = inspectScreenGuis(client, opts.viewport),
+		surfaceGuis = inspectSurfaceGuis(sim.server.workspace, client),
+		uiAudit = uiAudit,
 		workspace = inspectWorkspace(sim.server.workspace, opts.maxModels or 60),
 		remotes = inspectRemotes(sim),
 		diagnostics = {
-			errorCount = #errors, errors = errors, hangingWaits = sim:getHangingWaits(),
+			errorCount = #errors, errors = errors, hangingWaits = waits,
 			assetCalls = #assets, assetFailedCount = #failed, assetFailed = failed,
 			latencyMs = math.round((sim.replication.latency or 0) * 1000),
 		},

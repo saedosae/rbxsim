@@ -16,6 +16,7 @@ local serde = require("@lune/serde")
 local roblox = require("@lune/roblox")
 local Datatypes = require("../core/Datatypes")
 local Types = require("../core/Types")
+local GuiLayout = require("../engine/GuiLayout")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
@@ -34,6 +35,8 @@ local partClassCache: { [string]: boolean } = {}
 local modelClassCache: { [string]: boolean } = {}
 local textGuiClassCache: { [string]: boolean } = {}
 local guiObjectClassCache: { [string]: boolean } = {}
+local surfaceGuiClassCache: { [string]: boolean } = {}
+local surfaceLayout = GuiLayout.new() -- buildSurfaceDrawList is stateless
 
 local function cachedIsA(cache: { [string]: boolean }, className: string, target: string): boolean
 	local v = cache[className]
@@ -562,6 +565,82 @@ local function collectFx(descendants: { any }): any
 	return { beams = beams, particles = particles, billboards = billboards }
 end
 
+-- World corners {tl, tr, br, bl} as seen from outside the face: (tr-tl) x (bl-tl) == -normal.
+local function faceCorners(cf: any, size: any, face: string): { any }
+	local r, u, l = cf.RightVector, cf.UpVector, cf.LookVector
+	local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+	local n, right, down -- outward offset, canvas +U half-extent, canvas +V half-extent
+	if face == "Back" then
+		n, right, down = l * -hz, r * hx, u * -hy
+	elseif face == "Right" then
+		n, right, down = r * hx, l * hz, u * -hy
+	elseif face == "Left" then
+		n, right, down = r * -hx, l * -hz, u * -hy
+	elseif face == "Top" then
+		n, right, down = u * hy, r * hx, l * -hz
+	elseif face == "Bottom" then
+		n, right, down = u * -hy, r * hx, l * hz
+	else -- Front
+		n, right, down = l * hz, r * -hx, u * -hy
+	end
+	local c = cf.Position + n
+	return { c - right - down, c + right - down, c + right + down, c - right + down }
+end
+
+local function surfaceCanvasSize(inst: any, size: any, face: string): any
+	local mode = enumName(field(inst, "SizingMode"), "FixedSize")
+	if mode == "PixelsPerStud" then
+		local pps = math.max(1, num(field(inst, "PixelsPerStud"), 50))
+		local sw, sh
+		if face == "Right" or face == "Left" then
+			sw, sh = size.Z, size.Y
+		elseif face == "Top" or face == "Bottom" then
+			sw, sh = size.X, size.Z
+		else
+			sw, sh = size.X, size.Y
+		end
+		return Vector2.new(math.max(1, math.round(sw * pps)), math.max(1, math.round(sh * pps)))
+	end
+	return field(inst, "CanvasSize") or Vector2.new(800, 600)
+end
+
+local function collectSurfaceGuis(ws: any, wsDescendants: { any }, playerGui: any): { any }
+	local out, seen = {}, {}
+	if ws == nil then
+		return out
+	end
+	for _, list in { wsDescendants, rawDescendants(playerGui) } do
+		for _, inst in list do
+			if seen[inst] or not fastIsA(inst, surfaceGuiClassCache, "SurfaceGui") then
+				continue
+			end
+			seen[inst] = true
+			if field(inst, "Enabled") == false then
+				continue
+			end
+			local adornee = field(inst, "Adornee") or rawget(inst, "__parent") or field(inst, "Parent")
+			if not (adornee and fastIsA(adornee, basePartClassCache, "BasePart") and callMethod(adornee, "IsDescendantOf", ws)) then
+				continue
+			end
+			local face = enumName(field(inst, "Face"), "Front")
+			local canvas = surfaceCanvasSize(inst, adornee.Size, face)
+			local corners = faceCorners(adornee.CFrame, adornee.Size, face)
+			table.insert(out, {
+				id = simId(inst),
+				path = fullPath(inst),
+				adorneePath = fullPath(adornee),
+				face = face,
+				canvasSize = { canvas.X, canvas.Y },
+				alwaysOnTop = field(inst, "AlwaysOnTop") == true,
+				zOffset = num(field(inst, "ZOffset"), 0),
+				corners = { arr3(corners[1]), arr3(corners[2]), arr3(corners[3]), arr3(corners[4]) },
+				items = surfaceLayout:buildSurfaceDrawList(inst, canvas),
+			})
+		end
+	end
+	return out
+end
+
 local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 	highlights = highlights or buildHighlightMap(wsDescendants)
 	local hasHighlights = next(highlights) ~= nil
@@ -702,6 +781,8 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	end
 	local simTime = scheduler and field(scheduler, "now") or 0
 	local frame = scheduler and field(scheduler, "frame") or 0
+	local fx = collectFx(wsDescendants)
+	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, if kind == "client" and vm then playerGuiOf(vm) else nil)
 	return {
 		version = 1,
 		meta = {
@@ -718,7 +799,7 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 		camera = camera,
 		lighting = lightingInfo(vm),
 		parts = if encoded then partChunks(ws,wsDescendants) else collectParts(wsDescendants),
-		fx = collectFx(wsDescendants),
+		fx = fx,
 		gui = gui,
 		diagnostics = Snapshot.diagnostics(sim),
 	}

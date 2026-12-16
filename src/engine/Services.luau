@@ -5,7 +5,9 @@ local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,r.Enum
 local Services={}
-local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext"
+local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService"
+local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
+	Return="\n",Tab="\t",Unknown=""}
 
 local function create(ctx,class,parent,name)
 	local obj=Instance.new(class,ctx)
@@ -21,6 +23,12 @@ local function copy(t)
 	local out={}
 	for k,v in t do out[k]=copy(v) end
 	return out
+end
+local function regionSize(region)
+	if type(region)=="table" or D.typeof(region)=="Region3" then
+		local size=region.Size
+		if D.typeof(size)=="Vector3" then return size end
+	end
 end
 local function pages(items,size)
 	local first=1
@@ -315,6 +323,7 @@ local function platform(s,ctx,w)
 	function market:UserOwnsGamePassAsync(uid,id) return w.passes[uid..":"..id]==true end
 	function market:PlayerOwnsAsset() return false end
 	function market:GetProductInfo(id) return {AssetId=id,ProductId=id,Name="Product "..id,PriceInRobux=0} end
+	market.GetProductInfoAsync=market.GetProductInfo
 	function market:PromptGamePassPurchase(player,id) self.PromptGamePassPurchaseFinished:Fire(player,id,self:UserOwnsGamePassAsync(player.UserId,id)) end
 	function market:PromptProductPurchase(player,id) self.PromptProductPurchaseFinished:Fire(player.UserId,id,false) end
 	function market:simulateReceipt(player,id)
@@ -328,6 +337,43 @@ local function platform(s,ctx,w)
 	function s.TeleportService:GetLocalPlayerTeleportData() return copy(w.teleportData) end
 	function s.TeleportService:Teleport(place,player,data) w.lastTeleport={placeId=place,players={player},data=data} end
 	function s.TeleportService:TeleportAsync(place,players,options) w.lastTeleport={placeId=place,players=players,options=options} return {} end
+	events(s.TeleportService,"TeleportInitFailed")
+	function s.TeleportService:ReserveServer(placeId)
+		w.reservedServers=(w.reservedServers or 0)+1
+		local suffix=tostring(placeId).."-"..w.reservedServers
+		return "rbxsim-access-"..suffix,"rbxsim-private-"..suffix
+	end
+	events(s.AvatarEditorService,"PromptSetFavoriteCompleted")
+	function s.AvatarEditorService:PromptSetFavorite(_assetId,_assetType,_isFavorite)
+		self.PromptSetFavoriteCompleted:Fire(E.AvatarPromptResult.Success)
+	end
+	function s.MessagingService:SubscribeAsync(topic,callback)
+		assert(type(callback)=="function","MessagingService callback must be a function")
+		w.messagingTopics=w.messagingTopics or {}
+		local subscriptions=w.messagingTopics[topic] or {}
+		w.messagingTopics[topic]=subscriptions
+		local subscription={fn=callback,active=true,scheduler=ctx.scheduler}
+		table.insert(subscriptions,subscription)
+		local connection={Connected=true}
+		function connection:Disconnect()
+			if not subscription.active then return end
+			subscription.active=false
+			self.Connected=false
+			table.remove(subscriptions,table.find(subscriptions,subscription))
+			if #subscriptions==0 then w.messagingTopics[topic]=nil end
+		end
+		return connection
+	end
+	function s.MessagingService:PublishAsync(topic,message)
+		local subscriptions=w.messagingTopics and w.messagingTopics[topic]
+		if not subscriptions then return end
+		local data,sent=copy(message),w.scheduler.now
+		for _,subscription in table.clone(subscriptions) do
+			if subscription.active then
+				subscription.scheduler:spawn(subscription.fn,{Data=copy(data),Sent=sent})
+			end
+		end
+	end
 	function s.GroupService:GetGroupsAsync() return {} end
 	function s.GroupService:GetGroupInfoAsync(id) return {Id=id,Name="Group "..id,Roles={}} end
 	function s.PolicyService:GetPolicyInfoForPlayerAsync() return {ArePaidRandomItemsRestricted=false,AllowedExternalLinkReferences={}} end
@@ -398,9 +444,33 @@ function Services.build(ctx)
 	function terrain:SetMaterialColor(mat,col) matColors[tostring(mat)]=col end
 	function terrain:FillBlock() end
 	function terrain:FillBall() end
+	function terrain:FillCylinder(_cframe,_height,_radius,_material) end
+	function terrain:FillWedge(_cframe,_size,_material) end
 	function terrain:FillRegion() end
 	function terrain:ReplaceMaterial() end
 	function terrain:Clear() end
+	function terrain:ReadVoxels(region,resolution)
+		local size=regionSize(region) or V.zero
+		local res=math.max(0.01,resolution or 4)
+		local nx=math.clamp(math.floor(size.X/res+0.5),1,64)
+		local ny=math.clamp(math.floor(size.Y/res+0.5),1,64)
+		local nz=math.clamp(math.floor(size.Z/res+0.5),1,64)
+		local dimensions=V.new(nx,ny,nz)
+		local materials,occupancy={Size=dimensions},{Size=dimensions}
+		for x=1,nx do
+			materials[x],occupancy[x]={},{}
+			for y=1,ny do
+				materials[x][y]=table.create(nz,E.Material.Air)
+				occupancy[x][y]=table.create(nz,0)
+			end
+		end
+		return materials,occupancy
+	end
+	function terrain:WriteVoxels(region,resolution,materials,occupancy)
+		if not regionSize(region) or type(resolution)~="number" or not (resolution>0) then return end
+		if type(materials)~="table" or type(occupancy)~="table" then return end
+		-- The simulator currently has no terrain voxel storage.
+	end
 	create(ctx,"StarterPlayerScripts",s.StarterPlayer)
 	create(ctx,"StarterCharacterScripts",s.StarterPlayer)
 	local light=s.Lighting
@@ -411,6 +481,16 @@ function Services.build(ctx)
 	light.EnvironmentDiffuseScale,light.EnvironmentSpecularScale=0,0
 	light.ColorShift_Top,light.ColorShift_Bottom=r.Color3.new(0,0,0),r.Color3.new(0,0,0)
 	light.ShadowSoftness,light.GlobalShadows=0.2,true
+	function light:GetSunDirection()
+		local t=(self.ClockTime or 14)%24
+		local elev=math.sin((t-6)/12*math.pi)*(math.pi/2)
+		local az=-0.6
+		local ce=math.cos(elev)
+		return V.new(math.cos(az)*ce,math.sin(elev),math.sin(az)*ce).Unit
+	end
+	function light:GetMoonDirection() return -self:GetSunDirection() end
+	function light:GetMinutesAfterMidnight() return ((self.ClockTime or 14)%24)*60 end
+	function light:SetMinutesAfterMidnight(mins) self.ClockTime=((tonumber(mins) or 0)/60)%24 end
 	s.SoundService.RespectFilteringEnabled=true
 	function s.SoundService:PlayLocalSound(sound) sound:Play() end
 	local run=s.RunService
@@ -432,6 +512,7 @@ function Services.build(ctx)
 	end
 	function players:GetPlayerByUserId(uid) for _,p in self:GetPlayers() do if p.UserId==uid then return p end end end
 	function players:GetPlayerFromCharacter(model) for _,p in self:GetPlayers() do if p.Character==model then return p end end end
+	function players:GetUserThumbnailAsync(_uid,_thumbType,_thumbSize) return "",true end
 	function players:CreateHumanoidModelFromDescription() return Services.character(ctx) end
 	players.CreateHumanoidModelFromDescriptionAsync=players.CreateHumanoidModelFromDescription
 	local cs=s.CollectionService
@@ -467,6 +548,12 @@ function Services.build(ctx)
 	input.MouseBehavior=E.MouseBehavior.Default
 	input.MouseIconEnabled=true
 	input.MouseDeltaSensitivity=1
+	input.OnScreenKeyboardSize,input.OnScreenKeyboardVisible=V2.zero,false
+	function input:GetStringForKeyCode(kc)
+		local name=kc and kc.Name or ""
+		return keyStrings[name] or name
+	end
+	function input:GetImageForKeyCode(_kc) return "" end
 	function input:GetMouseLocation() return ctx.mouse end
 	function input:GetMouseDelta() return V2.zero end
 	function input:GetKeysPressed()
@@ -497,8 +584,10 @@ function Services.build(ctx)
 	s.GuiService.AutoSelectGuiEnabled=true
 	s.GuiService.CoreGuiNavigationEnabled=true
 	s.GuiService.GuiNavigationEnabled=true
+	s.GuiService.ReducedMotionEnabled=false
 	s.GuiService:_rawSet("SelectedObject",nil,true)
 	function s.GuiService:GetGuiInset() return ctx.guiInset,V2.zero end
+	function s.GuiService:IsTenFootInterface() return ctx.inputMode=="gamepad" end
 	local starterGui=s.StarterGui
 	local coreEnabled={}
 	local coreValues={}

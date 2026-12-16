@@ -2,15 +2,17 @@
 local fs = require("@lune/fs")
 local process = require("@lune/process")
 local roblox = require("@lune/roblox")
+local serde = require("@lune/serde")
 
 local Datatypes = require("../src/core/Datatypes")
 local Instance = require("../src/core/Instance")
 local Physics = require("../src/engine/Physics")
+local Loader = require("../src/engine/ProjectLoader")
 local Scheduler = require("../src/core/Scheduler")
 local SimWorld = require("../src/engine/SimWorld")
 local TweenEngine = require("../src/engine/TweenEngine")
 
-local Vector3, Color3 = Datatypes.Vector3, roblox.Color3
+local Vector2, Vector3, Color3 = Datatypes.Vector2, Datatypes.Vector3, roblox.Color3
 local CFrame = Datatypes.CFrame
 local Enum = Datatypes.Enum
 
@@ -89,6 +91,7 @@ local ALL_SERVICES = {
 	"TextService", "DataStoreService", "MemoryStoreService", "MarketplaceService", "TeleportService",
 	"AssetService", "InsertService", "ContentProvider", "GroupService", "PolicyService", "BadgeService",
 	"AnalyticsService", "UserService", "Stats", "ScriptContext",
+	"AvatarEditorService", "MessagingService",
 }
 
 return function(t)
@@ -470,6 +473,63 @@ return function(t)
 		end, "Missing project")
 	end)
 
+	t.test("ProjectLoader resolves dot paths and overlays from the working directory", function()
+		t.eq(Loader.normalize("."), ".")
+		t.eq(Loader.normalize("foo/.."), ".")
+		t.eq(Loader.normalize("/"), "/")
+		t.eq(Loader.normalize("C:\\"), "C:/")
+		local specPath = Loader.normalize(debug.info(1, "s"))
+		if not specPath:match("^/") and not specPath:match("^%a:/") then
+			specPath = Loader.normalize(process.cwd .. "/" .. specPath)
+		end
+		local sourceDir = assert(specPath:match("^(.*)/tests/[^/]+$"), specPath) .. "/src"
+		withProject({
+			[".luaurc"] = serde.encode("json", { aliases = { src = sourceDir } }),
+			["project/default.project.json"] = ROJO_PROJECT,
+			["project/src/server/Main.server.luau"] = 'workspace:SetAttribute("Marker", "base")',
+			["project/src/shared/Placeholder.luau"] = "return {}",
+			["project/nested/.keep"] = "",
+			["project/traversal.project.json"] = [[{"tree":{"$className":"DataModel","Shared":{"$path":"../outside.luau"}}}]],
+			["project/case.project.json"] = ROJO_PROJECT:gsub("src/server", "SRC/server"),
+			["outside.luau"] = "return true",
+			["overlay/src/server/Main.server.luau"] = 'workspace:SetAttribute("Marker", "overlay")',
+			["overlay/nested/.keep"] = "",
+			["flat/server/Main.server.luau"] = 'workspace:SetAttribute("Marker", "flat")',
+			["probe.luau"] = [[
+local process = require("@lune/process")
+local World = require("@src/engine/SimWorld")
+local function check(path, overlays, expected)
+	local world = World.boot(path, { players = 0, overlays = overlays })
+	assert(world.server.workspace:GetAttribute("Marker") == expected)
+	world:assertNoErrors()
+	world:destroy()
+end
+local location = process.args[1]
+if location == "project/nested" then
+	check("..", { "../../overlay" }, "overlay")
+elseif location == "overlay" then
+	check("../project", { "." }, "overlay")
+elseif location == "overlay/nested" then
+	check("../../project", { ".." }, "overlay")
+else
+	check(".", nil, "base")
+	check("./default.project.json", { "../overlay" }, "overlay")
+	if process.os == "windows" then
+		check("./case.project.json", { "../flat" }, "flat")
+	end
+	local ok, err = pcall(World.boot, "./traversal.project.json", { players = 0, overlays = { "../overlay" } })
+	assert(not ok and tostring(err):find("Path escapes project root:", 1, true), tostring(err))
+end
+]],
+		}, function(root)
+			for _, name in { "project", "project/nested", "overlay", "overlay/nested" } do
+				local result = process.exec("lune", { "run", root .. "/probe.luau", name },
+					{ cwd = root .. "/" .. name })
+				t.eq(result.code, 0, result.stderr)
+			end
+		end)
+	end)
+
 	-----------------------------------------------------------------------
 	-- Services
 	-----------------------------------------------------------------------
@@ -485,7 +545,7 @@ return function(t)
 		end
 	end
 
-	t.test("All 34 supported services resolve on server and client", function()
+	t.test("Supported services resolve on server and client", function()
 		local sim, cleanup = bootEmpty({ players = 1 })
 		local ok, err = pcall(function()
 			t.ok(#ALL_SERVICES >= 31)
@@ -503,6 +563,253 @@ return function(t)
 		if not ok then
 			error(err, 0)
 		end
+	end)
+
+	t.test("Terrain supplies bounded empty voxel grids for regions", function()
+		local sim, cleanup = bootEmpty()
+		local terrain = sim.server.workspace.Terrain
+		local region = Datatypes.Region3.new(Vector3.zero, Vector3.new(10, 4, 8))
+		terrain:FillCylinder(CFrame.identity, 8, 2, Enum.Material.Grass)
+		terrain:FillWedge(CFrame.identity, Vector3.one, Enum.Material.Grass)
+		local materials, occupancy = terrain:ReadVoxels(region, 4)
+		t.vec(materials.Size, 3, 1, 2)
+		t.eq(occupancy.Size, materials.Size)
+		for x = 1, 3 do
+			for z = 1, 2 do
+				t.eq(materials[x][1][z], Enum.Material.Air)
+				t.eq(occupancy[x][1][z], 0)
+			end
+		end
+		terrain:WriteVoxels(region, 4, materials, occupancy)
+		terrain:WriteVoxels(nil, 0, false, nil)
+		local clamped = terrain:ReadVoxels({ Size = Vector3.new(1000, 0, 0.02) }, 0)
+		t.vec(clamped.Size, 64, 1, 2)
+		t.eq(clamped[64][1][2], Enum.Material.Air)
+		local defaults = terrain:ReadVoxels({ Size = Vector3.new(4, 8, 12) })
+		t.vec(defaults.Size, 1, 2, 3)
+		cleanup()
+	end)
+
+	t.test("Lighting follows the virtual time of day", function()
+		local sim, cleanup = bootEmpty()
+		local light = sim.server.services.Lighting
+		t.eq(light:GetMinutesAfterMidnight(), 840)
+		light:SetMinutesAfterMidnight(30 * 60)
+		t.eq(light.ClockTime, 6)
+		t.vec(light:GetSunDirection(), math.cos(-0.6), 0, math.sin(-0.6))
+		t.eq(light:GetMoonDirection(), -light:GetSunDirection())
+		light:SetMinutesAfterMidnight("720")
+		t.vec(light:GetSunDirection(), 0, 1, 0)
+		light:SetMinutesAfterMidnight(-360)
+		t.eq(light:GetMinutesAfterMidnight(), 1080)
+		light:SetMinutesAfterMidnight("invalid")
+		t.eq(light.ClockTime, 0)
+		t.vec(light:GetSunDirection(), 0, -1, 0)
+		cleanup()
+	end)
+
+	t.test("Input, avatar, marketplace, players and teleport API stubs", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local client = sim:getClient(1)
+		local services = client.services
+		local input = services.UserInputService
+		t.eq(input.OnScreenKeyboardSize, Vector2.zero)
+		t.eq(input.OnScreenKeyboardVisible, false)
+		t.eq(services.GuiService.ReducedMotionEnabled, false)
+		t.eq(services.GuiService:IsTenFootInterface(), false)
+		client:setInputMode("gamepad")
+		t.eq(services.GuiService:IsTenFootInterface(), true)
+		client:setInputMode("touch")
+		t.eq(services.GuiService:IsTenFootInterface(), false)
+		for i, name in { "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine" } do
+			t.eq(input:GetStringForKeyCode(Enum.KeyCode[name]), tostring(i - 1))
+		end
+		for name, expected in { Space = " ", A = "A", Z = "Z", Return = "\n", Tab = "\t", LeftShift = "LeftShift", Unknown = "" } do
+			t.eq(input:GetStringForKeyCode(Enum.KeyCode[name]), expected)
+		end
+		t.eq(input:GetStringForKeyCode(nil), "")
+		t.eq(input:GetImageForKeyCode(Enum.KeyCode.ButtonA), "")
+		t.eq(services.MarketplaceService:GetProductInfoAsync(123), services.MarketplaceService:GetProductInfo(123))
+		local thumbnail, ready = services.Players:GetUserThumbnailAsync(1, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
+		t.eq(thumbnail, "")
+		t.eq(ready, true)
+		local avatar = services.AvatarEditorService
+		local status
+		avatar.PromptSetFavoriteCompleted:Once(function(result) status = result end)
+		avatar:PromptSetFavorite(123, Enum.AvatarItemType.Asset, true)
+		t.eq(status, Enum.AvatarPromptResult.Success)
+		t.ok(services.TeleportService.TeleportInitFailed.Connect)
+		local code, id = sim.server.services.TeleportService:ReserveServer(25)
+		local nextCode, nextId = services.TeleportService:ReserveServer(25)
+		t.ok(code ~= "" and id ~= "" and code ~= id)
+		t.ok(code ~= nextCode and id ~= nextId)
+		local other, cleanupOther = bootEmpty()
+		t.eq(table.pack(other.server.services.TeleportService:ReserveServer(25)), table.pack(code, id))
+		sim:assertNoErrors()
+		cleanupOther()
+		cleanup()
+	end)
+
+	t.test("MessagingService shares topics across VMs and isolates payloads", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local server = sim.server.services.MessagingService
+		local client = sim:getClient(1).services.MessagingService
+		local received, clientReceived, calls
+		calls = 0
+		server:SubscribeAsync("news", function(message)
+			calls += 1
+			received = message
+			message.Data.nested.value = 2
+		end)
+		local connection = client:SubscribeAsync("news", function(message) clientReceived = message end)
+		client:SubscribeAsync("other", function() error("wrong topic") end)
+		sim:step(0.25)
+		local payload = { nested = { value = 1 } }
+		client:PublishAsync("news", payload)
+		t.eq(payload.nested.value, 1)
+		t.eq(received.Data.nested.value, 2)
+		t.eq(clientReceived.Data.nested.value, 1)
+		t.eq(clientReceived.Sent, sim.scheduler.now)
+		clientReceived = nil
+		connection:Disconnect()
+		connection:Disconnect()
+		t.eq(connection.Connected, false)
+		server:PublishAsync("news", payload)
+		t.eq(calls, 2)
+		t.eq(clientReceived, nil)
+		sim:assertNoErrors()
+		cleanup()
+	end)
+
+	t.test("PlayerModule supplies controls and cameras and preserves a custom module", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local result = sim:getClient(1):eval([[
+local pm = game.Players.LocalPlayer.PlayerScripts:WaitForChild("PlayerModule")
+local module = require(pm)
+local controls = module:GetControls()
+controls:Enable()
+controls:Disable()
+local camMod = pm:FindFirstChild("CameraModule")
+local camIn = camMod and camMod:FindFirstChild("CameraInput")
+local ctrlMod = pm:FindFirstChild("ControlModule")
+return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "function"
+	and ctrlMod ~= nil and type(require(ctrlMod).GetMoveVector) == "function"
+	and controls:GetMoveVector() == Vector3.zero and module:GetCameras():GetActiveCameraController() == nil
+]])
+		t.eq(result, true)
+		local custom = Instance.new("ModuleScript", sim.server.ctx)
+		custom.Name = "PlayerModule"
+		custom.Source = "return { custom = true }"
+		custom.Parent = sim.server.services.StarterPlayer.StarterPlayerScripts
+		local client = sim:addPlayer("WithCustomModule")
+		t.eq(client:eval("return require(game.Players.LocalPlayer.PlayerScripts.PlayerModule).custom"), true)
+		t.eq(#client.player.PlayerScripts:GetChildren(), 1)
+		sim:assertNoErrors()
+		cleanup()
+	end)
+
+	t.test("Viewport changes settle responsive GUI listeners and audit restores the viewport", function()
+		local sim, cleanup = bootEmpty({ players = 1, viewport = Vector2.new(800, 600) })
+		local client = sim:getClient(1)
+		local screen = Instance.new("ScreenGui", client.ctx)
+		screen.IgnoreGuiInset = true
+		screen.Parent = client.playerGui
+		local frame = Instance.new("Frame", client.ctx)
+		frame.Size = roblox.UDim2.fromScale(1, 1)
+		frame.Parent = screen
+		local wrapper = Instance.new("Frame", client.ctx)
+		wrapper.Position = roblox.UDim2.fromScale(0.5, 0.5)
+		wrapper.Size = roblox.UDim2.fromOffset(100, 100)
+		wrapper.Parent = frame
+		local scale = Instance.new("UIScale", client.ctx)
+		scale.Parent = wrapper
+		local listFrame = Instance.new("Frame", client.ctx)
+		listFrame.Size = roblox.UDim2.fromScale(1, 1)
+		listFrame.Parent = screen
+		local list = Instance.new("UIListLayout", client.ctx)
+		list.Parent = listFrame
+		local listItem = Instance.new("Frame", client.ctx)
+		listItem.Size = roblox.UDim2.fromScale(0.5, 0.5)
+		listItem.Parent = listFrame
+		local resized, repositioned, settled, contentChanged, newChildChanged = 0, 0, 0, 0, 0
+		local newChild
+		frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+			resized += 1
+			client.scheduler:defer(function() scale.Scale = frame.AbsoluteSize.X / 800 end)
+			if not newChild then
+				newChild = Instance.new("Frame", client.ctx)
+				newChild.Size = roblox.UDim2.fromOffset(10, 10)
+				newChild.Parent = screen
+				newChild:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() newChildChanged += 1 end)
+				client.scheduler:defer(function() newChild.Size = roblox.UDim2.fromOffset(20, 20) end)
+			end
+		end)
+		wrapper:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() repositioned += 1 end)
+		wrapper:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() settled += 1 end)
+		list:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() contentChanged += 1 end)
+		local time = sim.scheduler.now
+		local small, original = Vector2.new(400, 300), client.viewport
+		client:setViewport(small)
+		t.eq(scale.Scale, 0.5)
+		t.eq(resized, 1)
+		t.eq(repositioned, 1)
+		t.eq(settled, 1)
+		t.eq(contentChanged, 1)
+		t.eq(newChildChanged, 1)
+		t.eq(client.workspace.CurrentCamera.ViewportSize, small)
+		client:setViewport(original)
+		t.eq(scale.Scale, 1)
+
+		local audit = client.layout.audit
+		local observed
+		client.layout.audit = function(layout, ...)
+			observed = scale.Scale
+			return audit(layout, ...)
+		end
+		sim:auditUI(1, { viewport = small, responsive = false })
+		t.eq(observed, 1)
+		sim:auditUI(1, { viewport = small })
+		t.eq(observed, 0.5)
+		t.eq(scale.Scale, 1)
+		t.eq(client.viewport, original)
+		client.layout.audit = function() error("audit failed") end
+		t.throws(function() sim:auditUI(1, { viewport = small }) end, "audit failed")
+		t.eq(client.viewport, original)
+		t.eq(client.workspace.CurrentCamera.ViewportSize, original)
+		t.eq(scale.Scale, 1)
+		t.eq(sim.scheduler.now, time)
+		sim:assertNoErrors()
+		cleanup()
+	end)
+
+	t.test("setTextBox changes text between focus events and submits it", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local client = sim:getClient(1)
+		local screen = Instance.new("ScreenGui", client.ctx)
+		screen.Parent = client.playerGui
+		local box = Instance.new("TextBox", client.ctx)
+		box.Name, box.Text, box.Parent = "Amount", "old", screen
+		local events = {}
+		local input = client.services.UserInputService
+		box.Focused:Connect(function()
+			table.insert(events, { "Focused", box.Text, input:GetFocusedTextBox() == box })
+		end)
+		box:GetPropertyChangedSignal("Text"):Connect(function()
+			table.insert(events, { "Text", box.Text, input:GetFocusedTextBox() == box })
+		end)
+		box.FocusLost:Connect(function(enterPressed, inputObject)
+			table.insert(events, { "FocusLost", box.Text, input:GetFocusedTextBox() == nil, enterPressed, inputObject })
+		end)
+		t.eq(client:setTextBox("ScreenGui/Amount", 75), box)
+		t.eq(events, { { "Focused", "old", true }, { "Text", "75", true }, { "FocusLost", "75", true, true } })
+		box.TextEditable = false
+		t.throws(function() client:setTextBox("ScreenGui/Amount", "nope") end, "TextBox is not editable")
+		box.TextEditable = true
+		box.Visible = false
+		t.throws(function() client:setTextBox("ScreenGui/Amount", "hidden") end, "Invisible TextBox")
+		t.throws(function() client:setTextBox("Missing", "") end, "TextBox not found")
+		sim:assertNoErrors()
+		cleanup()
 	end)
 
 	t.test("Service behaviour: HttpService, CollectionService, Debris, TweenService", function()

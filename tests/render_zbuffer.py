@@ -146,6 +146,91 @@ def test_distant_hidden_edge_rejected():
         assert len(diff) == 0, f"hidden block outline bled through wall at {diff[:3].tolist()} (+{len(diff)})"
 
 
+def test_surface_gui_occluded_by_closer_wall():
+    board = part((0, 2, -10), (6, 4, 1), DUMMY_C)
+    board["look"], board["right"] = [0, 0, 1], [-1, 0, 0]  # Front face turned to the camera
+    blocker = part((-2.5, 2, -6), (5, 8, 0.5), WALL_C)  # covers the left half
+    z_face = -9.5
+    corners = [[-3, 4, z_face], [3, 4, z_face], [3, 0, z_face], [-3, 0, z_face]]  # tl tr br bl
+    item = lambda rect, bg, text="": {  # noqa: E731
+        "rect": rect, "clip": [0, 0, 600, 400], "bgColor": bg, "bgTransparency": 0 if not text else 1,
+        "text": text, "textColor": [0, 0, 0], "textSize": 80,
+    }
+    sg = {
+        "corners": corners, "canvasSize": [600, 400],
+        "items": [item([0, 0, 600, 400], [1, 0, 1]), item([350, 40, 200, 100], [1, 0, 1], "HI")],
+    }
+
+    def shot(surface):
+        snap = {
+            "meta": {"viewport": [W, H]},
+            "camera": {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70},
+            "parts": [board, blocker],
+            "fx": {"surfaceGuis": [surface]},
+        }
+        r = Renderer(snap, no_telemetry=True)
+        r.render()
+        return r
+
+    r = shot(sg)
+    wall_only, _ = render([blocker])
+    assert rgb(r, (1.5, 1, z_face)) == (255, 0, 255), f"visible half: {rgb(r, (1.5, 1, z_face))}"
+    hidden = (-1.5, 1, z_face)
+    assert rgb(r, hidden) == rgb(wall_only, hidden), f"occluded half: {rgb(r, hidden)}"
+    # Text is on the canvas's right side, so it must land right of centre (not mirrored).
+    (top, left), (bottom, right) = px(r, (0.5, 3.6, z_face)), px(r, (2.5, 2.6, z_face))
+    assert (r.rgba[top:bottom, left:right, :3].sum(axis=2) < 100).any(), "SurfaceGui text missing"
+    # Reversed winding faces away and is culled.
+    back = shot(dict(sg, corners=[corners[1], corners[0], corners[3], corners[2]]))
+    assert rgb(back, (1.5, 1, z_face)) != (255, 0, 255), "backface drawn"
+
+
+def test_translucent_surface_gui_blends_over_glass_behind():
+    glass = part((0, 2, -12), (10, 8, 0.2), (1.0, 0.0, 0.0))
+    glass["transparency"] = 0.5
+    z_face = -8.0
+    corners = [[-2, 4, z_face], [2, 4, z_face], [2, 0, z_face], [-2, 0, z_face]]
+    sg = {
+        "corners": corners, "canvasSize": [400, 400], "zOffset": 0,
+        "items": [{
+            "rect": [0, 0, 400, 400], "clip": [0, 0, 400, 400],
+            "bgColor": [0, 0, 1], "bgTransparency": 0.5, "text": "",
+        }],
+    }
+    snap = {
+        "meta": {"viewport": [W, H]},
+        "camera": {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70},
+        "parts": [glass],
+        "fx": {"surfaceGuis": [sg]},
+    }
+    r = Renderer(snap, no_telemetry=True)
+    r.render()
+    c = rgb(r, (0, 2, z_face))
+    # Glass behind (red) draws first, then semi-transparent blue SurfaceGui draws on top -> blue > red.
+    assert c[2] > c[0], f"expected blue SurfaceGui over red glass behind, got {c}"
+
+
+def test_richtext_tags_stripped_in_gui_render():
+    snap = {
+        "meta": {"viewport": [W, H]},
+        "camera": {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70},
+        "parts": [],
+        "gui": [{
+            "rect": [20, 20, 120, 40], "clip": [0, 0, W, H], "zIndex": 1, "displayOrder": 0,
+            "bgColor": [1, 1, 1], "bgTransparency": 0,
+            "text": '<font size="40">.</font>', "richText": True,
+            "textColor": [0, 0, 0], "textTransparency": 0, "textSize": 18,
+            "textXAlign": "Center", "textYAlign": "Center",
+        }],
+    }
+    r = Renderer(snap, no_telemetry=True)
+    canvas = r.render()
+    arr = np.array(canvas)
+    # Left quarter of the label box should stay pure white (no literal "<font" characters rendered there).
+    left_strip = arr[25:55, 22:45, :3]
+    assert np.all(left_strip == 255), "literal RichText XML tag leaked into rendered GUI"
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

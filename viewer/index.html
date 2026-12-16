@@ -1081,8 +1081,53 @@ function render(canvas, snap, cam, w, h) {
     });
   }
 
+  // shortcut: outline + text only, occlusion tested at the quad centre; render.py textures and z-tests per pixel.
+  const onTopFx = [];
+  for (const sg of arr(fx.surfaceGuis)) {
+    const items = arr(sg.items);
+    if (!items.length) continue;
+    const q = sg.corners;
+    const e1 = sub(q[3], q[0]), e2 = sub(q[1], q[0]);
+    const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    if (!sg.alwaysOnTop && dot3(n, sub(q[0], cam.pos)) >= 0) continue;
+    const pts = q.map((c) => project(c, cam, w, h));
+    if (pts.some((pt) => !pt)) continue;
+    const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+    const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+    const depth = (pts[0].depth + pts[1].depth + pts[2].depth + pts[3].depth) / 4;
+    if (!sg.alwaysOnTop && cx >= 0 && cy >= 0 && cx < w && cy < h &&
+        1.001 / depth < App.zbuf[Math.floor(cy) * w + Math.floor(cx)]) continue;
+    const board = items.find((it) => (it.bgTransparency || 0) < 1);
+    const texts = items.filter((it) => it.text && (it.textTransparency || 0) < 1).slice(0, 4);
+    const height = Math.hypot(pts[3].x - pts[0].x, pts[3].y - pts[0].y);
+    const width = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const entry = {
+      depth: depth - (sg.zOffset || 0) * 1e-3,
+      draw: function (c) {
+        c.beginPath();
+        pts.forEach((pt, i) => (i ? c.lineTo(pt.x, pt.y) : c.moveTo(pt.x, pt.y)));
+        c.closePath();
+        c.fillStyle = css01a(board ? board.bgColor : [1, 1, 1], 0.35); c.fill();
+        c.strokeStyle = "rgba(255,255,255,0.7)"; c.lineWidth = 1; c.stroke();
+        const fs = Math.max(8, Math.min(32, height / (texts.length + 2)));
+        c.font = fs + "px Segoe UI, Arial, sans-serif";
+        c.textAlign = "center"; c.textBaseline = "middle";
+        texts.forEach((it, i) => {
+          const txt = it.richText ? stripRichText(String(it.text)) : String(it.text);
+          c.fillStyle = css01(it.textColor || [0, 0, 0]);
+          c.fillText(txt, cx, cy + (i - (texts.length - 1) / 2) * fs * 1.2, width);
+        });
+        c.textAlign = "start"; c.textBaseline = "alphabetic";
+      }
+    };
+    if (sg.alwaysOnTop) onTopFx.push(entry);
+    else fxItems.push(entry);
+  }
+
   fxItems.sort((a, b) => b.depth - a.depth);
   for (const f of fxItems) f.draw(ctx);
+  onTopFx.sort((a, b) => b.depth - a.depth);
+  for (const f of onTopFx) f.draw(ctx);
 
   // ---- 2D GUI ----
   const gui = arr(snap.gui).slice().sort((a, b) =>
@@ -1130,7 +1175,8 @@ function drawGui(ctx, g, w, h) {
   if (bgA > 0) { ctx.fillStyle = css01a(bg, bgA); ctx.fill(); }
   if (stW > 0 && stA > 0) { ctx.strokeStyle = css01a(stroke, stA); ctx.lineWidth = stW; ctx.stroke(); }
 
-  const text = g.text != null ? String(g.text) : "";
+  let text = g.text != null ? String(g.text) : "";
+  if (text && g.richText) text = stripRichText(text);
   if (text && (1 - (g.textTransparency != null ? g.textTransparency : 0)) > 0) {
     const tA = 1 - (g.textTransparency != null ? g.textTransparency : 0);
     let fs = g.textSize != null ? g.textSize : 14;
@@ -1188,6 +1234,11 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.lineTo(x, y + r);
   ctx.quadraticCurveTo(x, y, x + r, y);
   ctx.closePath();
+}
+function stripRichText(s) {
+  return s.replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 }
 function wrapText(ctx, text, maxW) {
   const words = text.split(" ");

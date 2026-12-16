@@ -1,5 +1,6 @@
 local D = require("../core/Datatypes")
 local fs = require("@lune/fs")
+local process = require("@lune/process")
 local serde = require("@lune/serde")
 local r = require("@lune/roblox")
 local Instance = require("../core/Instance")
@@ -7,18 +8,52 @@ local db = r.getReflectionDatabase()
 local Loader = {}
 
 function Loader.normalize(path)
+	path = path:gsub("\\", "/")
+	local prefix = path:match("^%a:/") or (if path:sub(1, 2) == "//" then "//" else path:match("^/")) or ""
 	local parts = {}
-	for part in path:gsub("\\","/"):gmatch("[^/]+") do
+	for part in path:sub(#prefix + 1):gmatch("[^/]+") do
 		if part == ".." and #parts > 0 and parts[#parts] ~= ".." then
 			table.remove(parts)
 		elseif part ~= "." then
 			table.insert(parts, part)
 		end
 	end
-	return (if path:sub(1,1)=="/" then "/" else "") .. table.concat(parts,"/")
+	if prefix == "" and #parts == 0 then return "." end
+	return prefix .. table.concat(parts, "/")
 end
 
-local function dirname(path) return path:match("^(.*)/[^/]+$") or "." end
+local function toAbsolute(path)
+	path = path:gsub("\\", "/")
+	if not path:match("^%a:/") and path:sub(1, 1) ~= "/" then
+		path = process.cwd .. "/" .. path
+	end
+	return Loader.normalize(path)
+end
+
+local function dirname(path)
+	local dir = path:match("^(.*)/[^/]+$")
+	if dir == "" or (dir and dir:match("^%a:$")) then return dir .. "/" end
+	return dir or "."
+end
+
+local function pathKey(path)
+	return if process.os == "windows" then path:lower() else path
+end
+
+local function relativeTo(base, target)
+	local b, t = pathKey(base), pathKey(target)
+	if b == t then return "" end
+	if b == "." then
+		if t ~= ".." and t:sub(1, 3) ~= "../" and t:sub(1, 1) ~= "/" and not t:match("^%a:") then return target end
+		return nil
+	end
+	local prefix = if b:sub(-1) == "/" then b else b .. "/"
+	if t:sub(1, #prefix) == prefix then
+		local relative = target:sub(#prefix + 1)
+		if relative ~= ".." and relative:sub(1, 3) ~= "../" then return relative end
+	end
+	return nil
+end
 local function sorted(set)
 	local names = {}
 	for name in set do table.insert(names,name) end
@@ -29,28 +64,19 @@ end
 local function assertContained(base, target)
 	local b = Loader.normalize(base)
 	local t = Loader.normalize(target)
-	if b == "." then
-		assert(t ~= ".." and t:sub(1, 3) ~= "../" and t:sub(1, 1) ~= "/" and not t:match("^%a:"), "Path escapes project root: " .. tostring(target))
-		return t
-	end
-	assert(t == b or t:sub(1, #b + 1) == b .. "/", "Path escapes project root: " .. tostring(target))
+	assert(relativeTo(b, t) ~= nil, "Path escapes project root: " .. tostring(target))
 	return t
 end
 
 -- Merge physical directories at lookup time so even entirely new overlay subtrees work.
 local function filesystem(root, overlays)
-	local normRoot = Loader.normalize(root)
-	local normOverlays = {}
-	for _, dir in overlays or {} do
-		table.insert(normOverlays, Loader.normalize(dir))
-	end
 	local function candidates(path)
 		local normPath = Loader.normalize(path)
 		local choices = {normPath}
-		local relative = if normRoot == "." then normPath else normPath:sub(#normRoot+2)
-		if normRoot ~= "." and normPath:sub(1,#normRoot+1) ~= normRoot.."/" then return choices end
-		for _,dir in normOverlays do
-			if relative:sub(1,4) == "src/" then
+		local relative = relativeTo(root, normPath)
+		if not relative then return choices end
+		for _,dir in overlays do
+			if pathKey(relative):sub(1,4) == "src/" then
 				local c = Loader.normalize(dir.."/"..relative:sub(5))
 				if pcall(assertContained, dir, c) then table.insert(choices, c) end
 			end
@@ -80,8 +106,8 @@ local function filesystem(root, overlays)
 				for _,name in fs.readDir(dir) do entries[name]=true end
 			end
 		end
-		if path==Loader.normalize(root.."/src") then
-			for _,dir in overlays or {} do
+		if pathKey(path)==pathKey(Loader.normalize(root.."/src")) then
+			for _,dir in overlays do
 				for _,folder in {"server","client","shared"} do
 					if fs.isDir(dir.."/"..folder) then
 						entries=entries or {}
@@ -157,11 +183,12 @@ end
 
 function Loader.load(projectPath, game, ctx, opts)
 	opts=opts or {}
-	local path=Loader.normalize(projectPath)
-	if path=="" then path="." end
+	local path=toAbsolute(projectPath)
 	if fs.isDir(path) then path=Loader.normalize(path.."/default.project.json") end
 	local root=dirname(path)
-	local file,list=filesystem(root,opts.overlays)
+	local overlays={}
+	for _,dir in opts.overlays or {} do table.insert(overlays,toAbsolute(dir)) end
+	local file,list=filesystem(root,overlays)
 	local result={dataModel=game,projectName=opts.projectName or root:match("[^/]+$"),placeId=game.PlaceId,scripts={},sourceMap={},byPath={}}
 	local function source(obj,logical,physical)
 		obj.__sourceFile=physical

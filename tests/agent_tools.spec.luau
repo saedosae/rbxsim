@@ -44,12 +44,12 @@ local function luneExecutable(): string
 	return normalize(process.env.USERPROFILE or "") .. "/.local/bin/lune.exe"
 end
 
-local function runCli(args: { string })
+local function runCli(args: { string }, cwd: string?)
 	local full = { "run", ROOT .. "/src/cli.luau", "--" }
 	for _, a in args do
 		table.insert(full, a)
 	end
-	return process.exec(luneExecutable(), full, { env = { RBXSIM_ROOT = ROOT } })
+	return process.exec(luneExecutable(), full, { cwd = cwd, env = { RBXSIM_ROOT = ROOT } })
 end
 
 local function findPython(): string?
@@ -151,14 +151,66 @@ local SHOP = {
 	["src/client/Main.client.luau"] = SHOP_CLIENT,
 }
 
+local INSPECT_SHOP = {
+	["src/server/Main.server.luau"] = SHOP_SERVER .. [[
+local prompt = Instance.new("ProximityPrompt")
+prompt.Name = "ShopPrompt"
+prompt.Parent = part
+prompt.Triggered:Connect(function(player)
+	workspace:SetAttribute("PromptPlayer", player.Name)
+end)
+buy.OnServerEvent:Connect(function(_, ...)
+	local value, second = ...
+	workspace:SetAttribute("RemoteArgCount", select("#", ...))
+	workspace:SetAttribute("RemoteValue", if type(value) == "table" then value.name else value)
+	workspace:SetAttribute("RemoteSecond", second)
+end)
+local sign = Instance.new("SurfaceGui")
+sign.Name = "Sign"
+sign.Face = Enum.NormalId.Right
+sign.CanvasSize = Vector2.new(640, 320)
+sign.Parent = part
+local label = Instance.new("TextLabel")
+label.Text = "Open"
+label.Parent = sign
+local hidden = Instance.new("Frame")
+hidden.Visible = false
+hidden.Parent = sign
+local hiddenLabel = Instance.new("TextLabel")
+hiddenLabel.Text = "Hidden"
+hiddenLabel.Parent = hidden
+workspace:WaitForChild("NeverArrives", 50)
+]],
+	["src/client/Main.client.luau"] = SHOP_CLIENT .. [[
+local box = Instance.new("TextBox")
+box.Name = "Search"
+box.Position = UDim2.fromOffset(40, 100)
+box.Size = UDim2.fromOffset(160, 30)
+box.Parent = gui
+local overlay = Instance.new("ScreenGui")
+overlay.Name = "Overlay"
+overlay.Enabled = false
+overlay.IgnoreGuiInset = true
+overlay.DisplayOrder = -1
+overlay.Parent = gui.Parent
+local sign = Instance.new("SurfaceGui")
+sign.Name = "ClientSign"
+sign.Adornee = workspace:WaitForChild("Shop"):WaitForChild("Counter")
+sign.Parent = gui.Parent
+local label = Instance.new("TextButton")
+label.Text = "Client text"
+label.Parent = sign
+]],
+}
+
 return function(t)
-	local function run(args: { string }, code: number)
-		local res = runCli(args)
+	local function run(args: { string }, code: number, cwd: string?)
+		local res = runCli(args, cwd)
 		t.eq(res.code, code, table.concat(args, " ") .. "\n" .. res.stdout .. res.stderr)
 		return res
 	end
-	local function runJson(args: { string }, code: number): any
-		return serde.decode("json", run(args, code).stdout)
+	local function runJson(args: { string }, code: number, cwd: string?): any
+		return serde.decode("json", run(args, code, cwd).stdout)
 	end
 
 	t.test("inspect --json returns GUI rects, workspace bounds, player leaderstats & remote stats", function()
@@ -187,6 +239,172 @@ return function(t)
 			t.eq(data.players[1].leaderstats.Gold, 5)
 			t.ok(#data.remotes.items >= 1, "remotes.items")
 			t.ok(data.remotes.totalCalls >= 1, "remotes.totalCalls")
+			t.eq(data.uiAudit, nil)
+		end)
+	end)
+
+	t.test("inspect --audit reports clean waits, screen and surface GUIs, and the UI audit", function()
+		withProject(INSPECT_SHOP, function(root)
+			local res = run({ "inspect", root, "--seconds", "0.5", "--audit", "--json" }, 0)
+			local data = serde.decode("json", res.stdout)
+			local wait = data.diagnostics.hangingWaits[1]
+			t.eq(wait.parent, "Workspace")
+			t.eq(wait.name, "NeverArrives")
+			t.eq(type(wait.startedAt), "number")
+			t.eq(wait.timeout, 50)
+			t.eq(type(wait.vmId), "string")
+			t.ok(not res.stdout:find("thread:", 1, true) and not res.stdout:find("function:", 1, true))
+			t.eq(data.screenGuis[1].name, "Overlay")
+			t.eq(data.screenGuis[1].enabled, false)
+			t.eq(data.screenGuis[1].displayOrder, -1)
+			t.eq(data.screenGuis[1].ignoreGuiInset, true)
+			t.eq(data.screenGuis[1].visibleCount, 0)
+			t.eq(data.screenGuis[2].name, "Hud")
+			t.eq(data.screenGuis[2].visibleCount, 2)
+			t.eq(#data.surfaceGuis, 2)
+			t.eq(data.surfaceGuis[1].texts[1], "Client text")
+			local sign = data.surfaceGuis[2]
+			t.eq(sign.path, "Workspace.Shop.Counter.Sign")
+			t.eq(sign.adornee, "Workspace.Shop.Counter")
+			t.eq(sign.face, "Right")
+			t.eq(sign.canvasSize[1], 640)
+			t.eq(sign.canvasSize[2], 320)
+			t.eq(#sign.texts, 1)
+			t.eq(sign.texts[1], "Open")
+			t.eq(data.uiAudit.total, #data.uiAudit.issues)
+		end)
+	end)
+
+	t.test("--act edits GUI, triggers prompts and remotes, audits, sets cameras, and captures nested paths", function()
+		withProject(INSPECT_SHOP, function(root)
+			local snap = root .. "/shots/nested/overview.png"
+			local data = runJson({
+				"inspect", root, "--seconds", "0.5", "--json",
+				"--act", "hideGui:playergui.hud; showGui:Hud; setText:Hud.Search=a=b; prompt:ShopPrompt; step:1",
+				"--act", "assert:workspace:GetAttribute('PromptPlayer') ~= nil",
+				"--act", "assertClient:game.Players.LocalPlayer.PlayerGui.Hud.Search.Text == 'a=b'",
+				"--act", [[eval:local a=1\; return a; audit; audit:667x375; camera:1,2,3:0,1,0:55; camera:overview]],
+				"--act", "snap:" .. snap .. "; camera:clear",
+				"--act", [[fireRemote:ReplicatedStorage.Buy:[7,"a:b"]; step:1; assert:workspace:GetAttribute("RemoteValue") == 7]],
+				"--act", [[assert:workspace:GetAttribute("RemoteSecond") == "a:b"; fireRemote:Buy:{"name":"object"}; step:1]],
+				"--act", [[assert:workspace:GetAttribute("RemoteValue") == "object"; fireRemote:Buy; step:1]],
+				"--act", [[assert:workspace:GetAttribute("RemoteArgCount") == 0]],
+				"--act", [[setText:Hud.Search=tail\\; assertClient:game.Players.LocalPlayer.PlayerGui.Hud.Search.Text == "tail" .. string.char(92)]],
+			}, 0)
+			t.eq(data.act.log[1].result, false)
+			t.eq(data.act.log[2].result, true)
+			t.eq(data.act.log[8].result, 1)
+			t.eq(data.act.log[9].result.total, #data.act.log[9].result.issues)
+			t.eq(data.act.log[10].result.total, #data.act.log[10].result.issues)
+			t.ok(fs.isFile(snap), "nested snap exists")
+			local invalid = runJson({ "inspect", root, "--seconds", "0.5", "--act", "fireRemote:Buy:[bad", "--json" }, 1)
+			t.contains(invalid.act.error, "Invalid JSON arguments")
+			local missing = runJson({ "inspect", root, "--act", "hideGui:missing", "--json" }, 1)
+			t.contains(missing.act.error, "ScreenGui not found")
+		end)
+	end)
+
+	t.test("boot and gate resolve relative project and overlay paths from the project directory", function()
+		withProject({}, function(root)
+			writeFiles(root .. "/staged", {
+				["./src/server/Main.server.luau"] = "workspace:SetAttribute('Staged', true)",
+			})
+			run({ "boot", ".", "--seconds", "0.2" }, 0, root)
+			run({
+				"gate", ".", "--overlay", "./staged", "--seconds", "0.2",
+				"--act", "assert:workspace:GetAttribute('Staged') == true",
+			}, 0, root)
+			run({ "boot", "..", "--seconds", "0.2" }, 0, root .. "/staged")
+		end)
+	end)
+
+	t.test("gate --mobile-touch audits touch-specific controls and captures desktop, overview, then mobile", function()
+		withProject({
+			["src/client/Main.client.luau"] = [[
+local input = game:GetService("UserInputService")
+local gui = Instance.new("ScreenGui")
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local button = Instance.new("TextButton")
+button.Name = "TouchOnly"
+button.Size = UDim2.fromOffset(24, 24)
+button.Visible = input.TouchEnabled
+button.Parent = gui
+input.LastInputTypeChanged:Connect(function()
+	button.Visible = input.TouchEnabled
+end)
+]],
+		}, function(root)
+			local data = runJson({
+				"gate", ".", "--seconds", "0.2", "--mobile-touch", "--capture-dir", "captures", "--json",
+			}, 0, root)
+			t.eq(#data.audits[1].issues, 0)
+			for i = 2, 3 do
+				t.eq(data.audits[i].issues[1].kind, "small_touch_target")
+				t.contains(data.audits[i].issues[1].path, "TouchOnly")
+			end
+			for i, name in { "desktop_1280x720.png", "overview.png", "mobile_667x375.png" } do
+				t.eq(data.captures[i].name, name)
+				t.eq(data.captures[i].ok, true)
+				t.ok(fs.isFile(root .. "/captures/" .. name))
+			end
+			local reversed = runJson({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "667x375,1280x720", "--mobile-touch", "--json",
+			}, 0, root)
+			t.eq(reversed.audits[1].issues[1].kind, "small_touch_target")
+			t.eq(#reversed.audits[2].issues, 0, "desktop mode restored after 667x375 touch audit")
+		end)
+	end)
+
+	t.test("gate --analyze skips non-project overlay scripts and analyzes optional mapped paths", function()
+		local project = PROJECT:gsub('"src/shared"', '{"optional":"mapped/shared"}')
+		withProject({
+			["default.project.json"] = project,
+			["mapped/shared/Baseline.luau"] = "return 42",
+		}, function(root)
+			writeFiles(root .. "/staged", {
+				["src/server/Clean.luau"] = "return 1",
+				["mapped/shared/Patch.luau"] = "return 2",
+				["tools/extra.luau"] = "--!strict\nlocal broken: number = 'bad'\nreturn broken",
+			})
+			local args = { "gate", ".", "--overlay", "./staged", "--analyze", "--seconds", "0.2", "--json" }
+			local data = runJson(args, 0, root)
+			t.eq(data.analyze.ran, true)
+			t.eq(data.analyze.skippedNonProject, 1)
+			t.eq(data.analyze.touchedCount, 2)
+			t.eq(data.analyze.errorCount, 0)
+			table.insert(args, "--analyze-scope")
+			table.insert(args, "all")
+			data = runJson(args, 0, root)
+			t.eq(data.analyze.ran, true)
+			t.eq(data.analyze.skippedNonProject, 1)
+			writeFiles(root .. "/staged", {
+				["mapped/shared/Patch.luau"] = "--!strict\nlocal broken: number = 'bad'\nreturn broken",
+			})
+			data = runJson(args, 1, root)
+			t.eq(data.analyze.errorCount, 1)
+			t.eq(data.analyze.diagnostics[1].file, "mapped/shared/Patch.luau")
+		end)
+	end)
+
+	t.test("gate --analyze passes warnings by default and fails them in strict mode for both scopes", function()
+		withProject({}, function(root)
+			writeFiles(root .. "/staged", { ["src/shared/Warning.luau"] = "local TypeError = 1\nreturn true" })
+			for _, scope in { "touched", "all" } do
+				local args = {
+					"gate", ".", "--overlay", "staged", "--analyze", "--analyze-scope", scope, "--seconds", "0.2", "--json",
+				}
+				local data = runJson(args, 0, root)
+				t.eq(data.analyze.ran, true)
+				t.eq(data.analyze.errorCount, 0)
+				t.ok(data.analyze.warningCount > 0, "analyzer reports the unused local")
+				table.insert(args, "--strict-analyze")
+				data = runJson(args, 1, root)
+				t.eq(data.analyze.ok, false)
+				t.eq(data.analyze.errorCount, 0)
+				t.ok(data.analyze.warningCount > 0)
+			end
+			local invalid = run({ "gate", ".", "--analyze", "--luau-lsp", "missing.exe" }, 1, root)
+			t.contains(invalid.stdout .. invalid.stderr, "luau-lsp binary not found")
 		end)
 	end)
 

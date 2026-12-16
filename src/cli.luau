@@ -23,6 +23,14 @@ local function normalize(path: string): string
 	return p
 end
 
+local function toAbsolute(path: string): string
+	path = normalize(path)
+	if path:sub(1, 1) ~= "/" and not path:match("^%a:/") then
+		path = normalize(process.cwd) .. "/" .. path
+	end
+	return require("./engine/ProjectLoader").normalize(path)
+end
+
 local function isRoot(dir: string?): boolean
 	return dir ~= nil and dir ~= "" and fs.isFile(normalize(dir) .. "/src/cli.luau")
 end
@@ -64,6 +72,9 @@ local BOOLEAN = {
 	help = true,
 	["allow-errors"] = true,
 	analyze = true,
+	audit = true,
+	["strict-analyze"] = true,
+	["mobile-touch"] = true,
 	["strict-ui"] = true,
 	watch = true,
 	["no-watch"] = true,
@@ -95,6 +106,7 @@ local VALUE_OPTS = {
 	["capture-dir"] = true,
 	["analyze-scope"] = true,
 	["analyze-max"] = true,
+	["luau-lsp"] = true,
 	["max-frame-descendants"] = true,
 	["max-avg-step-ms"] = true,
 	["audit-resolutions"] = true,
@@ -160,6 +172,7 @@ Usage:
   rbxsim gate    <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--resolutions 1280x720,800x450,667x375] [--analyze] [--capture-dir DIR]
                            [--analyze-scope touched|all] [--analyze-max N] [--scenario file.luau] [--no-telemetry]
+                           [--luau-lsp PATH] [--strict-analyze] [--mobile-touch]
                            [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--json]
   rbxsim boot    <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--profile] [--audit-resolutions 1280x720,844x390] [--json]
@@ -170,7 +183,7 @@ Usage:
                            [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--overview]
   rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]...
-                           [--filter TEXT] [--max-gui N] [--json]
+                           [--filter TEXT] [--max-gui N] [--audit] [--json]
   rbxsim diff    <project> --overlay DIR... [--players N] [--seconds S] [--fps N] [--latency MS]
                            [--scenario FILE] [--act STR]... [--resolutions WxH,WxH] [--capture-dir DIR] [--json]
   rbxsim fuzz    <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--seed N]
@@ -179,14 +192,16 @@ Usage:
   rbxsim eval    <project> [--dm server|client] [--code "..." | -f file.luau] [--seconds S]
   rbxsim --help
 
-gate --analyze: scope defaults to "touched" with --overlay (only overlay files analyzed), else "all" (whole src, like sync.ps1).
-  "touched" = overlay files, or git-changed/untracked src files; baseline diagnostics in other files are ignored.
+gate --analyze defaults to "touched" with --overlay, otherwise "all". It checks Luau files under Rojo $path roots.
+  "touched" checks overlay files or git-changed/untracked files and ignores untouched diagnostics.
+  --strict-analyze fails on warnings. --luau-lsp PATH pins the binary (also configurable via RBXSIM_LUAU_LSP).
+gate --mobile-touch uses touch input for audits below 900px wide and the mobile capture.
 gate --scenario runs a scenario (same context as `test`) after boot, before the UI audit and captures.
 
 Scenario scripts receive one argument, a table:
   { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts), render(snapshotPath, opts) }
 
---act STR runs AI-agent actions (button presses / remote fuzzing) via engine/AgentTools after boot; repeatable.
+--act STR runs semicolon-separated simulator actions after boot; repeatable.
 --latency MS injects per-step latency (ms). --fail-datastore PAT fails DataStore reads/writes matching PAT (repeatable).
 inspect / diff / fuzz are the AI-agent power suite and require engine/AgentTools (created alongside the CLI).
 ]]
@@ -463,9 +478,13 @@ local function loadAgentTools(): any
 end
 
 -- Runs --act action scripts against `sim` via AgentTools.runActions; nil when no --act given.
-local function applyActions(sim: any, parsed, fps: number): any?
+local function applyActions(sim: any, parsed, fps: number, opts: any?): any?
 	if #(parsed.lists.act or {}) > 0 then
-		return loadAgentTools().runActions(sim, parsed.lists.act, { fps = fps, capture = captureOne })
+		opts = opts or {}
+		return loadAgentTools().runActions(sim, parsed.lists.act, {
+			fps = fps, capture = captureOne,
+			noTelemetry = opts.noTelemetry or parsed.opts["no-telemetry"] == true, view = parsed.opts.view,
+		})
 	end
 	return nil
 end
@@ -784,15 +803,16 @@ local function latestMatch(dir: string, pat: string, sub: string?): string?
 	return nil
 end
 
-local function copyRecursive(srcDir: string, dstDir: string)
+local function copyRecursive(srcDir: string, dstDir: string, excludedDir: string?)
 	if not fs.isDir(dstDir) then
 		fs.writeDir(dstDir)
 	end
 	for _, name in fs.readDir(srcDir) do
 		local s = srcDir .. "/" .. name
 		local d = dstDir .. "/" .. name
+		if s == excludedDir or name == ".git" then continue end
 		if fs.isDir(s) then
-			copyRecursive(s, d)
+			copyRecursive(s, d, excludedDir)
 		elseif fs.isFile(s) then
 			fs.writeFile(d, fs.readFile(s))
 		end
@@ -841,6 +861,46 @@ local function isLuauFile(name: string): boolean
 	return string.match(name, "%.luau?$") ~= nil
 end
 
+local function pathKey(path: string): string
+	return if process.os == "windows" then string.lower(path) else path
+end
+
+local function collectProjectRoots(tree: any, projectDir: string): { string }
+	local roots, seen = {}, {}
+	local prefix = projectDir:gsub("/+$", "") .. "/"
+	local function walk(node)
+		local path = node["$path"]
+		if type(path) == "table" then path = path.optional end
+		if type(path) == "string" then
+			local abs = toAbsolute(prefix .. path)
+			local rel = if pathKey(abs) == pathKey(projectDir) then "." else abs:sub(#prefix + 1)
+			assert(rel == "." or pathKey(abs:sub(1, #prefix)) == pathKey(prefix), "Mapped path escapes project: " .. path)
+			if not seen[pathKey(rel)] then
+				seen[pathKey(rel)] = true
+				table.insert(roots, rel)
+			end
+		end
+		for key, child in node do
+			if key:sub(1, 1) ~= "$" and type(child) == "table" then walk(child) end
+		end
+	end
+	walk(tree or {})
+	table.sort(roots)
+	return if #roots > 0 then roots else { "src" }
+end
+
+local function isProjectFile(file: string, roots: { string }): boolean
+	if file:sub(1, 1) == "/" or file:match("^%a:/") then return false end
+	local key = pathKey(file)
+	for _, root in roots do
+		local mapped = pathKey(root)
+		if mapped == "." or key == mapped or key:sub(1, #mapped + 1) == mapped .. "/" then
+			return true
+		end
+	end
+	return false
+end
+
 -- Collects every script path inside an overlay dir, as the project-relative path applyOverlayToDir gives it.
 local function overlayFiles(overlayDir: string): { string }
 	local out = {}
@@ -868,15 +928,18 @@ local function overlayFiles(overlayDir: string): { string }
 	return out
 end
 
--- git-changed + untracked scripts under src/, relative to the project dir. nil when git is unavailable.
+-- Git-changed + untracked scripts relative to the project dir. nil when git is unavailable.
 local function gitTouchedFiles(projDir: string): { string }?
 	local out, seen = {}, {}
-	for _, args in { { "diff", "--name-only", "--relative", "HEAD", "--", "src" }, { "ls-files", "--others", "--exclude-standard", "src" } } do
+	for _, args in {
+		{ "diff", "--name-only", "--relative", "-z", "HEAD", "--", "." },
+		{ "ls-files", "--others", "--exclude-standard", "-z", "--", "." },
+	} do
 		local ok, r = pcall(process.exec, "git", args, { cwd = projDir })
 		if not ok or not r.ok then
 			return nil
 		end
-		for line in string.gmatch(r.stdout, "[^\r\n]+") do
+		for line in string.gmatch(r.stdout, "[^%z]+") do
 			if isLuauFile(line) and not seen[line] and fs.isFile(projDir .. "/" .. line) then
 				seen[line] = true
 				table.insert(out, line)
@@ -893,7 +956,7 @@ local function parseDiagnostics(text: string): { any }
 			local head, l, c, msg = string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$")
 			if head then
 				local file = string.gsub(head, "%s*%[game/[^%]]*%]%s*$", "")
-				local isErr = string.find(msg, "TypeError", 1, true) or string.find(msg, "SyntaxError", 1, true) or string.match(msg, "^%w*Error:")
+				local isErr = string.match(msg, "^%w*Error:") ~= nil
 				table.insert(diags, {
 					file = normalize(file),
 					line = tonumber(l),
@@ -913,7 +976,9 @@ end
 local function unparsedDiagnosticLines(text: string): number
 	local n = 0
 	for line in string.gmatch(text, "[^\r\n]+") do
-		if string.match(line, "%S") and not string.match(line, "^%[%u+%]") then
+		if line:match("^%[ERROR%]%s+%S") or line:match("^%[FATAL%]%s+%S") then
+			n += 1
+		elseif string.match(line, "%S") and not string.match(line, "^%[%u+%]") then
 			if not string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$") then
 				n += 1
 			end
@@ -922,80 +987,109 @@ local function unparsedDiagnosticLines(text: string): number
 	return n
 end
 
--- scope "touched": only overlay files (or git-changed src files) count; everything else is baseline.
--- scope "all": whole src, pass/fail like sync.ps1.
-local function runLuauAnalyze(projectPath: string, overlays: { string }, scopeOpt: string?, maxDiag: number): any
-	local normProj = string.gsub(normalize(projectPath), "/+$", "")
-	local function skipped(reason: string, scope: string): any
+-- In touched scope, diagnostics on other mapped files are baseline.
+local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: any): any
+	local normProj = toAbsolute(projectPath)
+	local scope = opts.scope or (if #overlays > 0 then "touched" else "all")
+	local function skipped(reason: string): any
 		return { ran = false, ok = true, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = reason }
 	end
-	local scope = scopeOpt or (if #overlays > 0 then "touched" else "all")
-	if not fs.isFile(normProj .. "/default.project.json") then
-		return skipped("skipped (no default.project.json)", scope)
-	end
+	local configuredLsp = process.env.RBXSIM_LUAU_LSP
+	local pinned = opts.luauLsp or (if configuredLsp ~= "" then configuredLsp else nil)
 	local userProfile = process.env.USERPROFILE or ""
 	local appData = process.env.APPDATA or ""
-	local lsp = latestMatch(userProfile .. "/.vscode/extensions", "^johnnymorganz%.luau%-lsp%-", "/bin/server.exe")
+	local lsp = if pinned then toAbsolute(pinned)
+		else latestMatch(userProfile .. "/.vscode/extensions", "^johnnymorganz%.luau%-lsp%-", "/bin/server.exe")
+	if pinned then
+		assert(pinned ~= "" and fs.isFile(lsp), "luau-lsp binary not found: " .. lsp)
+	end
+	local normOverlays = {}
+	local manifest = normProj .. "/default.project.json"
+	for _, path in overlays do
+		local overlay = toAbsolute(path)
+		table.insert(normOverlays, overlay)
+		if fs.isFile(overlay .. "/default.project.json") then
+			manifest = overlay .. "/default.project.json"
+		end
+	end
+	if not fs.isFile(manifest) then return skipped("skipped (no default.project.json)") end
 	local defs = latestMatch(appData .. "/Code/User/globalStorage/johnnymorganz.luau-lsp", "^globalTypes.*%.d%.luau$")
 	if not lsp or not defs then
-		return skipped("skipped (luau-lsp or globalTypes not found)", scope)
+		return skipped("skipped (luau-lsp or globalTypes not found)")
 	end
 
-	local touched: { string }? = nil
-	if scope == "touched" and #overlays == 0 then
-		touched = gitTouchedFiles(normProj)
-		if touched == nil then
-			scope = "all" -- git unavailable: cannot tell what changed
-		end
-	end
-
-	local workDir = normProj
 	local tempStage = nil
-	if #overlays > 0 then
-		tempStage = tempDir() .. string.format("/rbxsim_stage_%d_%d", os.time(), math.random(1000, 9999))
-		fs.writeDir(tempStage)
-		fs.writeFile(tempStage .. "/default.project.json", fs.readFile(normProj .. "/default.project.json"))
-		if fs.isDir(normProj .. "/src") then
-			copyRecursive(normProj .. "/src", tempStage .. "/src")
+	local tmp = toAbsolute(tempDir())
+	local tmpMap = tmp .. string.format("/rbxsim_sourcemap_%d_%d.json", os.time(), math.random(1000, 9999))
+	local okExec, res = pcall(function()
+		local projectJson = fs.readFile(manifest)
+		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, normProj)
+		local workDir = normProj
+		local candidates
+		if #normOverlays > 0 then
+			tempStage = tmp .. string.format("/rbxsim_stage_%d_%d", os.time(), math.random(1000, 9999))
+			fs.writeDir(tempStage)
+			for _, root in roots do
+				local src = if root == "." then normProj else normProj .. "/" .. root
+				local dst = if root == "." then tempStage else tempStage .. "/" .. root
+				if fs.isDir(src) then
+					copyRecursive(src, dst, tempStage)
+				elseif fs.isFile(src) then
+					local parent = dst:match("^(.*)/[^/]+$")
+					if not fs.isDir(parent) then fs.writeDir(parent) end
+					fs.writeFile(dst, fs.readFile(src))
+				end
+			end
+			candidates = {}
+			for _, overlay in normOverlays do
+				applyOverlayToDir(overlay, tempStage)
+				for _, file in overlayFiles(overlay) do table.insert(candidates, file) end
+			end
+			fs.writeFile(tempStage .. "/default.project.json", projectJson)
+			workDir = tempStage
+		elseif scope == "touched" then
+			candidates = gitTouchedFiles(normProj)
+			if not candidates then scope = "all" end
 		end
-		for _, ov in overlays do
-			applyOverlayToDir(ov, tempStage)
+
+		local result = { ran = true, ok = true, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = "" }
+		local touched, touchedSet, seen = {}, {}, {}
+		local skippedNonProject = 0
+		for _, file in candidates or {} do
+			local key = pathKey(file)
+			if seen[key] then continue end
+			seen[key] = true
+			if not isProjectFile(file, roots) then
+				skippedNonProject += 1
+			elseif fs.isFile(workDir .. "/" .. file) then
+				touchedSet[key] = true
+				table.insert(touched, file)
+			end
 		end
-		workDir = tempStage
-		if scope == "touched" then
-			touched = {}
-			local seen = {}
-			for _, ov in overlays do
-				for _, rel in overlayFiles(ov) do
-					if not seen[rel] and fs.isFile(tempStage .. "/" .. rel) then
-						seen[rel] = true
-						table.insert(touched, rel)
-					end
+		result.skippedNonProject = skippedNonProject
+		result.touchedCount = if scope == "touched" then #touched else nil
+		if scope == "touched" and #touched == 0 then
+			result.ran = false
+			result.output = "skipped (no touched project Luau files)"
+			return result
+		end
+		local targets = {}
+		if scope == "touched" and #touched <= 150 then
+			targets = touched
+		else
+			for _, root in roots do
+				if scope == "all" and root:match("^[Pp]ackages/?") then
+					continue
+				end
+				local path = workDir .. "/" .. root
+				if fs.isDir(path) or (isLuauFile(root) and fs.isFile(path)) then
+					table.insert(targets, root)
 				end
 			end
 		end
-	end
-
-	local touchedSet = {}
-	for _, rel in touched or {} do
-		touchedSet[string.lower(rel)] = true
-	end
-	local function isTouched(file: string): boolean
-		local f = string.lower(file)
-		for rel in touchedSet do
-			if f == rel or string.sub(f, -#rel - 1) == "/" .. rel then
-				return true
-			end
-		end
-		return false
-	end
-
-	local tmpMap = tempDir() .. string.format("/rbxsim_sourcemap_%d_%d.json", os.time(), math.random(1000, 9999))
-	local okExec, res = pcall(function()
-		local result = { ran = true, ok = true, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = "" }
-		if scope == "touched" and #(touched :: { string }) == 0 then
+		if #targets == 0 then
 			result.ran = false
-			result.output = "skipped (no touched .luau files)"
+			result.output = "skipped (no mapped project Luau files)"
 			return result
 		end
 		local sm = process.exec("rojo", { "sourcemap", "default.project.json", "--include-non-scripts", "-o", tmpMap }, { cwd = workDir })
@@ -1004,28 +1098,23 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, scopeOp
 			result.output = "rojo sourcemap failed:\n" .. trunc(sm.stdout .. sm.stderr, 800)
 			return result
 		end
-		-- luau-lsp 1.71 analyzes only the files given; fall back to whole src (then filter) if the arg list would be huge.
-		local targets = { "src" }
-		local perFile = scope == "touched" and #(touched :: { string }) <= 150
-		if perFile then
-			targets = touched :: { string }
-		end
 		local args = { "analyze", "--platform", "roblox", "--sourcemap", tmpMap, "--definitions", "@roblox=" .. defs }
 		for _, t in targets do
 			table.insert(args, t)
 		end
 		local an = process.exec(lsp, args, { cwd = workDir })
-		local combined = an.stdout .. an.stderr
+		local combined = an.stdout .. "\n" .. an.stderr
 		local all = parseDiagnostics(combined)
-		local prefix = string.lower(string.gsub(normalize(workDir), "/+$", "")) .. "/"
+		local prefix = pathKey(workDir:gsub("/+$", "")) .. "/"
 		for _, d in all do
-			if string.sub(string.lower(d.file), 1, #prefix) == prefix then
+			d.file = d.file:gsub("^%./", "")
+			if pathKey(d.file:sub(1, #prefix)) == prefix then
 				d.file = string.sub(d.file, #prefix + 1) -- project-relative (also hides the temp stage dir)
 			end
 		end
 		local mine, baseFiles = {}, {}
 		for _, d in all do
-			if scope == "all" or isTouched(d.file) then
+			if (scope == "all" and (d.severity == "Error" or isProjectFile(d.file, roots))) or touchedSet[pathKey(d.file)] then
 				table.insert(mine, d)
 			else
 				result.baselineIgnored += 1
@@ -1046,21 +1135,12 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, scopeOp
 		end
 		result.diagnostics = mine
 		result.warnings = #mine
-		result.touchedCount = if touched then #touched else nil
-		if scope == "all" then
-			result.ok = an.ok
-		else
-			result.ok = #mine == 0 and (an.ok or #all > 0)
-		end
-		-- Audit M3: a non-zero lsp exit whose output we could not parse must not
-		-- read as a clean "touched" pass (e.g. #all == 0, or unparsed error
-		-- lines remaining while none of the parsed diagnostics touch our files).
-		local unparseable = (not an.ok) and (#all == 0 or (unparsedDiagnosticLines(combined) > 0 and #mine == 0))
+		local unparseable = not an.ok and (#all == 0 or unparsedDiagnosticLines(combined) > 0)
+		result.ok = result.errorCount == 0
+			and (opts.strictAnalyze ~= true or result.warningCount == 0)
+			and not unparseable and (an.ok or #all > 0)
 		if unparseable then
-			result.ok = false
 			result.output = "unparseable luau-lsp diagnostics:\n" .. trunc(combined, 800)
-		elseif not result.ok and #mine == 0 then
-			result.output = trunc(combined, 800) -- lsp failed without parseable diagnostics
 		end
 		return result
 	end)
@@ -1093,6 +1173,7 @@ local function analyzeReport(an: any, maxDiag: number): any
 		baselineIgnored = an.baselineIgnored,
 		baselineFiles = an.baselineFiles,
 		touchedCount = an.touchedCount,
+		skippedNonProject = if (an.skippedNonProject or 0) > 0 then an.skippedNonProject else nil,
 		truncated = #an.diagnostics > maxDiag,
 		note = if an.output ~= "" then an.output else nil,
 		diagnostics = shown,
@@ -1113,6 +1194,7 @@ function commands.gate(parsed): number
 	local maxDesc = toNumber(parsed.opts["max-frame-descendants"], 0)
 	local maxAvgStep = toNumber(parsed.opts["max-avg-step-ms"], 50)
 	local strictUi = parsed.opts["strict-ui"] == true
+	local mobileTouch = parsed.opts["mobile-touch"] == true
 
 	local analyzeMax = math.max(0, math.floor(toNumber(parsed.opts["analyze-max"], 25)))
 	local analyzeScope = parsed.opts["analyze-scope"]
@@ -1122,7 +1204,9 @@ function commands.gate(parsed): number
 	local noTelemetry = parsed.opts["no-telemetry"] == true
 	local analyzeResult = { ran = false, ok = true, scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = "" }
 	if parsed.opts.analyze == true then
-		analyzeResult = runLuauAnalyze(projectPath, parsed.lists.overlay or {}, analyzeScope, analyzeMax)
+		analyzeResult = runLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
+			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
+		})
 	end
 
 	local started = os.clock()
@@ -1136,7 +1220,7 @@ function commands.gate(parsed): number
 		local okRun, res = runScenario(scenarioPath, scenarioContext(SimWorld, projectPath, parsed, sim))
 		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 	end
-	local actResult = applyActions(sim, parsed, fps)
+	local actResult = applyActions(sim, parsed, fps, { noTelemetry = noTelemetry })
 
 	local audits = {}
 	local totalUiIssues = 0
@@ -1144,7 +1228,21 @@ function commands.gate(parsed): number
 		local w, h = parseResolution(res)
 		local issues = {}
 		if #(sim.clients or {}) > 0 then
-			issues = call(sim, "auditUI", 1, { viewport = Vector2.new(w, h) }) or {}
+			local modes = {}
+			local ok, result = pcall(function()
+				if mobileTouch and w < 900 then
+					for _, client in sim.clients do
+						modes[client] = client.inputMode or (client.ctx and client.ctx.inputMode) or "desktop"
+						client:setInputMode("touch")
+					end
+					sim.scheduler:flushDeferred()
+				end
+				return sim:auditUI(1, { viewport = Vector2.new(w, h) })
+			end)
+			for client, mode in modes do client:setInputMode(mode) end
+			if next(modes) then sim.scheduler:flushDeferred() end
+			if not ok then error(result, 0) end
+			issues = result
 		end
 		totalUiIssues += #issues
 		table.insert(audits, { resolution = res, issues = issues })
@@ -1158,19 +1256,23 @@ function commands.gate(parsed): number
 			fs.writeDir(outDir)
 		end
 		sim:setViewport(1280, 720)
+		sim:stepFrames(1, fps)
 		local rDesk = captureOne(sim, outDir .. "/desktop_1280x720.png", { view = "client:1", noTelemetry = noTelemetry })
 		table.insert(captures, { name = "desktop_1280x720.png", path = outDir .. "/desktop_1280x720.png", ok = rDesk.ok })
 
-		sim:setViewport(667, 375)
-		local rMob = captureOne(sim, outDir .. "/mobile_667x375.png", { view = "client:1", noTelemetry = noTelemetry })
-		table.insert(captures, { name = "mobile_667x375.png", path = outDir .. "/mobile_667x375.png", ok = rMob.ok })
-
-		sim:setViewport(1280, 720)
 		local eye, target = Snapshot.computeOverviewCamera(sim, "client:1")
 		sim:setCamera(eye, target)
 		local rOver = captureOne(sim, outDir .. "/overview.png", { view = "client:1", noTelemetry = noTelemetry })
 		sim:clearCameraOverride()
 		table.insert(captures, { name = "overview.png", path = outDir .. "/overview.png", ok = rOver.ok })
+
+		sim:setViewport(667, 375)
+		if mobileTouch then
+			for _, client in sim.clients do client:setInputMode("touch") end
+		end
+		sim:stepFrames(2, fps)
+		local rMob = captureOne(sim, outDir .. "/mobile_667x375.png", { view = "client:1", noTelemetry = noTelemetry })
+		table.insert(captures, { name = "mobile_667x375.png", path = outDir .. "/mobile_667x375.png", ok = rMob.ok })
 	end
 
 	local summary = summarize(sim, parsed)
@@ -1226,6 +1328,9 @@ function commands.gate(parsed): number
 			))
 			if rep.note then
 				print("    " .. rep.note)
+			end
+			if rep.skippedNonProject then
+				print(string.format("    skipped %d non-project Luau file(s)", rep.skippedNonProject))
 			end
 			local perFile, order = {}, {}
 			for _, d in analyzeResult.diagnostics do
@@ -1364,6 +1469,7 @@ function commands.inspect(parsed): number
 	local data = loadAgentTools().inspect(sim, {
 		filter = parsed.opts.filter,
 		maxGui = toNumber(parsed.opts["max-gui"], 80),
+		audit = parsed.opts.audit == true,
 	}) or {}
 	data.ok = (actResult == nil or actResult.ok) and (scenarioResult == nil or scenarioResult.ok)
 	if actResult then

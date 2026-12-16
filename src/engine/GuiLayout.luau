@@ -53,6 +53,7 @@ local SUPER = {
 	TextBox = "GuiObject",
 	GuiObject = "GuiBase2d",
 	ScreenGui = "LayerCollector",
+	SurfaceGui = "LayerCollector",
 	LayerCollector = "GuiBase2d",
 	GuiBase2d = "GuiBase",
 	UIListLayout = "UIGridStyleLayout",
@@ -473,6 +474,24 @@ local function cacheKey(viewport: any, guiInset: any?): string
 	return `{viewport.X}x{viewport.Y}|{ins}`
 end
 
+-- Appends one LayerCollector's records to `order` in paint order (Sibling or Global ZIndex).
+local function appendPaintOrder(sg: any, recs: { any }, order: { any })
+	local global = enumName(get(sg, "ZIndexBehavior"), "Sibling") == "Global"
+	table.sort(recs, function(a, b)
+		if not global then
+			return a.paintSeq < b.paintSeq
+		end
+		if a.zIndex ~= b.zIndex then
+			return a.zIndex < b.zIndex
+		end
+		return a.treeSeq < b.treeSeq
+	end)
+	for _, r in recs do
+		r.effectiveZIndex = if global then r.zIndex else r.paintSeq
+		table.insert(order, r)
+	end
+end
+
 function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 	viewport = viewport or DEFAULT_VIEWPORT
 	local key = cacheKey(viewport, guiInset)
@@ -531,29 +550,7 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 			clip = rect(0, 0, viewport.X, viewport.Y),
 		}, sg, result, state)
 
-		local global = enumName(get(sg, "ZIndexBehavior"), "Sibling") == "Global"
-		local recs = state.recs
-		if global then
-			table.sort(recs, function(a, b)
-				if a.zIndex ~= b.zIndex then
-					return a.zIndex < b.zIndex
-				end
-				return a.treeSeq < b.treeSeq
-			end)
-			for _, r in recs do
-				r.effectiveZIndex = r.zIndex
-			end
-		else
-			table.sort(recs, function(a, b)
-				return a.paintSeq < b.paintSeq
-			end)
-			for _, r in recs do
-				r.effectiveZIndex = r.paintSeq
-			end
-		end
-		for _, r in recs do
-			table.insert(result.order, r)
-		end
+		appendPaintOrder(sg, state.recs, result.order)
 	end
 
 	self._cache[playerGui] = { key = key, result = result }
@@ -653,72 +650,131 @@ local function color3Array(c: any, default: { number }): { number }
 	return default
 end
 
+local function recordToDrawItem(rec: any): any
+	local inst = rec.inst
+	local w, h = rec.absSize.X, rec.absSize.Y
+	local sc = rec.childScale or 1
+	local corner = 0
+	local uiCorner = findChildOfClass(inst, "UICorner")
+	if uiCorner then
+		local cr = get(uiCorner, "CornerRadius")
+		local m = math.min(w, h)
+		if cr then
+			corner = math.clamp(cr.Scale * m + cr.Offset * sc, 0, m / 2)
+		end
+	end
+	local strokeColor, strokeThickness, strokeTransparency = { 0, 0, 0 }, 0, 1
+	local stroke = findChildOfClass(inst, "UIStroke")
+	if stroke and get(stroke, "Enabled", true) ~= false then
+		strokeColor = color3Array(get(stroke, "Color"), { 0, 0, 0 })
+		strokeThickness = get(stroke, "Thickness", 1) * sc
+		strokeTransparency = get(stroke, "Transparency", 0)
+	end
+	local text, textColor, textTransparency, textSize = "", { 0, 0, 0 }, 1, 0
+	local textScaled, textWrapped, richText, xAlign, yAlign = false, false, false, "Center", "Center"
+	if hasText(inst) then
+		text = tostring(get(inst, "Text", ""))
+		textColor = color3Array(get(inst, "TextColor3"), { 0, 0, 0 })
+		textTransparency = get(inst, "TextTransparency", 0)
+		textSize = get(inst, "TextSize", 14) * sc
+		textScaled = get(inst, "TextScaled", false) == true
+		textWrapped = get(inst, "TextWrapped", false) == true
+		richText = get(inst, "RichText", false) == true
+		xAlign = enumName(get(inst, "TextXAlignment"), "Center")
+		yAlign = enumName(get(inst, "TextYAlignment"), "Center")
+	end
+	local clip = rec.clipRect
+	return {
+		id = tostring(get(inst, "__simId", "")),
+		name = tostring(get(inst, "Name", "")),
+		className = tostring(get(inst, "ClassName", "")),
+		path = fullName(inst),
+		rect = { rec.absPos.X, rec.absPos.Y, w, h },
+		clip = { clip.x, clip.y, clip.w, clip.h },
+		zIndex = rec.effectiveZIndex,
+		displayOrder = rec.displayOrder,
+		bgColor = color3Array(get(inst, "BackgroundColor3"), { 1, 1, 1 }),
+		bgTransparency = get(inst, "BackgroundTransparency", 0),
+		cornerRadius = corner,
+		strokeColor = strokeColor,
+		strokeThickness = strokeThickness,
+		strokeTransparency = strokeTransparency,
+		text = text,
+		textColor = textColor,
+		textTransparency = textTransparency,
+		textSize = textSize,
+		textScaled = textScaled,
+		textWrapped = textWrapped,
+		richText = richText,
+		textXAlign = xAlign,
+		textYAlign = yAlign,
+		interactive = isInteractive(inst),
+	}
+end
+
 function GuiLayout:buildDrawList(playerGui: any, viewport: any?, guiInset: any?): { any }
 	local res = self:computeAll(playerGui, viewport, guiInset)
 	local out = {}
 	for _, rec in res.order do
-		if not (rec.effectiveVisible and screenEnabled(res, rec)) then
-			continue
+		if rec.effectiveVisible and screenEnabled(res, rec) then
+			table.insert(out, recordToDrawItem(rec))
 		end
-		local inst = rec.inst
-		local w, h = rec.absSize.X, rec.absSize.Y
-		local sc = rec.childScale or 1
-		local corner = 0
-		local uiCorner = findChildOfClass(inst, "UICorner")
-		if uiCorner then
-			local cr = get(uiCorner, "CornerRadius")
-			local m = math.min(w, h)
-			if cr then
-				corner = math.clamp(cr.Scale * m + cr.Offset * sc, 0, m / 2)
-			end
-		end
-		local strokeColor, strokeThickness, strokeTransparency = { 0, 0, 0 }, 0, 1
-		local stroke = findChildOfClass(inst, "UIStroke")
-		if stroke and get(stroke, "Enabled", true) ~= false then
-			strokeColor = color3Array(get(stroke, "Color"), { 0, 0, 0 })
-			strokeThickness = get(stroke, "Thickness", 1) * sc
-			strokeTransparency = get(stroke, "Transparency", 0)
-		end
-		local text, textColor, textTransparency, textSize = "", { 0, 0, 0 }, 1, 0
-		local textScaled, textWrapped, xAlign, yAlign = false, false, "Center", "Center"
-		if hasText(inst) then
-			text = tostring(get(inst, "Text", ""))
-			textColor = color3Array(get(inst, "TextColor3"), { 0, 0, 0 })
-			textTransparency = get(inst, "TextTransparency", 0)
-			textSize = get(inst, "TextSize", 14) * sc
-			textScaled = get(inst, "TextScaled", false) == true
-			textWrapped = get(inst, "TextWrapped", false) == true
-			xAlign = enumName(get(inst, "TextXAlignment"), "Center")
-			yAlign = enumName(get(inst, "TextYAlignment"), "Center")
-		end
-		local clip = rec.clipRect
-		table.insert(out, {
-			id = tostring(get(inst, "__simId", "")),
-			name = tostring(get(inst, "Name", "")),
-			className = tostring(get(inst, "ClassName", "")),
-			path = fullName(inst),
-			rect = { rec.absPos.X, rec.absPos.Y, w, h },
-			clip = { clip.x, clip.y, clip.w, clip.h },
-			zIndex = rec.effectiveZIndex,
-			displayOrder = rec.displayOrder,
-			bgColor = color3Array(get(inst, "BackgroundColor3"), { 1, 1, 1 }),
-			bgTransparency = get(inst, "BackgroundTransparency", 0),
-			cornerRadius = corner,
-			strokeColor = strokeColor,
-			strokeThickness = strokeThickness,
-			strokeTransparency = strokeTransparency,
-			text = text,
-			textColor = textColor,
-			textTransparency = textTransparency,
-			textSize = textSize,
-			textScaled = textScaled,
-			textWrapped = textWrapped,
-			textXAlign = xAlign,
-			textYAlign = yAlign,
-			interactive = isInteractive(inst),
-		})
 	end
 	return out
+end
+
+-- Draw list for a SurfaceGui in canvas pixels. Uncached: never touches self._cache.
+function GuiLayout:buildSurfaceDrawList(surfaceGui: any, canvasSizeOverride: any?): { any }
+	local canvas = canvasSizeOverride or get(surfaceGui, "CanvasSize", Vector2.new(800, 600))
+	local result = { records = {}, contentSizes = {}, order = {} }
+	local state = {
+		treeSeq = 0,
+		paintSeq = 0,
+		recs = {},
+		displayOrder = 0,
+		sgIndex = 1,
+		inset = ZERO2,
+		viewport = canvas,
+	}
+	self:_processContainer(surfaceGui, {
+		pos = ZERO2,
+		size = canvas,
+		scale = 1,
+		visible = get(surfaceGui, "Enabled", true) ~= false,
+		rot = 0,
+		clip = rect(0, 0, canvas.X, canvas.Y),
+	}, surfaceGui, result, state)
+	appendPaintOrder(surfaceGui, state.recs, result.order)
+	local out = {}
+	for _, rec in result.order do
+		if rec.effectiveVisible then
+			table.insert(out, recordToDrawItem(rec))
+		end
+	end
+	return out
+end
+
+-- shortcut: 0.54em average glyph width, not real font metrics; use measured advances if it misfires.
+local function textOverflows(rec: any, text: string): boolean
+	if (utf8.len(text) or #text) <= 2 then
+		return false -- icon glyphs
+	end
+	if get(rec.inst, "RichText", false) == true then
+		text = (string.gsub(text, "<[^>]*>", ""))
+	end
+	local w, h = rec.absSize.X, rec.absSize.Y
+	local textSize = get(rec.inst, "TextSize", 14) * (rec.childScale or 1)
+	local wrapped = get(rec.inst, "TextWrapped", false) == true
+	local lines, widest = 0, 0
+	for _, line in string.split(text, "\n") do
+		local width = (utf8.len(line) or #line) * textSize * 0.54
+		widest = math.max(widest, width)
+		lines += if wrapped then math.max(1, math.ceil(width / math.max(1, w))) else 1
+	end
+	if not wrapped and widest > w * 1.15 + 6 then
+		return true
+	end
+	return lines * textSize * 1.1 > h * 1.25 + 6
 end
 
 function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any }
@@ -736,7 +792,20 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 	end
 
 	local buttonsByParent = {}
-	for _, rec in res.order do
+	local textByParent = {}
+	local smallScreen = vp.X <= 900 or vp.Y <= 500
+	local hasMultiOrder, firstOrder = false, nil
+	for _, scr in res.screens do
+		if scr.enabled then
+			if firstOrder == nil then
+				firstOrder = scr.displayOrder
+			elseif scr.displayOrder ~= firstOrder then
+				hasMultiOrder = true
+				break
+			end
+		end
+	end
+	for index, rec in res.order do
 		if not (rec.effectiveVisible and screenEnabled(res, rec)) then
 			continue
 		end
@@ -756,6 +825,45 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 		local textStr = if hasText(inst) then tostring(get(inst, "Text", "")) else ""
 		if (isButton or textStr ~= "") and (w <= 1 or h <= 1) then
 			push("error", "degenerate_size", rec, string.format("degenerate size %.1fx%.1f", w, h))
+		end
+
+		local vr = visibleRect(rec)
+		local onScreen = vr.w > 0 and vr.h > 0
+
+		if smallScreen and isControl and onScreen and get(inst, "Interactable", true) ~= false then
+			if w > 1 and h > 1 and math.min(vr.w, vr.h) < 36 then
+				push("warning", "small_touch_target", rec, string.format("touch target %.0fx%.0f is under 36px", vr.w, vr.h))
+			end
+		end
+
+		local isText = isA(inst, "TextLabel") or isA(inst, "TextButton")
+		if isText and onScreen and textStr ~= "" and get(inst, "TextTransparency", 0) < 0.9 then
+			local parent = get(inst, "Parent")
+			if parent then
+				textByParent[parent] = textByParent[parent] or {}
+				table.insert(textByParent[parent], rec)
+			end
+			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec, textStr) then
+				push("warning", "text_overflow", rec, string.format("text does not fit in %.0fx%.0f", w, h))
+			end
+		end
+
+		if isButton and onScreen and hasMultiOrder then
+			local cx, cy = vr.x + vr.w * 0.5, vr.y + vr.h * 0.5
+			for j = index + 1, #res.order do
+				local later = res.order[j]
+				if later.displayOrder > rec.displayOrder and later.effectiveVisible and screenEnabled(res, later) then
+					local o = visibleRect(later)
+					if
+						cx >= o.x and cx < o.x + o.w and cy >= o.y and cy < o.y + o.h
+						and (get(later.inst, "BackgroundTransparency", 0) < 0.85 or isInteractive(later.inst))
+						and o.w * o.h < vp.X * vp.Y * 0.90 -- full-screen menus cover the HUD on purpose
+					then
+						push("warning", "occluded_interactive", rec, `covered by {fullName(later.inst)}`)
+						break
+					end
+				end
+			end
 		end
 
 		if isButton then
@@ -786,6 +894,28 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 							tostring(get(a.inst, "Name", "?")),
 							area / smaller * 100
 						)
+					)
+				end
+			end
+		end
+	end
+
+	for _, list in textByParent do
+		for i = 1, #list do
+			for j = i + 1, #list do
+				local a, b = list[i], list[j]
+				if isA(a.inst, "GuiButton") and isA(b.inst, "GuiButton") then
+					continue -- reported as overlapping_buttons
+				end
+				local ra, rb = visibleRect(a), visibleRect(b)
+				local inter = intersect(ra, rb)
+				local share = inter.w * inter.h / math.min(ra.w * ra.h, rb.w * rb.h)
+				if share > 0.30 then
+					push(
+						"warning",
+						"overlapping_text",
+						b,
+						string.format("text overlaps sibling %s by %.0f%%", tostring(get(a.inst, "Name", "?")), share * 100)
 					)
 				end
 			end

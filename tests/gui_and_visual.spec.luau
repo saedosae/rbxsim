@@ -503,6 +503,130 @@ return function(t)
 		end)
 	end)
 
+	t.test("UI audit flags small targets, overflowing and overlapping text, and occlusion", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(
+				client,
+				[[
+				new("TextButton", { Name = "Tiny", Text = "x", Size = UDim2.fromOffset(30, 30), Position = UDim2.fromOffset(10, 10) })
+				new("TextLabel", { Name = "Long", Text = "This label is far too long for its box", TextSize = 24,
+					Size = UDim2.fromOffset(80, 30), Position = UDim2.fromOffset(100, 10) })
+				new("TextLabel", { Name = "Fits", Text = "ok then", Size = UDim2.fromOffset(120, 30), Position = UDim2.fromOffset(10, 60) })
+				local group = new("Frame", { Name = "Group", Size = UDim2.fromOffset(200, 40), Position = UDim2.fromOffset(10, 110) })
+				new("TextLabel", { Name = "One", Text = "first", Size = UDim2.fromOffset(100, 40) }, group)
+				new("TextLabel", { Name = "Two", Text = "second", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(20, 0) }, group)
+				new("TextButton", { Name = "Under", Text = "Buy", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(300, 100) })
+
+				local pg = game.Players.LocalPlayer.PlayerGui
+				local function overlay(name, order, props)
+					local screen = Instance.new("ScreenGui")
+					screen.Name = name
+					screen.DisplayOrder = order
+					screen.IgnoreGuiInset = true
+					screen.Parent = pg
+					new("Frame", props, screen)
+				end
+				overlay("Dim", 5, { Name = "Full", Size = UDim2.fromScale(1, 1) })
+			]]
+			)
+			local phone = sim:auditUI(1, { viewport = Vector2.new(667, 375) })
+			t.eq(auditKinds(phone, "Tiny").small_touch_target, "warning")
+			t.eq(auditKinds(sim:auditUI(1, { viewport = Vector2.new(1280, 720) }), "Tiny").small_touch_target, nil)
+			t.eq(auditKinds(phone, "Long").text_overflow, "warning")
+			t.eq(auditKinds(phone, "Fits").text_overflow, nil)
+			t.eq(auditKinds(phone, "Group.Two").overlapping_text, "warning")
+			t.eq(auditKinds(phone, "Under").occluded_interactive, nil, "a full-screen backdrop is not flagged")
+			client:eval([[
+				local screen = Instance.new("ScreenGui")
+				screen.DisplayOrder = 10
+				screen.IgnoreGuiInset = true
+				screen.Parent = game.Players.LocalPlayer.PlayerGui
+				local modal = Instance.new("Frame")
+				modal.Size = UDim2.fromOffset(200, 120)
+				modal.Position = UDim2.fromOffset(280, 100)
+				modal.Parent = screen
+			]])
+			local covered = sim:auditUI(1, { viewport = Vector2.new(667, 375) })
+			t.eq(auditKinds(covered, "Under").occluded_interactive, "warning")
+		end)
+	end)
+
+	t.test("SurfaceGui in Workspace and PlayerGui+Adornee is captured and rendered", function()
+		local sim, cleanup = boot()
+		local dir = tempDir("surface")
+		fs.writeDir(dir)
+		local ok, err = pcall(function()
+			local client = sim.clients[1]
+			client:eval([[
+				local function board(name, parent, adornee, face)
+					local sg = Instance.new("SurfaceGui")
+					sg.Name = name
+					sg.Face = face
+					sg.Adornee = adornee
+					local label = Instance.new("TextLabel")
+					label.Size = UDim2.fromScale(1, 1)
+					label.Text = name
+					label.Parent = sg
+					sg.Parent = parent
+				end
+				local part = Instance.new("Part")
+				part.Name = "Board"
+				part.Anchored = true
+				part.Size = Vector3.new(8, 4, 2)
+				part.Position = Vector3.new(0, 3, 0)
+				part.Parent = workspace
+				board("OnPart", part, nil, Enum.NormalId.Front)
+				board("FromGui", game.Players.LocalPlayer.PlayerGui, part, Enum.NormalId.Back)
+				board("Orphan", game.Players.LocalPlayer.PlayerGui, nil, Enum.NormalId.Back)
+			]])
+			local snap = Snapshot.capture(sim, "client:1")
+			local byFace = {}
+			for _, sg in snap.fx.surfaceGuis do
+				byFace[sg.face] = sg
+			end
+			t.eq(#snap.fx.surfaceGuis, 2, "a SurfaceGui with no BasePart adornee is skipped")
+			t.eq(byFace.Front.items[1].text, "OnPart")
+			t.eq(byFace.Back.items[1].text, "FromGui")
+			t.eq(byFace.Front.canvasSize, { 800, 600 })
+			t.eq(byFace.Front.corners[1], { 4, 5, -1 }, "Front top-left is at +X, seen from -Z")
+			t.eq(byFace.Back.corners[1], { -4, 5, 1 })
+			client:eval([[
+				local part = workspace.Board
+				local pps = Instance.new("SurfaceGui")
+				pps.Name = "StudBoard"
+				pps.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+				pps.PixelsPerStud = 25
+				pps.ZOffset = 2
+				local rt = Instance.new("TextLabel")
+				rt.Size = UDim2.fromScale(1, 1)
+				rt.RichText = true
+				rt.Text = "<b>Hi</b>"
+				rt.Parent = pps
+				pps.Parent = part
+			]])
+			local snap2 = Snapshot.capture(sim, "client:1")
+			local stud = nil
+			for _, sg in snap2.fx.surfaceGuis do
+				if sg.zOffset == 2 then stud = sg end
+			end
+			t.ok(stud ~= nil, "SurfaceGui with ZOffset emitted")
+			t.eq(stud.canvasSize, { 200, 100 }, "8x4 part at 25 PixelsPerStud -> 200x100")
+			t.eq(stud.items[1].richText, true)
+			local jsonPath, pngPath = dir .. "/snap.json", dir .. "/out.png"
+			fs.writeFile(jsonPath, serde.encode("json", snap))
+			local result = process.exec("python", { ROOT .. "/renderer/render.py", "--input", jsonPath, "--png", pngPath })
+			t.ok(result.ok, result.stderr)
+			t.ok(fs.isFile(pngPath))
+		end)
+		pcall(fs.removeDir, dir)
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
 	-----------------------------------------------------------------------
 	-- Snapshot
 	-----------------------------------------------------------------------
