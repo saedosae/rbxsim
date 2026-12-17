@@ -290,6 +290,7 @@ for _,method in {"fireServer","fireClient","fireAllClients","invokeServer","invo
 			for _,client in self.world.clients do
 				if client.serverPlayer==player then return route(self,client,remote,false,invoke,select(2,...)) end
 			end
+			if not invoke and typeof(player)=="table" and player.__className=="Player" then return end
 			error("Player is not connected")
 		end
 	end

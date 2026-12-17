@@ -36,6 +36,8 @@ rbxsim gate MyIdea --analyze --capture-dir _preview   # pre-Studio quality gate
 rbxsim inspect MyIdea --act "clickText:Buy; wait:0.5" --json
 rbxsim diff MyIdea --overlay staged --capture-dir _preview
 rbxsim fuzz MyIdea --exploit-remotes --seed 1
+rbxsim gate MyIdea --write-baseline .rbxsim/baseline.json   # record known issues once
+rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz-remotes --diff-overlay --json
 ```
 
 ## Architecture
@@ -66,24 +68,60 @@ rbxsim fuzz MyIdea --exploit-remotes --seed 1
 | Command | Purpose |
 |---|---|
 | `proto <dir> [--template basic\|arena\|tycoon] [--port N] [--force]` | Scaffold a playable Rojo project. Refuses to overwrite without `--force`. |
-| `gate <project> [--overlay DIR]... [--analyze] [--strict-analyze] [--luau-lsp PATH] [--mobile-touch] [--scenario FILE] [--act STR]... [--capture-dir DIR] [--strict-ui] [--json]` | Analyzer, 2-player boot with profiler, responsive UI audits, and desktop, overview, and mobile captures. |
-| `inspect <project> [--seconds S] [--act STR]... [--filter TEXT] [--max-gui N] [--audit] [--json]` | Dump GUI rects, workspace models and bounds, players and leaderstats, remote traffic, and diagnostics. |
-| `diff <project> --overlay DIR... [--seconds S] [--capture-dir DIR] [--json]` | Compare the project with and without a patch. Writes `baseline.png`, `patched.png`, `diff.png`. |
-| `fuzz <project> [--seed N] [--steps N] [--exploit-remotes] [--no-churn] [--json]` | Seeded button clicks, player churn and hostile remote arguments. |
+| `gate <project> [--overlay DIR]... [--analyze] [--strict-analyze] [--luau-lsp PATH] [--mobile-touch] [--scenario FILE] [--act STR]... [--capture-dir DIR] [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--baseline none\|boot\|FILE] [--write-baseline FILE] [--fuzz-remotes] [--diff-overlay] [--probe-module PATH] [--isolate] [--chunk-warn-lines N] [--no-studio\|--prod] [--json]` | Analyzer, 2-player boot with profiler, responsive UI audits, captures, and the one-shot agent loop (baselines, remote fuzzing, overlay diff). |
+| `inspect <project> [--seconds S] [--act STR]... [--diff-act] [--filter TEXT] [--max-gui N] [--audit] [--latency MS] [--fail-datastore PAT]... [--json]` | Dump GUI rects, workspace models and bounds, players and leaderstats, remote traffic, and diagnostics. `--diff-act` reports what the `--act` script changed. |
+| `diff <project> --overlay DIR... \| --against-flag "<opt> [val]"... [--seconds S] [--act STR]... [--resolutions WxH,...] [--capture-dir DIR] [--json]` | Compare the project with and without a patch or a single flag. Writes `baseline.png`, `patched.png`, `diff.png`. |
+| `fuzz <project> [--seed N] [--steps N] [--exploit-remotes] [--no-churn] [--act STR]... [--allow-remote PAT]... [--deny-remote PAT]... [--remote-types all\|event\|function] [--latency MS] [--no-studio\|--prod] [--json]` | Seeded button clicks, player churn and hostile remote arguments. `--act` reaches controls behind navigation first. |
 | `test <project> <scenario.luau> [--allow-errors]` | Run a deterministic scenario script. |
 | `boot <project> [--players N] [--seconds S] [--profile] [--audit-resolutions WxH,...]` | Boot, advance time, fail on runtime errors. |
 | `capture <project> [--png F] [--sheet F] [--mp4 F] [--view client:1] [--resolution WxH] [--overview] [--act STR]...` | Render what the game looks like. |
 | `serve <project> [--port N] [--players N] [--no-watch]` | Live inspector with hot reload. |
 | `eval <project> [--dm server\|client] (--code S \| --file F)` | Evaluate Luau in one VM. |
 | `selftest` | Run the spec suite. |
+| `--version` | Print the CLI version and exit 0. `rbxsim gate --help` / `fuzz --help` print focused help. |
 
 `gate --analyze` defaults to touched files with `--overlay` and all mapped Rojo `$path` roots otherwise. Set `--analyze-scope touched` without an overlay to use Git changes and untracked files. Non-project overlay scripts are counted in `skippedNonProject`. Warnings pass by default. Use `--strict-analyze` to fail on warnings and `--luau-lsp PATH` or `RBXSIM_LUAU_LSP` to pin the analyzer binary.
 
 `gate --mobile-touch` uses touch input for audits below 900 pixels wide and for the mobile capture. Captures run in desktop, overview, and mobile order and allow responsive listeners to settle before the desktop and mobile shots.
 
-`inspect --json` includes `screenGuis` with enabled state and visible counts, `surfaceGuis` with adornment and visible text, and `diagnostics.hangingWaits` with parent, child name, timing, and VM fields. Add `--audit` for `uiAudit.total` and `uiAudit.issues`.
+### Baseline-aware gate
 
-**Exit codes.** `gate` exits 1 on analyze errors, a failed scenario or `--act` step, runtime errors, or UI issues under `--strict-ui`; performance budgets and hanging `WaitForChild` counts are reported only. `inspect` exits 1 when an `--act` step or assertion fails. `diff` exits 1 when the patch introduces errors or UI issues. `fuzz` exits 1 when a remote handler or button crashes. Unknown commands and options exit 2.
+Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` fail only on new ones:
+
+```sh
+rbxsim gate . --write-baseline .rbxsim/baseline.json   # always passes; records ui[] and waits[]
+rbxsim gate . --strict --overlay ../staged             # fails only on new UI issues / waits
+```
+
+`.rbxsim/baseline.json` is picked up automatically when no `--baseline` is given; `--baseline none` disables tracking and `--baseline boot` audits the unpatched project in the same run (requires `--overlay`, otherwise exit 2). Baselines are `version: 1` JSON; fingerprints carry resolution, kind and instance path but no pixels, so a 1px layout drift stays "known". A bad version fails cleanly with exit 1.
+
+### One-shot agent gate
+
+One command runs the whole pre-Studio loop and exits 1 if anything fails:
+
+```sh
+rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
+  --fuzz-remotes --seed 1 --diff-overlay --probe-module src/shared/Net.luau --json
+```
+
+| Flag | Effect |
+|---|---|
+| `--strict` | Shorthand for `--strict-ui --strict-waits` |
+| `--strict-perf` | Fails on `--max-avg-step-ms` / `--max-frame-descendants` breaches (`PERF WARN` prints either way) |
+| `--fuzz-remotes [--fuzz-steps N] [--seed N]` | Exploit-fuzz remotes after boot; `--allow-remote` / `--deny-remote` / `--remote-types` narrow the set |
+| `--diff-overlay` | Diff this boot against the unpatched baseline (needs `--overlay`) |
+| `--probe-module PATH` | Require one module in a fresh VM, report `{ ok, error, elapsedMs }`, exit |
+| `--isolate` | Re-run the gate in a child Lune process with a breadcrumb file so a native crash reports its phase |
+| `--chunk-warn-lines N` / `--chunk-warn-kb N` | Report `chunkWarnings` for large scripts without failing |
+| `--no-studio` / `--prod` | `RunService:IsStudio()` is false, so dev-only handlers are skipped |
+
+`inspect --json` includes `screenGuis` with enabled state and visible counts, `surfaceGuis` with adornment and visible text, and `diagnostics.hangingWaits` with parent, child name, timing, and VM fields. Add `--audit` for `uiAudit.total` and `uiAudit.issues`, `--filter` to narrow GUI, remotes, errors and waits together, and `--diff-act` to report `changed.leaderstats`, `changed.remotesFired`, GUI text/added/removed and new errors after the `--act` script.
+
+`diff --against-flag "<opt> [val]"` runs the baseline without that flag and the patched run with it, so one flag (e.g. `--fail-datastore ".*"`) can be diffed without an overlay. `--act` is symmetric: both runs execute it, so state changes alone are never reported as regressions. Plain mode prints the failing error text, not just a count.
+
+`fuzz --act` reaches controls behind a navigation step. `--allow-remote` / `--deny-remote` take glob patterns and `--remote-types all|event|function` filters by class. Crashes are deduped by `(kind, target)` with every payload kept in `allCrashes`, delayed errors are drained after the last step (so `--latency` is honoured), plain output prints the remote path plus a `repro:` line, and a run that tested nothing prints a `WARN` and sets `didNothing`.
+
+**Exit codes.** `gate` exits 1 on analyze errors, a failed scenario or `--act` step, runtime errors, new UI issues under `--strict-ui`, new hanging waits under `--strict-waits`, perf breaches under `--strict-perf`, diff regressions under `--diff-overlay`, fuzz crashes under `--fuzz-remotes`, or an `--isolate` crash; performance budgets and hanging `WaitForChild` counts only report without the matching `--strict-*` flag. `inspect` exits 1 when an `--act` step or assertion fails. `diff` exits 1 when the patch introduces errors or UI issues. `fuzz` exits 1 when a remote handler or button crashes. Unknown commands and options exit 2, and `gate --baseline boot` / `--diff-overlay` without `--overlay` exit 2; a missing `--overlay` directory, a missing baseline file, or a bad baseline version exits 1.
 
 ## `--act` DSL
 

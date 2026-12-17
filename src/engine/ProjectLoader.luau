@@ -68,59 +68,156 @@ local function assertContained(base, target)
 	return t
 end
 
--- Merge physical directories at lookup time so even entirely new overlay subtrees work.
-local function filesystem(root, overlays)
-	local function candidates(path)
-		local normPath = Loader.normalize(path)
-		local choices = {normPath}
-		local relative = relativeTo(root, normPath)
-		if not relative then return choices end
-		for _,dir in overlays do
-			if pathKey(relative):sub(1,4) == "src/" then
-				local c = Loader.normalize(dir.."/"..relative:sub(5))
-				if pcall(assertContained, dir, c) then table.insert(choices, c) end
-			end
-			local c = Loader.normalize(dir.."/"..relative)
-			if pcall(assertContained, dir, c) then table.insert(choices, c) end
+function Loader.resolveProjectManifest(projectPath)
+	local path=toAbsolute(projectPath)
+	if fs.isDir(path) then path=Loader.normalize(path.."/default.project.json") end
+	return path,dirname(path)
+end
+
+function Loader.resolveOverlays(projectPath,overlays)
+	local manifest,root=Loader.resolveProjectManifest(projectPath)
+	local result={files={},skippedNonProject={},conflicts={},manifest=manifest,root=root}
+	local dirs={}
+	for _,path in overlays or {} do
+		local dir=toAbsolute(path)
+		assert(path~="" and (fs.isDir(dir) or fs.isFile(dir)), "overlay path does not exist: "..path)
+		table.insert(dirs,dir)
+		local candidate=if fs.isDir(dir) then dir.."/"..relativeTo(root,manifest) else dir
+		if fs.isFile(candidate) and pathKey(candidate:match("[^/]+$"))==pathKey(relativeTo(root,manifest)) then
+			result.manifest=candidate
 		end
-		return choices
 	end
-	local files, listings = {}, {}
-	local function file(path)
-		if files[path] ~= nil then return files[path] or nil end
-		local choices = candidates(path)
-		for i=#choices,1,-1 do
-			if fs.isFile(choices[i]) then
-				files[path] = choices[i]
-				return choices[i]
-			end
+	if #dirs==0 then return result end
+	local roots={}
+	local function collect(node)
+		local sub=node["$path"]
+		if type(sub)=="table" then sub=sub.optional end
+		if sub then table.insert(roots,assertContained(root,Loader.normalize(root.."/"..sub))) end
+		for key,child in node do
+			if key:sub(1,1)~="$" and type(child)=="table" then collect(child) end
 		end
-		files[path] = false
 	end
-	local function list(path)
-		if listings[path] ~= nil then return listings[path] or nil end
-		local entries
-		for _,dir in candidates(path) do
-			if fs.isDir(dir) then
-				entries = entries or {}
-				for _,name in fs.readDir(dir) do entries[name]=true end
-			end
+	if manifest:match("%.json$") then collect(serde.decode("json",fs.readFile(result.manifest)).tree) end
+	local function mapped(rel)
+		local absolute=Loader.normalize(root.."/"..rel)
+		if pathKey(absolute)==pathKey(manifest) then return true end
+		for _,base in roots do
+			if relativeTo(base,absolute)~=nil then return true end
 		end
-		if pathKey(path)==pathKey(Loader.normalize(root.."/src")) then
-			for _,dir in overlays do
-				for _,folder in {"server","client","shared"} do
-					if fs.isDir(dir.."/"..folder) then
-						entries=entries or {}
-						entries[folder]=true
-					end
+		return false
+	end
+	local winners={}
+	for _,dir in dirs do
+		local function visit(path,rel)
+			if fs.isDir(path) then
+				local names=fs.readDir(path)
+				table.sort(names)
+				for _,name in names do
+					if name:sub(1,1)~="." then visit(path.."/"..name,if rel=="" then name else rel.."/"..name) end
+				end
+				return
+			end
+			local canonical=pathKey(rel):sub(1,4)=="src/"
+			if not canonical and not mapped(rel) and mapped("src/"..rel) then rel="src/"..rel end
+			local entry={logicalPath=rel,physicalPath=path,overlayDir=dir,inProject=mapped(rel)}
+			local key=pathKey(rel)
+			local old=winners[key]
+			if old then
+				if old.overlayDir==dir and not canonical and pathKey(relativeTo(dir,old.physicalPath) or ""):sub(1,4)=="src/" then
+					entry,old=old,entry
+				end
+				table.insert(result.conflicts,{logicalPath=rel,winner=entry.physicalPath,loser=old.physicalPath})
+			end
+			winners[key]=entry
+		end
+		if fs.isDir(dir) then
+			visit(dir,"")
+		else
+			-- A single-file overlay keeps the project root suffix, preferring an existing
+			-- target in the project before falling back to mapped-root or well-known suffixes.
+			local rel=dir:match("[^/]+$")
+			local existingMatch, mappedMatch = nil, nil
+			local suffix=dir
+			while suffix:find("/",1,true) do
+				suffix=suffix:match("^[^/]*/(.*)$")
+				if mapped(suffix) and fs.isFile(root.."/"..suffix) then
+					existingMatch = suffix
+					break
+				elseif mapped("src/"..suffix) and fs.isFile(root.."/src/"..suffix) then
+					existingMatch = "src/"..suffix
+					break
+				elseif not mappedMatch and (mapped(suffix) or mapped("src/"..suffix)) then
+					mappedMatch = suffix
 				end
 			end
+			local tail = nil
+			for _, seg in { "/src/", "/server/", "/client/", "/shared/" } do
+				local pos = nil
+				local searchFrom = 1
+				while true do
+					local found = string.find(dir, seg, searchFrom, true)
+					if not found then break end
+					pos = found
+					searchFrom = found + 1
+				end
+				if pos then
+					tail = string.sub(dir, pos + 1)
+					break
+				end
+			end
+			rel = existingMatch or tail or mappedMatch or rel
+			visit(dir,rel)
 		end
-		listings[path] = entries or false
+	end
+	for _,key in sorted(winners) do
+		local entry=winners[key]
+		table.insert(result.files,entry)
+		if not entry.inProject then table.insert(result.skippedNonProject,entry.logicalPath) end
+	end
+	return result
+end
+
+-- Index the winners once, including virtual directories introduced by a patch.
+local function filesystem(root,resolution)
+	local files,children={},{}
+	for _,entry in resolution.files do
+		if not entry.inProject then continue end
+		local path=Loader.normalize(root.."/"..entry.logicalPath)
+		files[pathKey(path)]=entry.physicalPath
+		while pathKey(path)~=pathKey(root) do
+			local parent,name=dirname(path),path:match("[^/]+$")
+			local key=pathKey(parent)
+			children[key]=children[key] or {}
+			children[key][pathKey(name)]=name
+			path=parent
+		end
+	end
+	local function file(path)
+		local key=pathKey(path)
+		if files[key]==nil then files[key]=if fs.isFile(path) then path else false end
+		return files[key] or nil
+	end
+	local function list(path)
+		local added=children[pathKey(path)]
+		local exists=fs.isDir(path)
+		if not added and not exists then return nil end
+		local entries, seenKeys={}, {}
+		if exists then
+			for _,name in fs.readDir(path) do
+				entries[name]=true
+				seenKeys[pathKey(name)]=true
+			end
+		end
+		for key,name in added or {} do
+			if not seenKeys[key] then entries[name]=true end
+		end
 		return entries
 	end
 	return file,list
 end
+
+local latestMetrics={}
+function Loader.getChunkMetrics() return table.clone(latestMetrics) end
 
 local descriptors = {}
 local function properties(class)
@@ -183,18 +280,25 @@ end
 
 function Loader.load(projectPath, game, ctx, opts)
 	opts=opts or {}
-	local path=toAbsolute(projectPath)
-	if fs.isDir(path) then path=Loader.normalize(path.."/default.project.json") end
-	local root=dirname(path)
-	local overlays={}
-	for _,dir in opts.overlays or {} do table.insert(overlays,toAbsolute(dir)) end
-	local file,list=filesystem(root,overlays)
-	local result={dataModel=game,projectName=opts.projectName or root:match("[^/]+$"),placeId=game.PlaceId,scripts={},sourceMap={},byPath={}}
+	local path,root=Loader.resolveProjectManifest(projectPath)
+	local resolution=Loader.resolveOverlays(path,opts.overlays)
+	local file,list=filesystem(root,resolution)
+	latestMetrics={}
+	local result={root=root,overlayResolution=resolution,chunkMetrics=latestMetrics,dataModel=game,projectName=opts.projectName or root:match("[^/]+$"),placeId=game.PlaceId,scripts={},sourceMap={},byPath={}}
 	local function source(obj,logical,physical)
 		obj.__sourceFile=physical
 		obj.__logicalFile=logical
 		result.sourceMap[obj]=physical
 		result.byPath[logical]=obj
+		local code=obj.Source or ""
+		local _,breaks=code:gsub("\n","")
+		local lines=breaks+(if code:sub(-1)=="\n" then 0 else 1)
+		local large=lines>=(opts.chunkLineThreshold or 10000) or #code>=(opts.chunkByteThreshold or 512*1024)
+		local topTable=large and (code:find("^return%s*{") or code:find("\nreturn%s*{")
+			or code:find("^local%s+[%w_]+%s*=%s*{") or code:find("\nlocal%s+[%w_]+%s*=%s*{"))~=nil
+		table.insert(result.chunkMetrics,{logicalPath=logical,physicalPath=physical,bytes=#code,lines=lines,
+			large=large,largeTopLevelTable=topTable,
+			warning=if large then "Large chunk: isolate large tables in builder functions for Lune 0.10.4 stability" else nil})
 	end
 	local function hydrate(roots,parent,logical,physical,rename)
 		local mapped,ordered={},{}

@@ -406,6 +406,127 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- ProjectLoader
 	-----------------------------------------------------------------------
+	t.test("Content assets, pathfinding, production mode and guarded datastore faults", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/server/Main.server.luau"] = "warn('ready')",
+			["src/shared/Util.luau"] = "return true",
+		}, function(root)
+			local sim = SimWorld.boot(root, { isStudio=false, seed=77, failAssets={"999"}, failDataStore={"Broken"} })
+			for _,vm in {sim.server, sim.clients[1]} do
+				t.eq(vm.services.RunService:IsStudio(), false)
+				t.eq(vm:eval("return typeof(Content.none)"), "Content")
+				t.eq(vm:eval("return Instance.fromExisting(Instance.new('Part')).ClassName"), "Part")
+			end
+			t.eq(sim:evalServer("return math.random()"), sim.clients[1]:eval("return math.random()"))
+			t.eq(sim:getWarnings()[1].text, "ready")
+			local assets = sim.server.services.AssetService
+			local content = Datatypes.Content.fromAssetId(42)
+			t.eq(assets:CreateMeshPartAsync(content).MeshId, content.Uri)
+			t.eq(#assets:CreateEditableMeshAsync(content):GetVertices(), 0)
+			t.eq(assets:CreateSurfaceAppearance().ClassName, "SurfaceAppearance")
+			t.throws(function() assets:CreateMeshPartAsync(Datatypes.Content.fromAssetId(999)) end, "403")
+			local path = sim.server.services.PathfindingService:CreatePath({})
+			t.ok(path.Blocked.Connect ~= nil)
+			path:ComputeAsync(Vector3.zero, Vector3.one)
+			t.eq(path.Status, Enum.PathStatus.Success)
+			t.eq(path:GetWaypoints()[1].Action, Enum.PathWaypointAction.Walk)
+			t.eq(path:GetWaypoints()[2].Position, Vector3.one)
+			t.eq(sim:evalServer([[return pcall(function() game:GetService("DataStoreService"):GetDataStore("Broken"):GetAsync("key") end)]]), false)
+			local store = sim.server.services.DataStoreService:GetDataStore("Good")
+			store:IncrementAsync("key")
+			t.eq(#sim:getDatastoreLog(), 2)
+			t.eq(sim:getDatastoreLog()[2].op, "IncrementAsync")
+			t.eq(#sim:getDatastoreFailed(), 1)
+			local failure = sim:getDatastoreFailed()[1]
+			t.eq(failure.store, "Broken")
+			t.eq(failure.key, "key")
+			t.ok(failure.error ~= nil)
+			sim:destroy()
+		end)
+	end)
+
+	t.test("Overlay winners, chunk warnings and yielding module breadcrumbs", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/server/Main.server.luau"] = "return",
+			["src/shared/A.luau"] = "task.wait() return require(script.Parent.B)",
+			["patch/shared/B.luau"] = "error('shadowed')",
+			["patch/src/shared/B.luau"] = "return {1,2}",
+			["patch/notes.txt"] = "ignore",
+			["last/shared/B.luau"] = "return {3}",
+			["case/SRC/SHARED/b.luau"] = "return {4}",
+		}, function(root)
+			local patch = root.."/patch"
+			t.throws(function() SimWorld.boot(root, {overlays={patch,root.."/missing"}}) end, "overlay path does not exist")
+			local resolved = Loader.resolveOverlays(root, {patch,root.."/last"})
+			t.eq(#resolved.conflicts, 2)
+			t.eq(resolved.skippedNonProject[1], "notes.txt")
+			t.eq(resolved.files[2].logicalPath, "src/shared/B.luau")
+			t.eq(resolved.files[2].physicalPath, root.."/last/shared/B.luau")
+			if process.os == "windows" then
+				local folded = Loader.resolveOverlays(root, {patch,root.."/case"})
+				t.eq(#folded.files, 2)
+				t.eq(#folded.conflicts, 2)
+				t.eq(folded.files[2].physicalPath, root.."/case/SRC/SHARED/b.luau")
+				t.ok(folded.files[2].inProject)
+			end
+			local single = Loader.resolveOverlays(root, {patch.."/shared/B.luau"})
+			t.eq(single.files[1].logicalPath, "src/shared/B.luau")
+			local crumb = root.."/last.json"
+			local sim = SimWorld.boot(root, {players=0, overlays={patch}, autoStartScripts=false,
+				breadcrumbPath=crumb, traceLoads=true, chunkByteThreshold=8})
+			t.eq(sim.server.services.RunService:IsStudio(), true)
+			t.eq(#Loader.getChunkMetrics(), 3)
+			local metric
+			for _,candidate in sim.project.chunkMetrics do
+				if candidate.logicalPath == root.."/src/shared/B.luau" then metric = candidate end
+			end
+			t.ok(metric.largeTopLevelTable and metric.warning ~= nil)
+			t.eq(metric.lines, 1)
+			t.eq(metric.bytes, 12)
+			local probe = sim:probeModule("src/shared/A.luau")
+			t.ok(probe.ok, tostring(probe.error))
+			t.ok(probe.elapsedMs >= 0)
+			local entry = serde.decode("json",fs.readFile(crumb))
+			t.eq(entry.phase, "execute")
+			t.eq(entry.vm, "server")
+			t.eq(entry.physicalPath, patch.."/src/shared/B.luau")
+			t.eq(entry.requireChain[1], root.."/src/shared/A.luau")
+			t.eq(entry.requireChain[2], entry.logicalPath)
+			t.eq(sim:evalServer([[local done=false
+				task.spawn(function() done=require(game.ReplicatedStorage.B) ~= nil end)
+				return done]]), true)
+			t.eq(#sim:getErrors(), 0)
+			t.eq(sim:probeModule("unknown").ok, false)
+			sim:destroy()
+		end)
+	end)
+
+	t.test("Measured window excludes boot and freezes on end", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/server/Main.server.luau"] = [[game:GetService("RunService").Heartbeat:Connect(function(dt)
+				for i=1,if dt==0 then 8 else 1 do workspace:GetDescendants() end
+			end)]],
+			["src/shared/Util.luau"] = "return true",
+		}, function(root)
+			local sim = SimWorld.boot(root, {players=0})
+			sim:stepFrames(2)
+			sim:beginMeasuredWindow()
+			sim:stepFrames(3)
+			local window = sim:endMeasuredWindow()
+			sim:stepFrames(1)
+			local profile = sim:getProfile()
+			t.ok(profile.bootMaxGetDescendants >= 8)
+			t.eq(window.maxFrameGetDescendants, 1)
+			t.eq(#window.stepSamplesMs, 3)
+			t.eq(#profile.stepSamplesMs, 6)
+			t.ok(window.avgStepMs >= 0 and window.maxStepMs >= window.p95StepMs)
+			sim:destroy()
+		end)
+	end)
+
 	t.test("ProjectLoader builds the Rojo tree, scripts, properties and attributes", function()
 		withProject({
 			["default.project.json"] = ROJO_PROJECT,

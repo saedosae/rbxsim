@@ -5,7 +5,7 @@ local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,r.Enum
 local Services={}
-local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService"
+local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService"
 local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
 	Return="\n",Tab="\t",Unknown=""}
 
@@ -133,6 +133,27 @@ local function storage(s,world)
 			return out
 		end
 		function obj:ListItemsAsync(size) return pages(ordered(true),size) end
+		-- Call the unwrapped implementation internally so UpdateAsync logs once.
+		if not memory then
+			local public={Name=name}
+			for op,method in obj do
+				if type(method)~="function" then continue end
+				public[op]=function(_,...)
+					local key=if op=="GetSortedAsync" or op=="ListItemsAsync" then nil else ...
+					local entry={store=name,op=op,key=key,t=world.scheduler.now}
+					table.insert(world.datastoreLog,entry)
+					local result=table.pack(pcall(method,obj,...))
+					entry.ok=result[1]
+					if not entry.ok then
+						entry.error=tostring(result[2])
+						error(result[2],2)
+					end
+					return table.unpack(result,2,result.n)
+				end
+			end
+			world.stores[id]=public
+			return public
+		end
 		return obj
 	end
 	for _,kind in {"DataStore","OrderedDataStore","SortedMap","HashMap"} do
@@ -183,8 +204,35 @@ function Services.asset(ctx,api,id,batch)
 	table.insert(w.assetLog,{t=w.scheduler.now,vm=ctx.vmId,api=api,assetId=name,batchSize=batch or 1,ok=not err,error=err})
 	if err then error(err,3) end
 end
+local function assetId(value)
+	if D.typeof(value)=="Content" then return value.Uri or tostring(value) end
+	return value
+end
+
 local function assets(s,ctx)
+	function s.PathfindingService:CreatePath(_agentParams)
+		local path={Status=D.Enum.PathStatus.NoPath, Blocked=Signal.new("Blocked",ctx.scheduler)}
+		local points={}
+		function path:ComputeAsync(startPos,endPos)
+			local walk=D.Enum.PathWaypointAction.Walk
+			points={{Position=startPos,Action=walk},{Position=endPos,Action=walk}}
+			self.Status=D.Enum.PathStatus.Success
+		end
+		function path:GetWaypoints() return table.clone(points) end
+		return path
+	end
+	function s.AssetService:CreateEditableMeshAsync(content,...)
+		Services.asset(ctx,"CreateEditableMeshAsync",assetId(content))
+		return self:CreateEditableMesh()
+	end
+	function s.AssetService:CreateSurfaceAppearance(...)
+		return Instance.new("SurfaceAppearance",ctx)
+	end
+	function s.AssetService:CreateSurfaceAppearanceAsync(...)
+		return self:CreateSurfaceAppearance(...)
+	end
 	function s.AssetService:CreateMeshPartAsync(id)
+		id=assetId(id)
 		Services.asset(ctx,"CreateMeshPartAsync",id)
 		local mesh=Instance.new("MeshPart",ctx)
 		mesh:_rawSet("MeshId",id,true)

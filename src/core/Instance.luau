@@ -274,6 +274,17 @@ function Methods:Destroy()
 	mutate(self, "destroy")
 end
 
+function Instance.fromExisting(inst)
+	assert(getmetatable(inst)==Instance and not inst.__destroyed, "Instance.fromExisting expects a live Instance")
+	local copy = Instance.new(inst.ClassName, inst.__ctx)
+	copy.__props = table.clone(inst.__props)
+	copy.__attributes = inst:GetAttributes()
+	copy.__pivotSet = inst.__pivotSet
+	copy.__sourceFile, copy.__logicalFile = inst.__sourceFile, inst.__logicalFile
+	for _, tag in inst:GetTags() do copy:AddTag(tag) end
+	return copy
+end
+
 function Methods:Clone()
 	if not self.Archivable then return nil end
 	local copies = {}

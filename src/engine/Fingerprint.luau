@@ -1,0 +1,197 @@
+--!nonstrict
+-- Stable, pixel-free keys for UI audit issues and hanging waits, so diffs and baselines do not
+-- report a 1px layout drift as a new issue. Keys:
+--   ui|<WxH>|<kind>|<path>[#n]     (#2, #3 for repeats of the same key in one audit pass)
+--   wait|<parent>|<name>[#n]
+local Json = require("../core/Json")
+
+local Fingerprint = {}
+
+Fingerprint.BASELINE_VERSION = 1
+
+-- "1280x720" from a string, {w,h}, {x,y}, {1280,720} or a Vector2.
+function Fingerprint.resolution(resolution): string
+	if resolution == nil then return "?" end
+	if type(resolution) == "string" then
+		local w, h = resolution:match("^%s*(%d+)%s*[xX]%s*(%d+)%s*$")
+		return if w then w .. "x" .. h else resolution
+	end
+	local ok, w, h = pcall(function()
+		if type(resolution) == "table" and resolution.w then return resolution.w, resolution.h end
+		if type(resolution) == "table" and resolution[1] then return resolution[1], resolution[2] end
+		if type(resolution) == "table" and resolution.x then return resolution.x, resolution.y end
+		return resolution.X, resolution.Y
+	end)
+	if ok and tonumber(w) and tonumber(h) then
+		return string.format("%dx%d", math.round(tonumber(w)), math.round(tonumber(h)))
+	end
+	return tostring(resolution)
+end
+
+function Fingerprint.ui(resolution, issue): string
+	return string.format("ui|%s|%s|%s", Fingerprint.resolution(resolution), tostring(issue.kind or "?"), tostring(issue.path or "?"))
+end
+
+local function waitParent(entry): string
+	if entry.parentPath then return tostring(entry.parentPath) end
+	local parent = entry.parent
+	if type(parent) == "string" then return parent end
+	if parent == nil then return "" end
+	local ok, path = pcall(function() return parent:GetFullName() end)
+	return if ok and type(path) == "string" then path else tostring(parent)
+end
+
+function Fingerprint.wait(entry): string
+	return string.format("wait|%s|%s", waitParent(entry), tostring(entry.childName or entry.name or ""))
+end
+
+-- Stamps `.fingerprint` on each entry; repeats of a key get "#2", "#3" suffixes. Returns entries.
+function Fingerprint.stamp(entries, getFp)
+	local seen = {}
+	for _, entry in entries do
+		local base = getFp(entry)
+		local count = (seen[base] or 0) + 1
+		seen[base] = count
+		entry.fingerprint = if count == 1 then base else base .. "#" .. count
+	end
+	return entries
+end
+
+function Fingerprint.tagAuditIssues(resolution, issues)
+	return Fingerprint.stamp(issues, function(issue) return Fingerprint.ui(resolution, issue) end)
+end
+
+function Fingerprint.tagWaits(waits)
+	return Fingerprint.stamp(waits, Fingerprint.wait)
+end
+
+local function defaultFp(entry): string
+	if type(entry) == "string" then return entry end
+	return entry.fingerprint
+end
+
+-- Map fingerprint -> entry. Accepts an array of entries/strings or an existing set.
+function Fingerprint.index(entries, getFp)
+	getFp = getFp or defaultFp
+	local set = {}
+	if entries == nil then return set end
+	if #entries == 0 and next(entries) ~= nil then
+		-- Already a set/map keyed by fingerprint.
+		for key, value in entries do set[key] = value end
+		return set
+	end
+	for _, entry in entries do
+		local fp = getFp(entry)
+		if fp ~= nil then set[fp] = entry end
+	end
+	return set
+end
+
+-- Splits current entries against a baseline set: new (not in baseline), known (in baseline),
+-- fixed (baseline fingerprints no longer present, sorted strings).
+function Fingerprint.partition(currentEntries, baselineSet, getFp)
+	getFp = getFp or defaultFp
+	local baseline = Fingerprint.index(baselineSet)
+	local new, known, fixed, present = Json.array(), Json.array(), Json.array(), {}
+	for _, entry in currentEntries or {} do
+		local fp = getFp(entry)
+		present[fp] = true
+		table.insert(if baseline[fp] ~= nil then known else new, entry)
+	end
+	for fp in baseline do
+		if not present[fp] then table.insert(fixed, fp) end
+	end
+	table.sort(fixed)
+	return { new = new, known = known, fixed = fixed }
+end
+
+local function byFingerprint(a, b) return a.fingerprint < b.fingerprint end
+
+-- audits: { { resolution = "WxH" | {w,h}, issues = {...} } } (gate's `audits`), or a flat array of
+-- issues that already carry `.fingerprint`. waits: hanging-wait entries (raw or inspect-shaped).
+function Fingerprint.serializeBaseline(meta, audits, waits): string
+	local ui = Json.array()
+	for _, audit in audits or {} do
+		if audit.issues then
+			local label = Fingerprint.resolution(audit.resolution or audit.viewport or audit)
+			local rows = {}
+			for _, issue in audit.issues do
+				table.insert(rows, { kind = issue.kind, path = issue.path, message = issue.message, fingerprint = issue.fingerprint })
+			end
+			Fingerprint.tagAuditIssues(label, rows)
+			for _, row in rows do
+				table.insert(ui, { fingerprint = row.fingerprint, resolution = label, kind = row.kind, path = row.path, message = row.message })
+			end
+		elseif type(audit) == "string" then
+			table.insert(ui, { fingerprint = audit })
+		elseif audit.fingerprint then
+			table.insert(ui, {
+				fingerprint = audit.fingerprint, resolution = audit.resolution, kind = audit.kind, path = audit.path, message = audit.message,
+			})
+		end
+	end
+	local waitRows = Json.array()
+	for _, entry in waits or {} do
+		if type(entry) == "string" then
+			table.insert(waitRows, { fingerprint = entry, _baseFp = entry })
+		else
+			local baseFp = Fingerprint.wait(entry)
+			table.insert(waitRows, {
+				fingerprint = entry.fingerprint or baseFp,
+				_baseFp = baseFp,
+				parent = waitParent(entry), name = tostring(entry.childName or entry.name or ""),
+			})
+		end
+	end
+	-- Re-stamp repeat suffixes from the un-suffixed base key so genuine "#2" names aren't stripped.
+	Fingerprint.stamp(waitRows, function(row) return row._baseFp end)
+	for _, row in waitRows do row._baseFp = nil end
+	table.sort(ui, byFingerprint)
+	table.sort(waitRows, byFingerprint)
+	return Json.encode({ version = Fingerprint.BASELINE_VERSION, meta = meta or {}, ui = ui, waits = waitRows }, true)
+end
+
+-- Returns baseline, nil on success or nil, errorMessage. baseline = { version, meta, ui = set,
+-- waits = set, uiEntries, waitEntries } where each set maps fingerprint -> entry.
+function Fingerprint.parseBaseline(jsonStr: string)
+	if type(jsonStr) ~= "string" or jsonStr:match("^%s*$") then
+		return nil, "Baseline is empty"
+	end
+	local ok, decoded = pcall(Json.decode, jsonStr)
+	if not ok then
+		return nil, "Malformed baseline JSON: " .. (tostring(decoded):match("^[^\n]*") or "")
+	end
+	if type(decoded) ~= "table" then
+		return nil, "Malformed baseline: expected a JSON object"
+	end
+	if decoded.version ~= Fingerprint.BASELINE_VERSION then
+		return nil, string.format("Unsupported baseline version %s (expected %d)", tostring(decoded.version), Fingerprint.BASELINE_VERSION)
+	end
+	local function rows(list, field)
+		if list == nil then return {} end
+		if type(list) ~= "table" then error(string.format("Malformed baseline: '%s' must be an array", field), 0) end
+		local out = {}
+		for _, row in list do
+			if type(row) == "string" then row = { fingerprint = row } end
+			if type(row) ~= "table" or type(row.fingerprint) ~= "string" then
+				error(string.format("Malformed baseline: every '%s' entry needs a fingerprint string", field), 0)
+			end
+			table.insert(out, row)
+		end
+		return out
+	end
+	local okRows, uiEntries, waitEntries = pcall(function()
+		return rows(decoded.ui, "ui"), rows(decoded.waits, "waits")
+	end)
+	if not okRows then return nil, tostring(uiEntries) end
+	return {
+		version = decoded.version,
+		meta = decoded.meta or {},
+		ui = Fingerprint.index(uiEntries),
+		waits = Fingerprint.index(waitEntries),
+		uiEntries = uiEntries,
+		waitEntries = waitEntries,
+	}, nil
+end
+
+return Fingerprint

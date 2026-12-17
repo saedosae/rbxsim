@@ -3,6 +3,8 @@ local Luau = require("@lune/luau")
 local serde = require("@lune/serde")
 local Datatypes = require("../core/Datatypes")
 local GuiLayout = require("./GuiLayout")
+local Fingerprint = require("./Fingerprint")
+local Json = require("../core/Json")
 
 local AgentTools = {}
 local Vector2 = Datatypes.Vector2
@@ -96,7 +98,10 @@ end
 
 local function auditUI(sim, clientIdx, viewport)
 	local issues = sim:auditUI(clientIdx, { viewport = viewport })
-	return { total = #issues, issues = issues }
+	local client = sim.clients[clientIdx]
+	local resolution = Fingerprint.resolution(Datatypes.fromRoblox(viewport) or (client and client.viewport))
+	Fingerprint.tagAuditIssues(resolution, issues)
+	return { total = #issues, resolution = resolution, issues = Json.array(issues) }
 end
 
 local function cameraVector(arg)
@@ -237,7 +242,7 @@ local function sanitize(value, ancestors)
 	ancestors = ancestors or {}
 	if ancestors[value] then return "<cycle>" end
 	ancestors[value] = true
-	local out = {}
+	local out = Json.copyMarker(value, {})
 	local length, count, array = #value, 0, true
 	for key in pairs(value) do
 		count += 1
@@ -272,8 +277,21 @@ function AgentTools.runActions(sim, actions, opts)
 	return { ok = true, stepsRun = #log, log = log }
 end
 
+local LOG_CAP = 25
+local HIGH_LATENCY_MS = 100
+
+-- True when `needle` (lower-cased) is absent, or found in any of the given values.
+local function matches(needle, ...)
+	if not needle then return true end
+	for i = 1, select("#", ...) do
+		local value = select(i, ...)
+		if value ~= nil and tostring(value):lower():find(needle, 1, true) then return true end
+	end
+	return false
+end
+
 local function inspectPlayers(sim)
-	local players = {}
+	local players = Json.array()
 	for _, client in sim.clients do
 		local player = client.serverPlayer
 		local row = { name = player.Name, userId = player.UserId, attributes = player:GetAttributes(), leaderstats = {} }
@@ -302,16 +320,17 @@ end
 
 local function inspectGui(client, opts)
 	local viewport = Datatypes.fromRoblox(opts.viewport) or (client and client.viewport)
-	local items = {}
-	local gui = { viewport = { w = viewport and viewport.X or 0, h = viewport and viewport.Y or 0 }, totalCount = 0, items = items }
+	local items = Json.array()
+	local gui = {
+		viewport = { w = viewport and viewport.X or 0, h = viewport and viewport.Y or 0 },
+		totalCount = 0, clickableCount = 0, items = items,
+	}
 	if not client then return gui end
 	local needle = opts.filter and opts.filter:lower()
 	for _, row in client.layout:buildDrawList(client.playerGui, viewport, client.guiInset) do
-		if needle and not (row.path:lower():find(needle, 1, true) or row.text:lower():find(needle, 1, true)
-			or row.className:lower():find(needle, 1, true)) then
-			continue
-		end
+		if not matches(needle, row.path, row.text, row.className) then continue end
 		gui.totalCount += 1
+		if row.interactive then gui.clickableCount += 1 end
 		if #items >= (opts.maxGui or 80) then continue end
 		local x, y, w, h = table.unpack(row.rect)
 		local cx, cy, cw, ch = table.unpack(row.clip)
@@ -327,7 +346,7 @@ local function inspectGui(client, opts)
 end
 
 local function inspectScreenGuis(client, viewport)
-	local screens = {}
+	local screens = Json.array()
 	if not client then return screens end
 	local layout = client.layout:computeAll(client.playerGui, Datatypes.fromRoblox(viewport) or client.viewport, client.guiInset)
 	local visibleCounts = {}
@@ -355,7 +374,7 @@ end
 local surfaceLayout = GuiLayout.new()
 
 local function inspectSurfaceGuis(workspace, client)
-	local surfaces = {}
+	local surfaces = Json.array()
 	local function collect(root, useParent)
 		for _, gui in root:_rawDescendants() do
 			if not gui:IsA("SurfaceGui") or not gui.Enabled then continue end
@@ -364,7 +383,7 @@ local function inspectSurfaceGuis(workspace, client)
 				if not useParent then continue end
 				adornee = nil
 			end
-			local canvas, texts = gui.CanvasSize, {}
+			local canvas, texts = gui.CanvasSize, Json.array()
 			for _, row in surfaceLayout:buildSurfaceDrawList(gui) do
 				if (row.className == "TextLabel" or row.className == "TextButton") and row.text ~= "" then
 					table.insert(texts, row.text)
@@ -392,7 +411,7 @@ local function partExtent(part)
 end
 
 local function inspectWorkspace(workspace, maxModels)
-	local models, partCount = {}, 0
+	local models, partCount = Json.array(), 0
 	for _, root in workspace:GetChildren() do
 		if root:IsA("Terrain") or root:IsA("Camera") then continue end
 		local nodes = root:_rawDescendants()
@@ -423,8 +442,8 @@ local function inspectWorkspace(workspace, maxModels)
 	return { partCount = partCount, attributes = workspace:GetAttributes(), models = models }
 end
 
-local function inspectRemotes(sim)
-	local items, recent, calls = {}, {}, {}
+local function inspectRemotes(sim, needle)
+	local items, recent, calls = Json.array(), Json.array(), {}
 	local traffic = sim.replication.traffic
 	for _, entry in traffic do
 		calls[entry.remote] = (calls[entry.remote] or 0) + 1
@@ -432,7 +451,9 @@ local function inspectRemotes(sim)
 	for _, remote in sim.server.services.ReplicatedStorage:_rawDescendants() do
 		if remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") then
 			local path = remote:GetFullName()
-			table.insert(items, { path = path, className = remote.ClassName, calls = calls[path] or 0 })
+			if matches(needle, path) then
+				table.insert(items, { path = path, className = remote.ClassName, calls = calls[path] or 0 })
+			end
 		end
 	end
 	for index = math.max(1, #traffic - 9), #traffic do
@@ -441,36 +462,158 @@ local function inspectRemotes(sim)
 	return { items = items, totalCalls = #traffic, recent = recent }
 end
 
+local function isWarning(entry)
+	local level = entry.level or entry.severity
+	return level == "warn" or level == "warning"
+end
+
+-- Log totals and the most recent warnings; nil when the sim exposes no logs.
+local function inspectLogs(sim)
+	if type(sim.getLogs) ~= "function" then return nil end
+	local logs = sim:getLogs() or {}
+	local warnings
+	if type(sim.getWarnings) == "function" then
+		warnings = sim:getWarnings() or {}
+	else
+		warnings = {}
+		for _, entry in logs do
+			if isWarning(entry) then table.insert(warnings, entry) end
+		end
+	end
+	local recent = Json.array()
+	for i = math.max(1, #warnings - LOG_CAP + 1), #warnings do
+		local entry = warnings[i]
+		table.insert(recent, { t = entry.t, script = entry.script, message = entry.message or entry.text })
+	end
+	return { total = #logs, warningCount = #warnings, warnings = recent }
+end
+
+-- DataStore call totals and failures; nil until SimWorld exposes getDatastoreLog().
+local function inspectDatastore(sim)
+	if type(sim.getDatastoreLog) ~= "function" then return nil end
+	local entries = sim:getDatastoreLog() or {}
+	local failed = Json.array()
+	local failedCount = 0
+	for _, entry in entries do
+		if entry.ok == false then
+			failedCount += 1
+			if #failed < LOG_CAP then table.insert(failed, entry) end
+		end
+	end
+	return { total = #entries, failedCount = failedCount, failed = failed }
+end
+
+local function collectWaits(sim)
+	local waits = Json.array()
+	for _, w in sim:getHangingWaits() do
+		local parentPath = nil
+		if w.parent ~= nil and type(w.parent) ~= "string" then
+			local ok, path = pcall(function() return w.parent:GetFullName() end)
+			if ok and type(path) == "string" then parentPath = path end
+		end
+		table.insert(waits, {
+			parent = tostring(w.parent or ""), parentPath = parentPath, name = tostring(w.childName or w.name or ""),
+			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil,
+		})
+	end
+	return Fingerprint.tagWaits(waits)
+end
+
+local function buildHints(sim, waits, failedAssets, datastore, latencyMs)
+	local hints = Json.array()
+	local now = sim.scheduler and sim.scheduler.now or 0
+	for _, w in waits do
+		local age = if type(w.startedAt) == "number" then string.format(" for %.1fs", now - w.startedAt) else ""
+		table.insert(hints, string.format(
+			"WaitForChild(%q) on %s has been pending%s: create or replicate that child, fix the name, or pass a timeout.",
+			w.name, w.parentPath or w.parent, age
+		))
+	end
+	for _, entry in failedAssets do
+		local message = tostring(entry.error or "failed")
+		if message:find("403", 1, true) then
+			table.insert(hints, string.format(
+				"Asset %s returned 403 (%s): the place cannot use it. Upload it to the game's owner or make it public.",
+				tostring(entry.assetId), tostring(entry.api)
+			))
+		else
+			table.insert(hints, string.format("Asset %s failed via %s: %s", tostring(entry.assetId), tostring(entry.api), message))
+		end
+	end
+	if datastore then
+		for _, entry in datastore.failed do
+			local store = entry.store or entry.name or entry.dataStore or "?"
+			local method = entry.method or entry.op or entry.api or "call"
+			table.insert(hints, string.format(
+				"DataStore %s:%s(%s) failed: %s. Wrap DataStore calls in pcall and retry or fall back to defaults.",
+				tostring(store), tostring(method), tostring(entry.key or ""), tostring(entry.error or entry.message or "error")
+			))
+		end
+	end
+	if latencyMs > HIGH_LATENCY_MS then
+		table.insert(hints, string.format(
+			"Replication latency is %dms: remote replies and replicated state arrive late, so step at least that long before asserting.",
+			latencyMs
+		))
+	end
+	return hints
+end
+
 function AgentTools.inspect(sim, opts)
 	opts = opts or {}
 	local clientIdx = opts.clientIdx or 1
 	local client = sim.clients[clientIdx]
+	local needle = opts.filter and opts.filter:lower()
 	local uiAudit = if opts.audit == true and client then auditUI(sim, clientIdx, opts.viewport) else nil
 	local errors, assets = sim:getErrors(), sim:getAssetLog()
-	local failed, waits = {}, {}
+	local failed = Json.array()
 	for _, entry in assets do
 		if entry.ok == false then table.insert(failed, entry) end
 	end
-	for _, w in sim:getHangingWaits() do
-		table.insert(waits, {
-			parent = tostring(w.parent or ""), name = tostring(w.childName or w.name or ""),
-			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil,
-		})
+	local waits = collectWaits(sim)
+	local latencyMs = math.round((sim.replication.latency or 0) * 1000)
+	local logs, datastore = inspectLogs(sim), inspectDatastore(sim)
+	local hints = buildHints(sim, waits, failed, datastore, latencyMs)
+
+	local shownErrors, shownWaits = Json.array(), Json.array()
+	for _, entry in errors do
+		if matches(needle, errorMessage(entry)) then table.insert(shownErrors, entry) end
 	end
+	for _, w in waits do
+		if matches(needle, w.parent, w.parentPath, w.name) then table.insert(shownWaits, w) end
+	end
+
+	local gui = inspectGui(client, opts)
+	local screenGuis = inspectScreenGuis(client, opts.viewport)
+	local surfaceGuis = inspectSurfaceGuis(sim.server.workspace, client)
+	local remotes = inspectRemotes(sim, needle)
+	local players = inspectPlayers(sim)
+	local warningCount = if logs then logs.warningCount else 0
 	return sanitize({
 		project = sim.projectName,
 		clock = sim.scheduler.now,
-		players = inspectPlayers(sim),
-		gui = inspectGui(client, opts),
-		screenGuis = inspectScreenGuis(client, opts.viewport),
-		surfaceGuis = inspectSurfaceGuis(sim.server.workspace, client),
+		summary = {
+			ok = #errors == 0 and #waits == 0 and #failed == 0 and (datastore == nil or datastore.failedCount == 0),
+			errorCount = #errors, warningCount = warningCount, hangingWaitCount = #waits,
+			assetFailedCount = #failed, datastoreFailedCount = if datastore then datastore.failedCount else 0,
+			playerCount = #players, remoteCallCount = remotes.totalCalls, remoteRecentCount = #remotes.recent,
+			guiItemCount = gui.totalCount, clickableCount = gui.clickableCount,
+			screenGuiCount = #screenGuis, surfaceGuiCount = #surfaceGuis,
+			uiIssueCount = if uiAudit then uiAudit.total else 0, latencyMs = latencyMs,
+		},
+		players = players,
+		gui = gui,
+		screenGuis = screenGuis,
+		surfaceGuis = surfaceGuis,
 		uiAudit = uiAudit,
 		workspace = inspectWorkspace(sim.server.workspace, opts.maxModels or 60),
-		remotes = inspectRemotes(sim),
+		remotes = remotes,
+		logs = logs,
+		datastore = datastore,
 		diagnostics = {
-			errorCount = #errors, errors = errors, hangingWaits = waits,
+			errorCount = #errors, errors = shownErrors, hangingWaits = shownWaits,
 			assetCalls = #assets, assetFailedCount = #failed, assetFailed = failed,
-			latencyMs = math.round((sim.replication.latency or 0) * 1000),
+			latencyMs = latencyMs, hints = hints,
 		},
 		profile = sim:getProfile(),
 	})
@@ -478,12 +621,12 @@ end
 
 local function indexed(items, getKey)
 	local result = {}
-	for _, entry in items do result[getKey(entry)] = entry end
+	for _, entry in items or {} do result[getKey(entry)] = entry end
 	return result
 end
 
 local function missing(from, other)
-	local out = {}
+	local out = Json.array()
 	for key in from do
 		if other[key] == nil then table.insert(out, key) end
 	end
@@ -495,6 +638,117 @@ local function change(before, after)
 	return { before = before, after = after, delta = after - before }
 end
 
+-- Message -> occurrence count, so repeated identical messages still count as new.
+local function messageCounts(entries)
+	local counts = {}
+	for _, entry in entries or {} do
+		local message = if type(entry) == "string" then entry else errorMessage(entry)
+		if message ~= nil then counts[message] = (counts[message] or 0) + 1 end
+	end
+	return counts
+end
+
+local function newMessages(before, after)
+	local remaining, out = messageCounts(before), Json.array()
+	for _, entry in after or {} do
+		local message = if type(entry) == "string" then entry else errorMessage(entry)
+		if message == nil then continue end
+		if (remaining[message] or 0) > 0 then
+			remaining[message] -= 1
+		else
+			table.insert(out, message)
+		end
+	end
+	return out
+end
+
+local function sortedChanges(map, keyName)
+	local out = Json.array()
+	local keys = {}
+	for key in map do table.insert(keys, key) end
+	table.sort(keys)
+	for _, key in keys do
+		local row = map[key]
+		row[keyName] = key
+		table.insert(out, row)
+	end
+	return out
+end
+
+local function valueChange(before, after)
+	local row = { before = before, after = after }
+	if type(before) == "number" and type(after) == "number" then row.delta = after - before end
+	return row
+end
+
+-- Compares two AgentTools.inspect() results (before/after an --act script).
+function AgentTools.diffInspectSnapshots(before, after)
+	before, after = before or {}, after or {}
+
+	local leaderstats = Json.array()
+	local beforePlayers = indexed(before.players, function(p) return p.name end)
+	for _, player in after.players or {} do
+		local old = beforePlayers[player.name]
+		local oldStats = old and old.leaderstats or {}
+		local stats = player.leaderstats or {}
+		local changes = {}
+		for stat, value in stats do
+			if oldStats[stat] ~= value then changes[stat] = valueChange(oldStats[stat], value) end
+		end
+		for stat, value in oldStats do
+			if stats[stat] == nil then changes[stat] = valueChange(value, nil) end
+		end
+		for _, row in sortedChanges(changes, "stat") do
+			row.player = player.name
+			table.insert(leaderstats, row)
+		end
+	end
+
+	local attrs = {}
+	local beforeAttrs = before.workspace and before.workspace.attributes or {}
+	local afterAttrs = after.workspace and after.workspace.attributes or {}
+	for key, value in afterAttrs do
+		if beforeAttrs[key] ~= value then attrs[key] = valueChange(beforeAttrs[key], value) end
+	end
+	for key, value in beforeAttrs do
+		if afterAttrs[key] == nil then attrs[key] = valueChange(value, nil) end
+	end
+
+	local remotes = {}
+	local function path(row) return row.path end
+	local beforeRemotes = indexed(before.remotes and before.remotes.items, path)
+	for _, row in after.remotes and after.remotes.items or {} do
+		local old = beforeRemotes[row.path]
+		local delta = (row.calls or 0) - (old and old.calls or 0)
+		if delta ~= 0 then remotes[row.path] = { before = old and old.calls or 0, after = row.calls or 0, delta = delta } end
+	end
+
+	local guiText = {}
+	local beforeGui = indexed(before.gui and before.gui.items, path)
+	local afterGui = indexed(after.gui and after.gui.items, path)
+	for key, row in afterGui do
+		local old = beforeGui[key]
+		if old and old.text ~= row.text then guiText[key] = { before = old.text, after = row.text } end
+	end
+
+	local beforeWarnings = before.logs and before.logs.warnings
+	local afterWarnings = after.logs and after.logs.warnings
+	return {
+		leaderstats = leaderstats,
+		workspaceAttributes = sortedChanges(attrs, "key"),
+		remotesFired = sortedChanges(remotes, "path"),
+		remoteCallDelta = ((after.remotes and after.remotes.totalCalls) or 0) - ((before.remotes and before.remotes.totalCalls) or 0),
+		guiText = sortedChanges(guiText, "path"),
+		guiAdded = missing(afterGui, beforeGui),
+		guiRemoved = missing(beforeGui, afterGui),
+		newErrors = newMessages(before.diagnostics and before.diagnostics.errors, after.diagnostics and after.diagnostics.errors),
+		newWarnings = newMessages(beforeWarnings, afterWarnings),
+		errorCountDelta = ((after.diagnostics and after.diagnostics.errorCount) or 0) - ((before.diagnostics and before.diagnostics.errorCount) or 0),
+		warningCountDelta = ((after.logs and after.logs.warningCount) or 0) - ((before.logs and before.logs.warningCount) or 0),
+	}
+end
+
+-- Deterministic metrics only: wall-clock boot time varies run to run and is left out.
 local function profileMetrics(profile)
 	local sum, peak = 0, 0
 	local samples = profile.stepSamplesMs
@@ -505,7 +759,6 @@ local function profileMetrics(profile)
 	return {
 		avgStepMs = if #samples > 0 then sum / #samples else 0,
 		maxStepMs = peak,
-		bootWallMs = profile.bootWallMs,
 		frameDesc = profile.maxFrameGetDescendants,
 		raycasts = profile.raycasts,
 	}
@@ -513,17 +766,26 @@ end
 
 local defaultResolutions = { { w = 1280, h = 720 }, { w = 800, h = 450 }, { w = 667, h = 375 } }
 
+-- Fingerprint -> issue across every resolution. Keys carry no pixels, so 1px drift is not a change.
 local function auditIssues(sim, resolutions)
 	local issues = {}
 	if not sim.clients[1] then return issues end
 	for _, size in resolutions do
 		local label = size.label or string.format("%dx%d", size.w, size.h)
-		for _, issue in sim:auditUI(1, { viewport = Vector2.new(size.w, size.h) }) do
-			local key = string.format("%s [%s] %s: %s", label, issue.kind, issue.path, issue.message)
-			issues[key] = true
+		local found = sim:auditUI(1, { viewport = Vector2.new(size.w, size.h) })
+		Fingerprint.tagAuditIssues(label, found)
+		for _, issue in found do
+			issues[issue.fingerprint] = {
+				fingerprint = issue.fingerprint, resolution = label, kind = issue.kind, path = issue.path,
+				severity = issue.severity, message = issue.message,
+			}
 		end
 	end
 	return issues
+end
+
+local function waitIndex(sim)
+	return Fingerprint.index(collectWaits(sim))
 end
 
 local function changedAttributes(before, after)
@@ -537,6 +799,10 @@ local function changedAttributes(before, after)
 	return changed
 end
 
+local function rectMoved(a, b)
+	return math.abs(a.x - b.x) > 0.5 or math.abs(a.y - b.y) > 0.5 or math.abs(a.w - b.w) > 0.5 or math.abs(a.h - b.h) > 0.5
+end
+
 function AgentTools.diff(baselineSim, patchedSim, opts)
 	local resolutions = (opts and opts.resolutions) or defaultResolutions
 	if type(resolutions) == "string" then
@@ -548,16 +814,25 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 		end
 		resolutions = parsed
 	end
+	-- Audit first: callbacks that throw while the viewport resizes must land in the error diff.
+	local beforeAudit, afterAudit = auditIssues(baselineSim, resolutions), auditIssues(patchedSim, resolutions)
 	local beforeErrors = indexed(baselineSim:getErrors(), errorMessage)
 	local afterErrors = indexed(patchedSim:getErrors(), errorMessage)
-	local beforeAudit, afterAudit = auditIssues(baselineSim, resolutions), auditIssues(patchedSim, resolutions)
 	local errors = { added = missing(afterErrors, beforeErrors), fixed = missing(beforeErrors, afterErrors) }
-	local uiAudit = { added = missing(afterAudit, beforeAudit), fixed = missing(beforeAudit, afterAudit) }
+	local addedFps = missing(afterAudit, beforeAudit)
+	local addedIssues = Json.array()
+	for _, fp in addedFps do table.insert(addedIssues, afterAudit[fp]) end
+	local uiAudit = { added = addedFps, fixed = missing(beforeAudit, afterAudit), addedIssues = addedIssues }
+
+	local beforeWaits, afterWaits = waitIndex(baselineSim), waitIndex(patchedSim)
 	local waits = change(#baselineSim:getHangingWaits(), #patchedSim:getHangingWaits())
-	local regressions = {}
+	waits.baseline, waits.patched = waits.before, waits.after
+	waits.added, waits.removed = missing(afterWaits, beforeWaits), missing(beforeWaits, afterWaits)
+
+	local regressions = Json.array()
 	if #errors.added > 0 then table.insert(regressions, "New runtime errors: " .. #errors.added) end
 	if #uiAudit.added > 0 then table.insert(regressions, "New UI audit issues: " .. #uiAudit.added) end
-	if waits.delta > 0 then table.insert(regressions, "Increased hanging waits: " .. waits.delta) end
+	if #waits.added > 0 then table.insert(regressions, "New hanging waits: " .. #waits.added) end
 
 	local beforeProfile, afterProfile = profileMetrics(baselineSim:getProfile()), profileMetrics(patchedSim:getProfile())
 	local profile = {}
@@ -578,24 +853,47 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 	local function path(row) return row.path end
 	local beforeGui = indexed(inspectGui(baselineSim.clients[1], { maxGui = math.huge }).items, path)
 	local afterGui = indexed(inspectGui(patchedSim.clients[1], { maxGui = math.huge }).items, path)
-	local textChanges = {}
+	local textChanges, rectChanges, clickableChanges = Json.array(), Json.array(), Json.array()
 	for key, row in beforeGui do
 		local after = afterGui[key]
-		if after and row.text ~= after.text then
+		if not after then continue end
+		if row.text ~= after.text then
 			table.insert(textChanges, { path = key, before = row.text, after = after.text })
 		end
+		if rectMoved(row.rect, after.rect) then
+			table.insert(rectChanges, { path = key, before = row.rect, after = after.rect })
+		end
+		if row.clickable ~= after.clickable then
+			table.insert(clickableChanges, { path = key, before = row.clickable, after = after.clickable })
+		end
 	end
-	table.sort(textChanges, function(a, b) return a.path < b.path end)
+	local function byPath(a, b) return a.path < b.path end
+	table.sort(textChanges, byPath)
+	table.sort(rectChanges, byPath)
+	table.sort(clickableChanges, byPath)
 
 	local beforeRemotes, afterRemotes = inspectRemotes(baselineSim), inspectRemotes(patchedSim)
 	local beforePaths, afterPaths = indexed(beforeRemotes.items, path), indexed(afterRemotes.items, path)
+	local callDeltas = {}
+	for key, row in afterPaths do
+		local old = beforePaths[key]
+		local delta = row.calls - (old and old.calls or 0)
+		if delta ~= 0 then callDeltas[key] = { before = old and old.calls or 0, after = row.calls, delta = delta } end
+	end
+	for key, row in beforePaths do
+		if not afterPaths[key] and row.calls ~= 0 then callDeltas[key] = { before = row.calls, after = 0, delta = -row.calls } end
+	end
 	return {
 		ok = #regressions == 0, regressions = regressions, errors = errors, uiAudit = uiAudit,
 		profile = profile, workspace = workspace, hangingWaits = waits,
-		gui = { addedElements = missing(afterGui, beforeGui), removedElements = missing(beforeGui, afterGui), textChanges = textChanges },
+		gui = {
+			addedElements = missing(afterGui, beforeGui), removedElements = missing(beforeGui, afterGui),
+			textChanges = textChanges, rectChanges = rectChanges, clickableChanges = clickableChanges,
+		},
 		remotes = {
 			addedRemotes = missing(afterPaths, beforePaths), removedRemotes = missing(beforePaths, afterPaths),
 			trafficDelta = afterRemotes.totalCalls - beforeRemotes.totalCalls,
+			callDeltas = sortedChanges(callDeltas, "path"),
 		},
 	}
 end
@@ -618,43 +916,145 @@ local function clickableButtons(client)
 	return buttons
 end
 
+-- Payload cases for remote fuzzing. `lua` is a source literal for eval repros; `json` is set when
+-- the value survives a JSON round trip (so `fireRemote:<path>:[json]` reproduces it exactly).
+local FUZZ_CASES = {
+	{ name = "nil", val = nil, lua = "nil", json = "null" },
+	{ name = "empty_str", val = "", lua = '""', json = '""' },
+	{ name = "neg", val = -1, lua = "-1", json = "-1" },
+	{ name = "nan", val = 0 / 0, lua = "0/0" },
+	{ name = "inf", val = math.huge, lua = "math.huge" },
+	{ name = "huge_num", val = 1e18, lua = "1e18", json = "1e18" },
+	{ name = "long_str", val = string.rep("A", 4096), lua = 'string.rep("A", 4096)' },
+	{ name = "table", val = { nested = { a = 1 } }, lua = "{nested={a=1}}", json = '{"nested":{"a":1}}' },
+	{ name = "bool", val = false, lua = "false", json = "false" },
+}
+
+local function patternList(value)
+	if value == nil then return nil end
+	local list = {}
+	for _, item in if type(value) == "string" then { value } else value do
+		for part in tostring(item):gmatch("[^,]+") do
+			part = trim(part)
+			if part ~= "" then
+				local escaped = part:gsub("[%^%$%(%)%%%.%[%]%+%-]", "%%%0")
+				table.insert(list, "^" .. escaped:gsub("%*", ".*"):gsub("%?", ".") .. "$")
+			end
+		end
+	end
+	return list
+end
+
+local function globMatch(patterns, remote, path)
+	for _, pattern in patterns do
+		if path:match(pattern) or remote.Name:match(pattern) or path:gsub("^ReplicatedStorage%.", ""):match(pattern) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Luau expression that reaches `inst` from `game`, for eval repros.
+local function luauPath(inst)
+	local chain, node = {}, inst
+	while node.Parent and node.Parent.Parent do
+		table.insert(chain, 1, string.format("[%q]", node.Name))
+		node = node.Parent
+	end
+	return string.format("game:GetService(%q)", node.ClassName) .. table.concat(chain)
+end
+
+local function remoteRepro(remote, path, args)
+	local isFunction = remote:IsA("RemoteFunction")
+	if not isFunction then
+		local parts = {}
+		for _, case in args do
+			if not case.json then parts = nil break end
+			table.insert(parts, case.json)
+		end
+		if parts then return "fireRemote:" .. path .. ":[" .. table.concat(parts, ",") .. "]" end
+	end
+	local literals = {}
+	for _, case in args do table.insert(literals, case.lua) end
+	return string.format("eval:%s:%s(%s)", luauPath(remote), if isFunction then "InvokeServer" else "FireServer", table.concat(literals, ", "))
+end
+
 function AgentTools.fuzz(sim, opts)
 	opts = opts or {}
 	local seed = opts.seed or 1
+	local steps = math.max(0, math.floor(opts.steps or 15))
+	local fps = opts.fps or 30
 	local random = Datatypes.Random.new(seed)
 	local client = sim.clients[opts.clientIdx or 1]
-	local crashes, actionsRun, buttonsClicked, remotesFuzzed = {}, 0, 0, 0
-	local function run(kind, target, payload, action)
-		local before = #sim:getErrors()
-		actionsRun += 1
-		local ok, err = pcall(action)
-		local function record(message)
-			table.insert(crashes, { step = actionsRun, kind = kind, target = target, payload = payload, error = message })
+	local latency = (sim.replication and sim.replication.latency) or 0
+	-- Wait out replication latency plus a short settle window so delayed errors stay attributed.
+	local settleFrames = 2 + math.ceil(latency * fps)
+	local allCrashes, crashes, groups, payloadSeen = Json.array(), Json.array(), {}, {}
+	local actionsRun, buttonsClicked, remotesFuzzed = 0, 0, 0
+
+	local function errorList() return sim.errors or sim:getErrors() end
+	local cursor = #errorList()
+	local startupCount = cursor
+	local startupErrors = Json.array()
+	for i = math.max(1, cursor - LOG_CAP + 1), cursor do
+		table.insert(startupErrors, errorMessage(errorList()[i]))
+	end
+
+	local function record(kind, target, payload, repro, message)
+		local entry = { step = actionsRun, kind = kind, target = target, payload = payload, repro = repro, error = message, message = message }
+		table.insert(allCrashes, entry)
+		local key = kind .. "|" .. target
+		local group = groups[key]
+		if not group then
+			group = {
+				kind = kind, target = target, errorCount = 0, payloads = Json.array(), step = actionsRun,
+				firstError = message, message = message, error = message, repro = repro, payload = payload,
+			}
+			groups[key], payloadSeen[key] = group, {}
+			table.insert(crashes, group)
 		end
-		local errors = sim:getErrors()
-		if #errors > before then
-			for i = before + 1, #errors do record(errorMessage(errors[i])) end
-		elseif not ok then
-			record(tostring(err))
+		group.errorCount += 1
+		if payload ~= nil and not payloadSeen[key][payload] then
+			payloadSeen[key][payload] = true
+			table.insert(group.payloads, payload)
 		end
 	end
+
+	local function collect(kind, target, payload, repro)
+		local errors = errorList()
+		local found = #errors > cursor
+		for i = cursor + 1, #errors do record(kind, target, payload, repro, errorMessage(errors[i])) end
+		cursor = #errors
+		return found
+	end
+
+	local function run(kind, target, payload, repro, action)
+		actionsRun += 1
+		local ok, err = pcall(action)
+		pcall(sim.stepFrames, sim, settleFrames, fps)
+		if not collect(kind, target, payload, repro) and not ok then
+			record(kind, target, payload, repro, tostring(err))
+		end
+	end
+
 	if client then
 		local previousViewport = client.viewport
 		if opts.viewport then client:setViewport(opts.viewport) end
 		local ok, err = pcall(function()
-			for _ = 1, opts.steps or 15 do
+			for _ = 1, steps do
 				local buttons = clickableButtons(client)
 				if #buttons == 0 then break end
 				local item = buttons[random:NextInteger(1, #buttons)]
 				local clicks = random:NextInteger(1, 2)
-				run("gui", item.path, item.text, function()
+				local repro = "clickGui:" .. item.path
+				if clicks > 1 then repro ..= "; " .. repro end
+				run("gui", item.path, item.text, repro, function()
 					for _ = 1, clicks do
 						local hit = client.layout:hitTest(client.playerGui, item.x, item.y, client.viewport, client.guiInset)
 						if hit ~= item.button then break end
 						client:clickScreen(item.x, item.y)
 						buttonsClicked += 1
 					end
-					sim:stepFrames(2)
 				end)
 			end
 		end)
@@ -662,64 +1062,86 @@ function AgentTools.fuzz(sim, opts)
 		if not ok then error(err, 0) end
 	end
 
-	local beforeChurn = #crashes
+	local beforeChurn = #allCrashes
 	if opts.churnPlayers ~= false then
 		local name = "FuzzPlayer_Tmp"
 		while sim:getClient(name) do name ..= "_" end
-		run("churn", name, nil, function()
+		run("churn", name, nil, string.format("addPlayer:%s; step:3; removePlayer:%s", name, name), function()
 			local ok, err = pcall(function()
 				sim:addPlayer(name)
-				sim:stepFrames(3)
+				sim:stepFrames(3, fps)
 			end)
 			if sim:getClient(name) then
 				sim:removePlayer(name)
-				sim:stepFrames(3)
+				sim:stepFrames(3, fps)
 			end
 			if not ok then error(err, 0) end
 		end)
 	end
-	local playerChurnErrors = #crashes - beforeChurn
+	local playerChurnErrors = #allCrashes - beforeChurn
 
+	local remotes = {}
 	if opts.exploitRemotes == true and client and client.services and client.services.ReplicatedStorage then
-		local remotes = {}
+		local allow, deny = patternList(opts.allowRemotes), patternList(opts.denyRemotes)
+		local remoteTypes = opts.remoteTypes or "all"
+		assert(remoteTypes == "all" or remoteTypes == "event" or remoteTypes == "function",
+			"remoteTypes must be all, event or function")
 		for _, desc in client.services.ReplicatedStorage:GetDescendants() do
-			if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
-				table.insert(remotes, desc)
-			end
+			local isFunction = desc:IsA("RemoteFunction")
+			if not (desc:IsA("RemoteEvent") or isFunction) then continue end
+			if (remoteTypes == "event" and isFunction) or (remoteTypes == "function" and not isFunction) then continue end
+			local path = desc:GetFullName()
+			if allow and #allow > 0 and not globMatch(allow, desc, path) then continue end
+			if deny and globMatch(deny, desc, path) then continue end
+			table.insert(remotes, desc)
 		end
 		table.sort(remotes, function(a, b)
 			return a:GetFullName() < b:GetFullName()
 		end)
-		local cases = {
-			{ name = "nil", val = nil },
-			{ name = "empty_str", val = "" },
-			{ name = "neg", val = -1 },
-			{ name = "nan", val = 0 / 0 },
-			{ name = "inf", val = math.huge },
-			{ name = "huge_num", val = 1e18 },
-			{ name = "long_str", val = string.rep("A", 4096) },
-			{ name = "table", val = { nested = { a = 1 } } },
-			{ name = "bool", val = false },
-		}
-		for _, remote in remotes do
+
+		local function fire(remote, args)
 			local path = remote:GetFullName()
-			for _, case in cases do
-				run("remote", path, case.name, function()
-					remotesFuzzed += 1
-					if remote:IsA("RemoteEvent") then
-						remote:FireServer(case.val)
-					else
-						remote:InvokeServer(case.val)
-					end
-					sim:stepFrames(2)
-				end)
+			local names, values = {}, table.create(#args)
+			for i, case in args do
+				names[i] = case.name
+				values[i] = case.val
+			end
+			run("remote", path, table.concat(names, ","), remoteRepro(remote, path, args), function()
+				remotesFuzzed += 1
+				if remote:IsA("RemoteEvent") then
+					remote:FireServer(table.unpack(values, 1, #args))
+				else
+					remote:InvokeServer(table.unpack(values, 1, #args))
+				end
+			end)
+		end
+		-- Every remote gets every single-argument case, then `steps` seeded multi-argument rounds.
+		for _, remote in remotes do
+			for _, case in FUZZ_CASES do fire(remote, { case }) end
+		end
+		if #remotes > 0 then
+			for _ = 1, steps do
+				local remote = remotes[random:NextInteger(1, #remotes)]
+				local args = {}
+				for i = 1, random:NextInteger(1, 3) do
+					args[i] = FUZZ_CASES[random:NextInteger(1, #FUZZ_CASES)]
+				end
+				fire(remote, args)
 			end
 		end
 	end
 
+	-- Final drain: errors from delayed callbacks (task.delay, latency) still get reported.
+	pcall(sim.stepFrames, sim, settleFrames + 5, fps)
+	collect("drain", "post-fuzz", nil, nil)
+
 	return {
-		ok = #crashes == 0, seed = seed, actionsRun = actionsRun, buttonsClicked = buttonsClicked,
-		remotesFuzzed = remotesFuzzed, playerChurnErrors = playerChurnErrors, crashes = crashes,
+		ok = #allCrashes == 0, seed = seed, steps = steps, actionsRun = actionsRun, buttonsClicked = buttonsClicked,
+		remotesFuzzed = remotesFuzzed, remotesTested = #remotes, playerChurnErrors = playerChurnErrors,
+		didNothing = remotesFuzzed == 0 and buttonsClicked == 0,
+		latencyMs = math.round(latency * 1000),
+		startupErrorCount = startupCount, startupErrors = startupErrors,
+		crashCount = #allCrashes, crashes = crashes, allCrashes = allCrashes,
 	}
 end
 

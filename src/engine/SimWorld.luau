@@ -138,6 +138,49 @@ local function resolve(world,vm,from,path)
 	return node
 end
 
+-- Lune file I/O yields to its host scheduler. Relay writes through nested
+-- simulation resumes to the host before allowing the script to continue.
+local writeRequest={}
+local function writeBreadcrumb(world,json)
+	if world.writingThreads[coroutine.running()] then
+		local ok,err=coroutine.yield(writeRequest,json)
+		if not ok then error(err,0) end
+	else
+		world.fs.writeFile(world.opts.breadcrumbPath,json)
+	end
+end
+
+local function installBreadcrumbWriter(world)
+	world.fs=require("@lune/fs")
+	world.serde=require("@lune/serde")
+	world.writingThreads={}
+	function world.scheduler:resumeThread(thread,...)
+		if coroutine.status(thread)~="suspended" then return false end
+		world.writingThreads[thread]=true
+		local ok,value,json=coroutine.resume(thread,...)
+		while ok and value==writeRequest do
+			ok,value,json=coroutine.resume(thread,pcall(writeBreadcrumb,world,json))
+		end
+		world.writingThreads[thread]=nil
+		if not ok then self:_error(value,debug.traceback(thread,tostring(value)),self.contexts[thread]) end
+		return ok
+	end
+end
+
+local function breadcrumb(world,vm,phase,obj,name,bytes)
+	local thread=coroutine.running()
+	local chain=world.loadChains[thread] or {}
+	local logical=(obj and obj.__logicalFile) or name
+	local entry={phase=phase,vm=vm.id,logicalPath=logical,physicalPath=(obj and obj.__sourceFile) or name,
+		bytes=bytes,requireChain=table.clone(chain)}
+	table.insert(entry.requireChain,logical)
+	if world.opts.traceLoads then table.insert(world.loadTrace,entry) end
+	if world.opts.breadcrumbPath then
+		writeBreadcrumb(world,world.serde.encode("json",entry))
+	end
+	return thread,chain,entry.requireChain
+end
+
 local function environment(world,vm,obj)
 	local env=D.buildEnvDatatypes(world.scheduler)
 	for k,v in globals do env[k]=v end
@@ -146,7 +189,7 @@ local function environment(world,vm,obj)
 	env.game,env.workspace,env.script,env._G,env.shared=vm.game,vm.workspace,obj,vm.globals,vm.shared
 	env.task=world.scheduler:makeTaskLib({vm=vm,script=obj})
 	env.spawn,env.wait,env.delay=env.task.spawn,env.task.wait,env.task.delay
-	env.Instance={new=function(class,parent)
+	env.Instance={fromExisting=Instance.fromExisting,new=function(class,parent)
 		local instance=Instance.new(class,vm.ctx)
 		if parent then instance.Parent=parent end
 		return instance
@@ -160,9 +203,20 @@ local function environment(world,vm,obj)
 		end
 	end
 	env.loadstring=function(code,name)
+		if world.loadChains then breadcrumb(world,vm,"compile",obj,name or "loadstring",#code) end
 		local ok,fn=pcall(luau.load,code,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
 		if ok then
 			if obj then vm.sources[debug.info(fn,"s")]=obj end
+			if world.loadChains then
+				return function(...)
+					local thread,previous,chain=breadcrumb(world,vm,"execute",obj,name or "loadstring",#code)
+					world.loadChains[thread]=chain
+					local result=table.pack(pcall(fn,...))
+					world.loadChains[thread]=previous
+					if not result[1] then error(result[2],0) end
+					return table.unpack(result,2,result.n)
+				end
+			end
 			return fn
 		end
 		return nil,fn
@@ -170,6 +224,7 @@ local function environment(world,vm,obj)
 	env.require=function(target)
 		local mod=if type(target)=="string" then resolve(world,vm,obj,target) else target
 		assert(D.typeof(mod)=="Instance" and mod:IsA("ModuleScript"),"Module not found: "..tostring(target))
+		if world.loadChains then breadcrumb(world,vm,"require",mod,mod:GetFullName(),#mod.Source) end
 		if vm.cache[mod]~=nil then return vm.cache[mod].value end
 		local loading=vm.loading[mod]
 		if loading then
@@ -192,6 +247,51 @@ local function environment(world,vm,obj)
 		return result
 	end
 	return env
+end
+
+function World:probeModule(logicalPath)
+	local start=os.clock()
+	local path=Loader.normalize(logicalPath)
+	local fullPath=Loader.normalize(self.project.root.."/"..path)
+	local mod=self.project.byPath[path] or self.project.byPath[fullPath]
+	if not mod then
+		local lowerPath, lowerFull = string.lower(path), string.lower(fullPath)
+		for k, v in self.project.byPath do
+			local lk = string.lower(k)
+			if lk == lowerPath or lk == lowerFull then
+				mod = v
+				break
+			end
+		end
+	end
+	local result={modulePath=logicalPath,ok=false}
+	if not mod or not mod:IsA("ModuleScript") then
+		result.error="Module not found: "..logicalPath
+	else
+		local vm=self.server
+		local thread=self.scheduler:_thread(function()
+			local ok,err=pcall(environment(self,vm,nil).require,mod)
+			result.ok=ok
+			if not ok then result.error=tostring(err) end
+		end,{vm=vm,script=mod})
+		self.scheduler:spawn(thread)
+		for _=1,(self.opts.probeMaxFrames or 600) do
+			if coroutine.status(thread)=="dead" then break end
+			self:step(1/60)
+		end
+		if coroutine.status(thread)~="dead" then
+			result.error="Module probe timed out"
+			self.scheduler:cancel(thread)
+			for target,loading in vm.loading do
+				if loading.owner==thread then
+					vm.loading[target]=nil
+					loading.ready:Fire(false,result.error)
+				end
+			end
+		end
+	end
+	result.elapsedMs=(os.clock()-start)*1000
+	return result
 end
 
 function World:_runScript(vm,obj,code,path)
@@ -385,11 +485,15 @@ end
 function World.boot(path,opts)
 	local start=os.clock()
 	opts=opts or {}
-	local self=setmetatable({opts=opts,clients={},nextId=0,logs={},errors={},assetLog={},assetFaults={},stores={},storeFaults={},
+	local self=setmetatable({opts=opts,clients={},nextId=0,logs={},errors={},assetLog={},datastoreLog={},assetFaults={},stores={},storeFaults={},
 		random=D.Random.new(opts.seed or 1),passes={},badges={},analytics={},teleportData=opts.teleportData,physics=Physics.new(),
 		profiler={bootWallMs=0,stepSamplesMs={},bootStepSamplesMs={},
 			phases={physicsMs=0,schedulerMs=0,replicationMs=0,clientMs=0},instancesCreated=0,getDescendants=0,raycasts=0,assetCalls=0,
 			maxFrameGetDescendants=0,maxFrameRaycasts=0,maxFrameInstances=0,startConnections=0,endConnections=0}},World)
+	if opts.breadcrumbPath or opts.traceLoads then
+		self.loadChains=setmetatable({},{__mode="k"})
+		self.loadTrace={}
+	end
 	for k,v in opts.failAssets or {} do
 		if type(k)=="number" then self.assetFaults[tostring(v)]="permission denied" else self.assetFaults[k]=v end
 	end
@@ -400,10 +504,14 @@ function World.boot(path,opts)
 		local info=if type(label)=="table" then label else {}
 		record(self,info.vm or self.server,info.script,"error",err,trace)
 	end})
+	if opts.breadcrumbPath then installBreadcrumbWriter(self) end
 	self.replication=Replication.new(self)
 	self.server=newVM(self,"server","server")
 	self.project=Loader.load(path,self.server.game,self.server.ctx,opts)
 	self.projectName=self.project.projectName
+	for _,metric in self.project.chunkMetrics do
+		if metric.warning then record(self,self.server,self.project.byPath[metric.logicalPath],"warn",metric.warning) end
+	end
 	self.server.game.Loaded:Fire()
 	if opts.autoStartScripts~=false then
 		for _,obj in self.project.scripts do
@@ -418,6 +526,7 @@ function World.boot(path,opts)
 	self:step(0)
 	updateServerCamera(self)
 	self.booted=true
+	self:markBootComplete()
 	self.profiler.bootWallMs=(os.clock()-start)*1000
 	self.profiler.startConnections=connections(self)
 	self.profiler.endConnections=self.profiler.startConnections
@@ -481,7 +590,10 @@ function World:step(dt)
 	dt=dt or 1/60
 	assert(dt>=0,"Negative timestep")
 	local start,p=os.clock(),self.profiler
-	local calls,rays,created=p.getDescendants,p.raycasts,p.instancesCreated
+	-- Startup scripts run between zero-duration steps. Include their calls
+	-- in the next boot frame without charging them to measured gameplay.
+	local calls=if self.booted then p.getDescendants else self.bootCalls or 0
+	local rays,created=p.raycasts,p.instancesCreated
 	for _,client in self.clients do stepDefaultWalk(client,dt) end
 	local run=self.server.services.RunService
 	local phases,t=p.phases,os.clock()
@@ -522,10 +634,17 @@ function World:step(dt)
 	self.scheduler:flushDeferred()
 	finish("schedulerMs")
 	p.maxFrameGetDescendants=math.max(p.maxFrameGetDescendants,p.getDescendants-calls)
+	if not self.booted then self.bootCalls=p.getDescendants end
 	p.maxFrameRaycasts=math.max(p.maxFrameRaycasts,p.raycasts-rays)
 	p.maxFrameInstances=math.max(p.maxFrameInstances,p.instancesCreated-created)
 	if dt>0 or not self.booted then
-		table.insert(if dt>0 then p.stepSamplesMs else p.bootStepSamplesMs,(os.clock()-start)*1000)
+		local elapsed=(os.clock()-start)*1000
+		table.insert(if dt>0 then p.stepSamplesMs else p.bootStepSamplesMs,elapsed)
+		if self.measuring and dt>0 then
+			local window=p.measured
+			table.insert(window.stepSamplesMs,elapsed)
+			window.maxFrameGetDescendants=math.max(window.maxFrameGetDescendants,p.getDescendants-calls)
+		end
 	end
 	return self
 end
@@ -886,6 +1005,21 @@ function World:getErrors() return table.clone(self.errors) end
 function World:getLogs(t) return since(self.logs,t) end
 function World:getRemoteTraffic(t) return since(self.replication.traffic,t) end
 function World:getHangingWaits() return self.scheduler:getPendingWaits() end
+function World:getWarnings(t)
+	local warnings={}
+	for _,entry in self:getLogs(t) do
+		if entry.level=="warn" then table.insert(warnings,entry) end
+	end
+	return warnings
+end
+function World:getDatastoreLog() return table.clone(self.datastoreLog) end
+function World:getDatastoreFailed()
+	local failed={}
+	for _,entry in self.datastoreLog do
+		if entry.ok==false then table.insert(failed,entry) end
+	end
+	return failed
+end
 function World:getAssetLog() return table.clone(self.assetLog) end
 function World:setAssetFault(pattern,msg) self.assetFaults[tostring(pattern)]=msg end
 function World:setDataStoreFault(pattern,msg) self.storeFaults[pattern]=msg end
@@ -895,7 +1029,32 @@ function World:simulateReceipt(player,id)
 	local client=self:getClient(player)
 	return self.server.services.MarketplaceService:simulateReceipt(if client then client.serverPlayer else player,id)
 end
+local function summarize(profile)
+	local samples=table.clone(profile.stepSamplesMs)
+	table.sort(samples)
+	local sum=0
+	for _,ms in samples do sum+=ms end
+	profile.avgStepMs=sum/math.max(1,#samples)
+	profile.p95StepMs=samples[math.ceil(#samples*0.95)] or 0
+	profile.maxStepMs=samples[#samples] or 0
+	return profile
+end
+function World:markBootComplete()
+	local p=self.profiler
+	p.bootMaxGetDescendants=p.maxFrameGetDescendants
+	self:beginMeasuredWindow()
+end
+function World:beginMeasuredWindow()
+	self.profiler.measured={stepSamplesMs={},maxFrameGetDescendants=0}
+	self.measuring=true
+end
+function World:endMeasuredWindow()
+	self.measuring=false
+	return summarize(self.profiler.measured)
+end
 function World:getProfile()
+	summarize(self.profiler)
+	summarize(self.profiler.measured)
 	self.profiler.endConnections=connections(self)
 	return self.profiler
 end

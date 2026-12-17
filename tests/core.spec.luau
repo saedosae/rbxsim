@@ -33,6 +33,32 @@ local function newPart(ctx, parent, name, pos, size)
 end
 
 return function(t)
+	t.test("Content values and Instance.fromExisting preserve object identity and properties", function()
+		local Content = Datatypes.Content
+		t.eq(Content.none.SourceType, Enum.ContentSourceType.None)
+		local uri = Content.fromAssetId(123)
+		t.eq(Datatypes.typeof(uri), "Content")
+		t.eq(uri.SourceType, Enum.ContentSourceType.Uri)
+		t.eq(uri.Uri, "rbxassetid://123")
+		t.eq(tostring(uri), uri.Uri)
+		t.ok(uri == Content.fromUri(uri.Uri))
+		local part = Instance.new("Part", makeCtx())
+		part.Name = "Original"
+		part.Parent = Instance.new("Folder", part.__ctx)
+		part:SetAttribute("Count", 4)
+		Instance.new("Folder", part.__ctx).Parent = part
+		local object = Content.fromObject(part)
+		t.eq(object.Object, part)
+		t.eq(object.SourceType, Enum.ContentSourceType.Object)
+		local copy = Instance.fromExisting(part)
+		t.ok(copy ~= part)
+		t.eq(copy.Name, part.Name)
+		t.eq(copy.Parent, nil)
+		t.eq(#copy:GetChildren(), 0)
+		t.eq(copy:GetAttribute("Count"), 4)
+		t.throws(function() Instance.fromExisting({}) end, "live Instance")
+	end)
+
 	-----------------------------------------------------------------------
 	-- Types
 	-----------------------------------------------------------------------

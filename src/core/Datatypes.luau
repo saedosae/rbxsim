@@ -214,6 +214,29 @@ local Enum = setmetatable({
 end})
 D.Enum = Enum
 
+local Content = {__type = "Content"}
+local function content(source, uri, object)
+	return table.freeze(setmetatable({SourceType=source, Uri=uri, Object=object}, Content))
+end
+Content.none = content(Enum.ContentSourceType.None)
+function Content.fromUri(uri)
+	assert(type(uri)=="string", "Content.fromUri expects a string")
+	return content(Enum.ContentSourceType.Uri, uri)
+end
+function Content.fromAssetId(id)
+	assert(type(id)=="number" and id>=0 and id%1==0, "Content.fromAssetId expects an asset ID")
+	return Content.fromUri("rbxassetid://"..tostring(id))
+end
+function Content.fromObject(obj)
+	assert(type(obj)=="table" or type(obj)=="userdata", "Content.fromObject expects an object")
+	return content(Enum.ContentSourceType.Object, nil, obj)
+end
+function Content.__tostring(c) return c.Uri or (if c.Object then tostring(c.Object) else "") end
+function Content.__eq(a,b)
+	return a.SourceType==b.SourceType and a.Uri==b.Uri and a.Object==b.Object
+end
+D.Content = table.freeze(Content)
+
 local function datatype(name)
 	local class = {__type = name}
 	class.__index = class
@@ -320,7 +343,7 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 	for _, name in {"Vector3","Vector2","Vector3int16","Vector2int16","CFrame","UDim","UDim2","Color3",
 		"BrickColor","Rect","Region3","Region3int16","Ray","Faces","Axes","PhysicalProperties","NumberRange",
 		"NumberSequence","NumberSequenceKeypoint","ColorSequence","ColorSequenceKeypoint","Font","Enum",
-		"TweenInfo","RaycastParams","OverlapParams","Random","DateTime"} do
+		"TweenInfo","RaycastParams","OverlapParams","Random","DateTime","Content"} do
 		env[name] = D[name] or roblox[name]
 	end
 	env.typeof = function(value)

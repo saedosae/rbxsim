@@ -1,5 +1,7 @@
 --!nonstrict
--- Agent-facing CLI: inspect, diff, fuzz, --act, --latency, --fail-datastore, render.py --diff.
+-- Agent-facing CLI: inspect, diff, fuzz, --act, --latency, --fail-datastore, render.py --diff,
+-- baseline-aware gate (--baseline/--write-baseline/--strict-*), one-shot gate hubs
+-- (--fuzz-remotes/--diff-overlay/--probe-module/--isolate) and the inspect/diff/fuzz fixes.
 local fs = require("@lune/fs")
 local process = require("@lune/process")
 local serde = require("@lune/serde")
@@ -201,6 +203,191 @@ local label = Instance.new("TextButton")
 label.Text = "Client text"
 label.Parent = sign
 ]],
+}
+
+-- A 24x24 touch button: `small_touch_target` in every audit below 900x500.
+local SMALL_CLIENT = [[
+local gui = Instance.new("ScreenGui")
+gui.Name = "Hud"
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local button = Instance.new("TextButton")
+button.Name = "TouchOnly"
+button.Text = "Tap"
+button.Size = UDim2.fromOffset(24, 24)
+button.Position = UDim2.fromOffset(10, 10)
+button.Parent = gui
+]]
+
+-- Same button at +1px, to prove fingerprints ignore sub-pixel-ish layout drift.
+local MOVED_CLIENT = [[
+local gui = Instance.new("ScreenGui")
+gui.Name = "Hud"
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local button = Instance.new("TextButton")
+button.Name = "TouchOnly"
+button.Text = "Tap"
+button.Size = UDim2.fromOffset(24, 24)
+button.Position = UDim2.fromOffset(11, 10)
+button.Parent = gui
+]]
+
+-- A second small button so an overlay adds exactly one new UI fingerprint.
+local SECOND_SMALL_CLIENT = SMALL_CLIENT
+	.. [[
+local second = Instance.new("TextButton")
+second.Name = "SecondSmall"
+second.Text = "No"
+second.Size = UDim2.fromOffset(20, 20)
+second.Position = UDim2.fromOffset(60, 10)
+second.Parent = gui
+]]
+
+local HANGING_SERVER = "workspace:WaitForChild('NeverArrives', 50)"
+
+local UNGUARDED_REMOTE = [[
+local remote = Instance.new("RemoteEvent")
+remote.Name = "SetAmount"
+remote.Parent = game:GetService("ReplicatedStorage")
+remote.OnServerEvent:Connect(function(_, arg)
+	error("bad " .. tostring(arg))
+end)
+]]
+
+local GUARDED_REMOTE = [[
+local remote = Instance.new("RemoteEvent")
+remote.Name = "SetAmount"
+remote.Parent = game:GetService("ReplicatedStorage")
+remote.OnServerEvent:Connect(function(_, arg)
+	if type(arg) ~= "number" then return end
+end)
+]]
+
+local DATASTORE_SERVER = [[
+local store = game:GetService("DataStoreService"):GetDataStore("PlayerStore")
+store:GetAsync("k")
+]]
+
+local STUDIO_ONLY_SERVER = [[
+local RunService = game:GetService("RunService")
+if RunService:IsStudio() then
+	local dev = Instance.new("RemoteEvent")
+	dev.Name = "DevOnly"
+	dev.Parent = game:GetService("ReplicatedStorage")
+	dev.OnServerEvent:Connect(function() error("dev-only handler") end)
+end
+]]
+
+local DELAYED_SERVER = [[
+local remote = Instance.new("RemoteEvent")
+remote.Name = "Slow"
+remote.Parent = game:GetService("ReplicatedStorage")
+remote.OnServerEvent:Connect(function()
+	task.delay(0.1, function()
+		error("delayed boom")
+	end)
+end)
+]]
+
+-- Two events and one function, so --allow-remote/--deny-remote/--remote-types are observable.
+local TWO_REMOTES = {
+	["src/server/Main.server.luau"] = [[
+local rs = game:GetService("ReplicatedStorage")
+local alpha = Instance.new("RemoteEvent")
+alpha.Name = "Alpha"
+alpha.Parent = rs
+alpha.OnServerEvent:Connect(function() error("alpha boom") end)
+local beta = Instance.new("RemoteEvent")
+beta.Name = "Beta"
+beta.Parent = rs
+beta.OnServerEvent:Connect(function() error("beta boom") end)
+local fetch = Instance.new("RemoteFunction")
+fetch.Name = "Fetch"
+fetch.Parent = rs
+fetch.OnServerInvoke = function() error("fetch boom") end
+]],
+}
+
+-- A menu button that reveals the only interactive control, so --act is required to reach it.
+local NAV_CLIENT = [[
+local gui = Instance.new("ScreenGui")
+gui.Name = "Hud"
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local open = Instance.new("TextButton")
+open.Name = "OpenMenu"
+open.Text = "Menu"
+open.Size = UDim2.fromOffset(120, 44)
+open.Position = UDim2.fromOffset(20, 20)
+open.Parent = gui
+local boom = Instance.new("TextButton")
+boom.Name = "Boom"
+boom.Text = "Buy"
+boom.Size = UDim2.fromOffset(120, 44)
+boom.Position = UDim2.fromOffset(20, 80)
+boom.Visible = false
+boom.Parent = gui
+open.Activated:Connect(function()
+	open.Visible = false
+	boom.Visible = true
+end)
+boom.Activated:Connect(function()
+	error("boom behind menu")
+end)
+]]
+
+local STOCK_SERVER = [[
+local Players = game:GetService("Players")
+local buy = Instance.new("RemoteEvent")
+buy.Name = "Buy"
+buy.Parent = game:GetService("ReplicatedStorage")
+local function onPlayer(player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	local gold = Instance.new("IntValue")
+	gold.Name = "Gold"
+	gold.Value = 5
+	gold.Parent = stats
+	stats.Parent = player
+end
+Players.PlayerAdded:Connect(onPlayer)
+for _, player in Players:GetPlayers() do
+	onPlayer(player)
+end
+buy.OnServerEvent:Connect(function(player)
+	local stats = player:FindFirstChild("leaderstats")
+	if stats then
+		stats.Gold.Value = stats.Gold.Value + 1
+	end
+end)
+]]
+
+local STOCK_CLIENT = [[
+local gui = Instance.new("ScreenGui")
+gui.Name = "Hud"
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local button = Instance.new("TextButton")
+button.Name = "BuyButton"
+button.Text = "Buy"
+button.Size = UDim2.fromOffset(160, 50)
+button.Position = UDim2.fromOffset(40, 40)
+button.Parent = gui
+]]
+
+local STOCK = {
+	["src/server/Main.server.luau"] = STOCK_SERVER,
+	["src/client/Main.client.luau"] = STOCK_CLIENT,
+}
+
+-- A GUI button, a remote, a hanging wait and an error: one distinctive word each.
+-- Separate scripts so the wait and the error both happen in the same boot.
+local FILTER = {
+	["src/server/Buy.server.luau"] = [[
+local buy = Instance.new("RemoteEvent")
+buy.Name = "Buy"
+buy.Parent = game:GetService("ReplicatedStorage")
+]],
+	["src/server/Wait.server.luau"] = HANGING_SERVER,
+	["src/server/Error.server.luau"] = "error('filter_marker_error')",
+	["src/client/Main.client.luau"] = STOCK_CLIENT,
 }
 
 return function(t)
@@ -558,6 +745,474 @@ end)
 		pcall(fs.removeDir, dir)
 		if not ok then
 			error(err, 0)
+		end
+	end)
+
+	t.test("gate --json serializes every empty collection as [] and never as {}", function()
+		withProject({}, function(root)
+			local res = run({ "gate", ".", "--seconds", "0.2", "--json" }, 0, root)
+			for _, needle in { '"errors": []', '"hangingWaitsDetail": []', '"diagnostics": []', '"issues": []', '"failReasons": []' } do
+				t.contains(res.stdout, needle)
+			end
+			t.ok(not res.stdout:find('"errors": {}', 1, true), "empty errors must not encode as {}")
+			local data = serde.decode("json", res.stdout)
+			t.eq(data.errors, {})
+			t.eq(data.hangingWaitsDetail, {})
+			t.eq(data.audits[1].issues, {})
+			local inspectJson = run({ "inspect", ".", "--seconds", "0.2", "--json" }, 0, root).stdout
+			for _, needle in { '"errors": []', '"hints": []', '"warnings": []', '"failed": []' } do
+				t.contains(inspectJson, needle)
+			end
+			local fuzzJson = run({ "fuzz", ".", "--seconds", "0.2", "--no-churn", "--json" }, 0, root).stdout
+			t.contains(fuzzJson, '"crashes": []')
+		end)
+	end)
+
+	t.test("a missing --overlay path fails cleanly for gate and diff", function()
+		withProject({}, function(root)
+			for _, cmd in { "gate", "diff" } do
+				local res = run({ cmd, ".", "--overlay", "missing-overlay", "--seconds", "0.2" }, 1, root)
+				t.contains(res.stdout .. res.stderr, "overlay path does not exist")
+			end
+			writeFiles(root .. "/ok", { ["src/shared/Extra.luau"] = "return 1" })
+			run({ "diff", ".", "--overlay", "ok", "--seconds", "0.2" }, 0, root)
+		end)
+	end)
+
+	t.test("gate --strict-ui fails on new small touch targets and --write-baseline tracks them", function()
+		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
+			local data = runJson(
+				{ "gate", ".", "--seconds", "0.2", "--resolutions", "800x450", "--strict-ui", "--json" },
+				1,
+				root
+			)
+			t.eq(data.baseline.ui.new, 1)
+			t.eq(data.baseline.source, nil)
+			t.contains(table.concat(data.failReasons, ","), "strictUi")
+			local plain = run({ "gate", ".", "--seconds", "0.2", "--resolutions", "800x450", "--strict-ui" }, 1, root)
+			t.contains(plain.stdout, "FAIL REASONS: strictUi:1 new")
+			t.contains(plain.stdout, "NEW UI 800x450 [small_touch_target]")
+
+			run({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450",
+				"--strict-ui", "--write-baseline", "b.json",
+			}, 0, root)
+			local baseline = serde.decode("json", fs.readFile(root .. "/b.json"))
+			t.eq(baseline.version, 1)
+			t.eq(#baseline.ui, 1)
+			t.contains(baseline.ui[1].fingerprint, "small_touch_target")
+			t.contains(baseline.ui[1].fingerprint, "TouchOnly")
+			t.eq(baseline.waits, {})
+
+			local known = runJson({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450",
+				"--strict-ui", "--baseline", "b.json", "--json",
+			}, 0, root)
+			t.eq(known.baseline.ui.known, 1)
+			t.eq(known.baseline.ui.new, 0)
+			t.eq(known.baseline.source, "b.json")
+
+			writeFiles(root .. "/ovl2", { ["src/client/Main.client.luau"] = SECOND_SMALL_CLIENT })
+			local added = runJson({
+				"gate", ".", "--overlay", "ovl2", "--seconds", "0.2", "--resolutions", "800x450",
+				"--strict-ui", "--baseline", "b.json", "--json",
+			}, 1, root)
+			t.eq(added.baseline.ui.known, 1)
+			t.eq(added.baseline.ui.new, 1)
+			local addedPlain = run({
+				"gate", ".", "--overlay", "ovl2", "--seconds", "0.2", "--resolutions", "800x450",
+				"--strict-ui", "--baseline", "b.json",
+			}, 1, root)
+			t.contains(addedPlain.stdout, "NEW UI")
+			t.contains(addedPlain.stdout, "SecondSmall")
+		end)
+	end)
+
+	t.test("gate --baseline boot, auto-discovery and --baseline none behave predictably", function()
+		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
+			writeFiles(root .. "/clean", { ["src/shared/Unrelated.luau"] = "return 1" })
+			local boot = runJson({
+				"gate", ".", "--overlay", "clean", "--baseline", "boot", "--strict-ui",
+				"--seconds", "0.2", "--resolutions", "800x450", "--json",
+			}, 0, root)
+			t.eq(boot.baseline.source, "boot")
+			t.eq(boot.baseline.ui.known, 1)
+			t.eq(boot.baseline.ui.new, 0)
+
+			local usage = run({ "gate", ".", "--baseline", "boot" }, 2, root)
+			t.contains(usage.stdout .. usage.stderr, "--baseline boot requires --overlay")
+
+			run({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450",
+				"--write-baseline", ".rbxsim/baseline.json",
+			}, 0, root)
+			t.ok(fs.isFile(root .. "/.rbxsim/baseline.json"), "auto-discovery baseline written")
+			local auto = runJson({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450", "--strict-ui", "--json",
+			}, 0, root)
+			t.eq(auto.baseline.source, "auto")
+			t.eq(auto.baseline.ui.known, 1)
+			t.eq(auto.baseline.ui.new, 0)
+
+			local off = runJson({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450",
+				"--strict-ui", "--baseline", "none", "--json",
+			}, 1, root)
+			t.eq(off.baseline.source, "none")
+			t.eq(off.baseline.ui.new, 1)
+
+			writeFiles(root, { ["badver.json"] = '{"version": 2, "ui": [], "waits": []}' })
+			local badVersion = run({ "gate", ".", "--seconds", "0.2", "--baseline", "badver.json" }, 1, root)
+			t.contains(badVersion.stdout .. badVersion.stderr, "Unsupported baseline version")
+			local missing = run({ "gate", ".", "--seconds", "0.2", "--baseline", "nope.json" }, 1, root)
+			t.contains(missing.stdout .. missing.stderr, "baseline file not found")
+		end)
+	end)
+
+	t.test("--strict-waits, --strict-perf and --strict only fail when asked", function()
+		withProject({ ["src/server/Main.server.luau"] = HANGING_SERVER }, function(root)
+			local waits = runJson({ "gate", ".", "--seconds", "0.2", "--strict-waits", "--json" }, 1, root)
+			t.contains(table.concat(waits.failReasons, ","), "strictWaits")
+			t.eq(waits.hangingWaits, 1)
+			run({ "gate", ".", "--seconds", "0.2", "--write-baseline", "wb.json" }, 0, root)
+			local known = runJson({
+				"gate", ".", "--seconds", "0.2", "--strict-waits", "--baseline", "wb.json", "--json",
+			}, 0, root)
+			t.eq(known.baseline.waits.known, 1)
+			t.eq(known.baseline.waits.new, 0)
+
+			local noisy = run({ "gate", ".", "--seconds", "0.2", "--max-avg-step-ms", "0.0001" }, 0, root)
+			t.contains(noisy.stdout, "PERF WARN")
+			local perf = runJson({
+				"gate", ".", "--seconds", "0.2", "--strict-perf", "--max-avg-step-ms", "0.0001", "--json",
+			}, 1, root)
+			t.contains(table.concat(perf.failReasons, ","), "strictPerf")
+			t.ok(#perf.perfFlagsStructured >= 1, "structured perf flag reported")
+		end)
+		withProject({
+			["src/server/Main.server.luau"] = HANGING_SERVER,
+			["src/client/Main.client.luau"] = SMALL_CLIENT,
+		}, function(root)
+			local both = runJson({
+				"gate", ".", "--seconds", "0.2", "--resolutions", "800x450", "--strict", "--json",
+			}, 1, root)
+			local reasons = table.concat(both.failReasons, ",")
+			t.contains(reasons, "strictUi")
+			t.contains(reasons, "strictWaits")
+		end)
+	end)
+
+	t.test("gate --fuzz-remotes fails on an unguarded remote and passes a guarded handler", function()
+		withProject({ ["src/server/Main.server.luau"] = UNGUARDED_REMOTE }, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.2", "--fuzz-remotes", "--seed", "1", "--json" }, 1, root)
+			t.contains(table.concat(data.failReasons, ","), "fuzz:")
+			t.eq(data.fuzz.ok, false)
+			t.eq(#data.fuzz.crashes, 1) -- deduped by (kind, target)
+			t.ok(#data.fuzz.allCrashes > 1, "every crash payload is preserved in allCrashes")
+			t.contains(data.fuzz.crashes[1].target, "SetAmount")
+			t.contains(data.fuzz.crashes[1].repro, "fireRemote:")
+		end)
+		withProject({ ["src/server/Main.server.luau"] = GUARDED_REMOTE }, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.2", "--fuzz-remotes", "--seed", "1", "--json" }, 0, root)
+			t.eq(data.fuzz.ok, true)
+			t.eq(data.fuzz.crashCount, 0)
+			t.eq(data.failReasons, {})
+		end)
+	end)
+
+	t.test("gate --diff-overlay compares this boot against an unpatched baseline", function()
+		withProject(SHOP, function(root)
+			writeFiles(root .. "/clean", { ["src/shared/Extra.luau"] = "return 1" })
+			writeFiles(root .. "/bad", { ["src/client/Main.client.luau"] = SHOP_CLIENT .. "\nerror('patched boom')\n" })
+			local clean = runJson({
+				"gate", ".", "--overlay", "clean", "--seconds", "0.3", "--diff-overlay", "--json",
+			}, 0, root)
+			t.eq(clean.diff.ok, true)
+			t.eq(#clean.diff.regressions, 0)
+			local broken = runJson({
+				"gate", ".", "--overlay", "bad", "--seconds", "0.3", "--diff-overlay", "--json",
+			}, 1, root)
+			t.eq(broken.diff.ok, false)
+			t.ok(#broken.diff.regressions >= 1, "diff reports the regression")
+			t.contains(table.concat(broken.failReasons, ","), "diff:")
+			local usage = run({ "gate", ".", "--seconds", "0.2", "--diff-overlay" }, 2, root)
+			t.contains(usage.stdout .. usage.stderr, "--diff-overlay requires --overlay")
+		end)
+	end)
+
+	t.test("gate --probe-module reports module boot status", function()
+		withProject({
+			["src/shared/Good.luau"] = "return { value = 42 }",
+			["src/shared/Bad.luau"] = "error('module exploded')",
+		}, function(root)
+			local good = runJson({ "gate", ".", "--probe-module", "src/shared/Good.luau", "--json" }, 0, root)
+			t.eq(good.ok, true)
+			t.eq(good.modulePath, "src/shared/Good.luau")
+			local bad = runJson({ "gate", ".", "--probe-module", "src/shared/Bad.luau", "--json" }, 1, root)
+			t.eq(bad.ok, false)
+			t.contains(bad.error, "module exploded")
+			local plain = run({ "gate", ".", "--probe-module", "src/shared/Good.luau" }, 0, root)
+			t.contains(plain.stdout, "OK")
+		end)
+	end)
+
+	t.test("gate --isolate records a clean completion instead of a false crash", function()
+		withProject({}, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.2", "--isolate", "--json" }, 0, root)
+			t.eq(data.crashed, nil)
+			t.eq(data.ok, true)
+		end)
+	end)
+
+	t.test("gate --chunk-warn-lines reports large chunks without failing the gate", function()
+		withProject({}, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.2", "--chunk-warn-lines", "1", "--json" }, 0, root)
+			t.eq(data.ok, true)
+			t.ok(#data.chunkWarnings >= 1, "chunkWarnings reported")
+			t.contains(data.chunkWarnings[1].warning, "Large chunk")
+			local plain = run({ "gate", ".", "--seconds", "0.2", "--chunk-warn-lines", "1" }, 0, root)
+			t.contains(plain.stdout, "CHUNK WARN")
+			t.contains(plain.stdout, "GATE: PASS")
+		end)
+	end)
+
+	t.test("diff --act is symmetric, so identical state changes are not regressions", function()
+		withProject(SHOP, function(root)
+			writeFiles(root .. "/clean", { ["src/shared/Extra.luau"] = "return 1" })
+			local data = runJson({
+				"diff", ".", "--overlay", "clean", "--seconds", "0.4", "--resolutions", "800x450",
+				"--act", "evalServer:workspace:SetAttribute('Bumped', true)", "--json",
+			}, 0, root)
+			t.eq(data.ok, true)
+			t.eq(#data.regressions, 0)
+			t.eq(data.workspace.changedAttributes, {})
+			t.eq(data.remotes.trafficDelta, 0)
+			t.eq(#data.gui.rectChanges, 0)
+			t.eq(data.baseline.act.ok, true)
+			t.eq(data.patched.act.ok, true)
+		end)
+	end)
+
+	t.test("diff treats a 1px layout drift as movement, not a new UI regression", function()
+		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
+			writeFiles(root .. "/shift", { ["src/client/Main.client.luau"] = MOVED_CLIENT })
+			local data = runJson({
+				"diff", ".", "--overlay", "shift", "--seconds", "0.2", "--resolutions", "800x450", "--json",
+			}, 0, root)
+			t.eq(data.ok, true)
+			t.eq(#data.regressions, 0)
+			t.eq(#data.uiAudit.added, 0)
+			t.eq(#data.uiAudit.addedIssues, 0)
+			t.eq(#data.gui.rectChanges, 1)
+			t.contains(data.gui.rectChanges[1].path, "TouchOnly")
+		end)
+	end)
+
+	t.test("diff --against-flag diffs a single flag without an overlay", function()
+		withProject({ ["src/server/Main.server.luau"] = DATASTORE_SERVER }, function(root)
+			local data = runJson({
+				"diff", ".", "--seconds", "0.2", "--resolutions", "800x450",
+				"--against-flag", "--fail-datastore .*", "--json",
+			}, 1, root)
+			t.eq(data.ok, false)
+			t.eq(data.regressions[1], "New runtime errors: 1")
+			t.contains(data.errors.added[1], "datastore unavailable")
+		end)
+	end)
+
+	t.test("plain-mode diff prints the failing error text, not just a count", function()
+		withProject(SHOP, function(root)
+			writeFiles(root .. "/bad", { ["src/client/Main.client.luau"] = SHOP_CLIENT .. "\nerror('patched boom')\n" })
+			local res = run({ "diff", ".", "--overlay", "bad", "--seconds", "0.3" }, 1, root)
+			t.contains(res.stdout, "regressions: 1")
+			t.contains(res.stdout, "errors.added: 1")
+			t.contains(res.stdout, "patched boom")
+		end)
+	end)
+
+	t.test("plain-mode fuzz prints the remote path and a repro without table addresses", function()
+		withProject({ ["src/server/Main.server.luau"] = UNGUARDED_REMOTE }, function(root)
+			local res = run({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
+			}, 1, root)
+			t.contains(res.stdout, "CRASH [remote] ReplicatedStorage.SetAmount")
+			t.contains(res.stdout, "repro: fireRemote:ReplicatedStorage.SetAmount:")
+			t.ok(not res.stdout:find("table: 0x", 1, true), "crash text leaked a table address")
+		end)
+	end)
+
+	t.test("fuzz --act reaches controls behind a navigation step", function()
+		withProject({ ["src/client/Main.client.luau"] = NAV_CLIENT }, function(root)
+			local direct = runJson({ "fuzz", ".", "--seconds", "0.3", "--no-churn", "--steps", "1", "--json" }, 0, root)
+			t.eq(direct.crashCount, 0)
+			local data = runJson({
+				"fuzz", ".", "--seconds", "0.3", "--no-churn", "--steps", "1",
+				"--act", "clickText:Menu; step:1", "--json",
+			}, 1, root)
+			t.eq(data.act.ok, true)
+			t.eq(#data.crashes, 1)
+			t.contains(data.crashes[1].target, "Hud.Boom")
+			t.contains(data.crashes[1].firstError, "boom behind menu")
+		end)
+	end)
+
+	t.test("fuzz --allow-remote, --deny-remote and --remote-types filter the fuzzed set", function()
+		withProject(TWO_REMOTES, function(root)
+			local function targets(data: any): string
+				local list = {}
+				for _, crash in data.crashes do
+					table.insert(list, crash.target)
+				end
+				table.sort(list)
+				return table.concat(list, ",")
+			end
+			local all = runJson({ "fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn", "--json" }, 1, root)
+			t.eq(all.remotesTested, 3)
+			t.eq(targets(all), "ReplicatedStorage.Alpha,ReplicatedStorage.Beta,ReplicatedStorage.Fetch")
+
+			local denied = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
+				"--deny-remote", "ReplicatedStorage.Beta", "--json",
+			}, 1, root)
+			t.eq(denied.remotesTested, 2)
+			t.eq(targets(denied), "ReplicatedStorage.Alpha,ReplicatedStorage.Fetch")
+
+			local allowed = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
+				"--allow-remote", "Alpha", "--json",
+			}, 1, root)
+			t.eq(allowed.remotesTested, 1)
+			t.eq(targets(allowed), "ReplicatedStorage.Alpha")
+
+			local events = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
+				"--remote-types", "event", "--json",
+			}, 1, root)
+			t.eq(events.remotesTested, 2)
+			t.eq(targets(events), "ReplicatedStorage.Alpha,ReplicatedStorage.Beta")
+
+			local functions = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
+				"--remote-types", "function", "--json",
+			}, 1, root)
+			t.eq(functions.remotesTested, 1)
+			t.eq(targets(functions), "ReplicatedStorage.Fetch")
+		end)
+	end)
+
+	t.test("fuzz --no-studio and --prod skip Studio-only dev handlers", function()
+		withProject({ ["src/server/Main.server.luau"] = STUDIO_ONLY_SERVER }, function(root)
+			local studio = runJson({ "fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--no-churn", "--json" }, 1, root)
+			t.eq(studio.remotesTested, 1)
+			t.ok(studio.crashCount > 0, "Studio run fuzzes the dev remote")
+			for _, flag in { "--no-studio", "--prod" } do
+				local data = runJson({
+					"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--no-churn", flag, "--json",
+				}, 0, root)
+				t.eq(data.ok, true, flag)
+				t.eq(data.remotesTested, 0, flag)
+			end
+		end)
+	end)
+
+	t.test("fuzz reports didNothing, dedupes crashes and keeps delayed errors", function()
+		withProject({}, function(root)
+			local quiet = runJson({ "fuzz", ".", "--seconds", "0.2", "--no-churn", "--json" }, 0, root)
+			t.eq(quiet.didNothing, true)
+			local plain = run({ "fuzz", ".", "--seconds", "0.2", "--no-churn" }, 0, root)
+			t.contains(plain.stdout, "tested 0 remotes and 0 buttons")
+		end)
+		withProject({ ["src/server/Main.server.luau"] = UNGUARDED_REMOTE }, function(root)
+			local data = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn", "--json",
+			}, 1, root)
+			t.eq(#data.crashes, 1)
+			t.ok(#data.allCrashes > 1, "allCrashes keeps every payload")
+			t.eq(data.crashes[1].errorCount, #data.allCrashes)
+		end)
+		withProject({ ["src/server/Main.server.luau"] = DELAYED_SERVER }, function(root)
+			local data = runJson({
+				"fuzz", ".", "--seconds", "0.3", "--exploit-remotes", "--latency", "150", "--no-churn", "--json",
+			}, 1, root)
+			t.eq(data.latencyMs, 150)
+			t.ok(data.crashCount > 0, "delayed error captured")
+			t.contains(data.crashes[1].firstError, "delayed boom")
+		end)
+	end)
+
+	t.test("inspect prints summary lines and --json exposes summary, logs, datastore and hints", function()
+		withProject(STOCK, function(root)
+			local plain = run({ "inspect", ".", "--seconds", "0.3" }, 0, root)
+			for _, line in { "runtime:", "players:", "gui:", "workspace:" } do
+				t.contains(plain.stdout, line)
+			end
+			t.contains(plain.stdout, "hints:")
+			local data = runJson({ "inspect", ".", "--seconds", "0.3", "--audit", "--json" }, 0, root)
+			t.eq(data.summary.playerCount, 1)
+			t.eq(data.summary.guiItemCount, 1)
+			t.eq(type(data.logs.total), "number")
+			t.eq(data.logs.warnings, {})
+			t.eq(data.datastore.total, 0)
+			t.eq(data.datastore.failed, {})
+			t.eq(data.diagnostics.hints, {})
+			t.eq(data.uiAudit.total, 0)
+			t.eq(data.uiAudit.resolution, "1280x720")
+		end)
+	end)
+
+	t.test("inspect --diff-act reports leaderstats and remote deltas", function()
+		withProject(STOCK, function(root)
+			local data = runJson({
+				"inspect", ".", "--seconds", "0.3", "--diff-act",
+				"--act", "fireRemote:ReplicatedStorage.Buy; step:1", "--json",
+			}, 0, root)
+			t.eq(data.act.ok, true)
+			t.eq(#data.changed.leaderstats, 1)
+			t.eq(data.changed.leaderstats[1].stat, "Gold")
+			t.eq(data.changed.leaderstats[1].before, 5)
+			t.eq(data.changed.leaderstats[1].after, 6)
+			t.eq(#data.changed.remotesFired, 1)
+			t.contains(data.changed.remotesFired[1].path, "ReplicatedStorage.Buy")
+			t.eq(data.changed.remotesFired[1].delta, 1)
+			t.eq(data.changed.remoteCallDelta, 1)
+		end)
+	end)
+
+	t.test("inspect --filter narrows remotes, errors, waits and the GUI", function()
+		withProject(FILTER, function(root)
+			local buy = runJson({ "inspect", ".", "--seconds", "0.3", "--filter", "Buy", "--json" }, 0, root)
+			t.eq(#buy.gui.items, 1)
+			t.eq(#buy.remotes.items, 1)
+			t.eq(#buy.diagnostics.errors, 0)
+			t.eq(#buy.diagnostics.hangingWaits, 0)
+
+			local waits = runJson({ "inspect", ".", "--seconds", "0.3", "--filter", "NeverArrives", "--json" }, 0, root)
+			t.eq(#waits.diagnostics.hangingWaits, 1)
+			t.eq(#waits.gui.items, 0)
+			t.eq(#waits.remotes.items, 0)
+			t.eq(#waits.diagnostics.errors, 0)
+
+			local errors = runJson({ "inspect", ".", "--seconds", "0.3", "--filter", "filter_marker", "--json" }, 0, root)
+			t.eq(#errors.diagnostics.errors, 1)
+			t.eq(#errors.gui.items, 0)
+			t.eq(#errors.remotes.items, 0)
+			t.eq(#errors.diagnostics.hangingWaits, 0)
+		end)
+	end)
+
+	t.test("--version and focused command --help document the new flags", function()
+		local version = run({ "--version" }, 0)
+		t.contains(version.stdout, "rbxsim ")
+		t.ok(version.stdout:match("%d+%.%d+%.%d+") ~= nil, "version triple printed")
+		local gateHelp = run({ "gate", "--help" }, 0)
+		t.contains(gateHelp.stdout, "rbxsim gate -")
+		for _, flag in { "--baseline", "--strict-waits", "--strict-perf", "--fuzz-remotes", "--diff-overlay", "--probe-module", "--isolate" } do
+			t.contains(gateHelp.stdout, flag)
+		end
+		local fuzzHelp = run({ "fuzz", "--help" }, 0)
+		t.contains(fuzzHelp.stdout, "rbxsim fuzz -")
+		for _, flag in { "--remote-types", "--allow-remote", "--deny-remote", "--no-studio" } do
+			t.contains(fuzzHelp.stdout, flag)
 		end
 	end)
 end

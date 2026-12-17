@@ -11,7 +11,11 @@ local process = require("@lune/process")
 local Datatypes = require("./core/Datatypes")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
+local Json = require("./core/Json")
+local Fingerprint = require("./engine/Fingerprint")
+local ProjectLoader = require("./engine/ProjectLoader")
 
+local VERSION = "0.8.0"
 local Vector2 = Datatypes.Vector2
 
 ---------------------------------------------------------------------------
@@ -64,7 +68,17 @@ local rbxsimRoot = findRoot()
 -- Argument parsing
 ---------------------------------------------------------------------------
 
-local REPEATABLE = { overlay = true, ["fail-assets"] = true, ["fail-datastore"] = true, act = true }
+local REPEATABLE = {
+	overlay = true,
+	["fail-assets"] = true,
+	["fail-datastore"] = true,
+	act = true,
+	["allow-remote"] = true,
+	["deny-remote"] = true,
+	["against-flag"] = true,
+	["allow-remote"] = true,
+	["deny-remote"] = true,
+}
 local BOOLEAN = {
 	profile = true,
 	json = true,
@@ -83,6 +97,19 @@ local BOOLEAN = {
 	overview = true,
 	["exploit-remotes"] = true,
 	["no-churn"] = true,
+	version = true,
+	["strict-waits"] = true,
+	["strict-perf"] = true,
+	strict = true,
+	["fuzz-remotes"] = true,
+	["diff-overlay"] = true,
+	["diff-act"] = true,
+	["no-studio"] = true,
+	prod = true,
+	isolate = true,
+	["trace-loads"] = true,
+	["allow-missing-analyzer"] = true,
+	["_isolated-worker"] = true,
 }
 local VALUE_OPTS = {
 	players = true,
@@ -119,6 +146,17 @@ local VALUE_OPTS = {
 	steps = true,
 	seed = true,
 	["max-gui"] = true,
+	baseline = true,
+	["write-baseline"] = true,
+	["fuzz-steps"] = true,
+	["remote-types"] = true,
+	["probe-module"] = true,
+	["chunk-warn-lines"] = true,
+	["chunk-warn-kb"] = true,
+	["_diag-dir"] = true,
+	["against-flag"] = true,
+	["allow-remote"] = true,
+	["deny-remote"] = true,
 }
 local SHORT = { h = "help", f = "file" }
 
@@ -130,7 +168,7 @@ local function parseArgs(argv: { string })
 	end
 	while i <= #argv do
 		local arg = argv[i]
-		local name = string.match(arg, "^%-%-([%w%-]+)$")
+		local name = string.match(arg, "^%-%-([%w%-_]+)$")
 		if not name then
 			local short = string.match(arg, "^%-(%a)$")
 			if short then
@@ -206,6 +244,58 @@ Scenario scripts receive one argument, a table:
 inspect / diff / fuzz are the AI-agent power suite and require engine/AgentTools (created alongside the CLI).
 ]]
 
+-- Focused per-command usage printed by `rbxsim <command> --help`.
+local COMMAND_HELP = {
+	gate = [[
+rbxsim gate - pre-Studio quality gate
+
+Usage:
+  rbxsim gate <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
+          [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N]
+          [--strict-analyze] [--luau-lsp PATH] [--allow-missing-analyzer] [--mobile-touch] [--scenario FILE]
+          [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N]
+          [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--act STR]... [--latency MS]
+          [--fail-datastore PAT]... [--baseline none|boot|FILE] [--write-baseline FILE]
+          [--diff-overlay] [--fuzz-remotes] [--fuzz-steps N] [--allow-remote PAT]... [--deny-remote PAT]...
+          [--remote-types all|event|function] [--probe-module PATH] [--isolate] [--seed N]
+          [--chunk-warn-lines N] [--chunk-warn-kb N] [--no-studio] [--prod] [--json]
+
+Fails on: analyze errors (--analyze), a failed scenario/act, runtime errors, new UI issues (--strict-ui),
+new hanging waits (--strict-waits), perf budget breaches (--strict-perf), diff regressions (--diff-overlay),
+or fuzz crashes (--fuzz-remotes). Perf budgets and hanging wait counts only report unless a --strict-* flag is set.
+]],
+	inspect = [[
+rbxsim inspect - boot and dump GUI, workspace, players, remotes and diagnostics
+
+Usage:
+  rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
+          [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]... [--diff-act]
+          [--filter TEXT] [--max-gui N] [--audit] [--seed N] [--no-studio] [--prod] [--json]
+]],
+	diff = [[
+rbxsim diff - baseline vs patched comparison
+
+Usage:
+  rbxsim diff <project> --overlay DIR... [--players N] [--seconds S] [--fps N] [--latency MS]
+          [--scenario FILE] [--act STR]... [--resolutions WxH,WxH] [--capture-dir DIR]
+          [--against-flag "<opt> [val]"]... [--seed N] [--no-studio] [--prod] [--json]
+
+Either --overlay or --against-flag is required. --against-flag runs the baseline with those flags stripped
+and the patched run with them applied, so you can diff the effect of a single flag without an overlay.
+]],
+	fuzz = [[
+rbxsim fuzz - seeded UI / remote / player-churn fuzzer
+
+Usage:
+  rbxsim fuzz <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--seed N] [--steps N]
+          [--fuzz-steps N] [--exploit-remotes] [--no-churn] [--allow-remote PAT]... [--deny-remote PAT]...
+          [--remote-types all|event|function] [--act STR]... [--fail-datastore PAT]... [--fail-assets PAT]...
+          [--latency MS] [--no-studio] [--prod] [--json]
+
+Exits 1 on a crash. --act runs before fuzzing; a failed action exits 1 before any fuzzing happens.
+]],
+}
+
 ---------------------------------------------------------------------------
 -- Shared helpers
 ---------------------------------------------------------------------------
@@ -267,6 +357,24 @@ local function bootOptions(parsed, extra: any?): any
 	if parsed.lists["fail-datastore"] and #parsed.lists["fail-datastore"] > 0 then
 		opts.failDataStore = table.clone(parsed.lists["fail-datastore"])
 	end
+	-- Global SimWorld wiring. --no-studio / --prod disable the Studio stub so `isStudio` is false.
+	if parsed.opts["no-studio"] == true or parsed.opts.prod == true then
+		opts.isStudio = false
+	else
+		opts.isStudio = true
+	end
+	if parsed.opts.seed then
+		opts.seed = toNumber(parsed.opts.seed, 1)
+	end
+	if parsed.opts["trace-loads"] == true then
+		opts.traceLoads = true
+	end
+	if parsed.opts["chunk-warn-lines"] then
+		opts.chunkLineThreshold = math.floor(toNumber(parsed.opts["chunk-warn-lines"], 10000))
+	end
+	if parsed.opts["chunk-warn-kb"] then
+		opts.chunkByteThreshold = math.floor(toNumber(parsed.opts["chunk-warn-kb"], 512)) * 1024
+	end
 	if extra then
 		for k, v in extra do
 			opts[k] = v
@@ -281,6 +389,16 @@ local function bootWorld(SimWorld: any, projectPath: string, opts: any): any
 		return SimWorld.boot(projectPath, opts)
 	end
 	return SimWorld.new(opts)
+end
+
+-- Validates every --overlay path exists up front so a typo fails cleanly (exit 1) before boot/staging.
+local function validateOverlays(parsed)
+	for _, path in parsed.lists.overlay or {} do
+		local abs = toAbsolute(path)
+		if not (fs.isDir(abs) or fs.isFile(abs)) then
+			error("overlay path does not exist: " .. path, 0)
+		end
+	end
 end
 
 local function stepFor(sim: any, seconds: number, fps: number, onFrame: ((number) -> ())?)
@@ -351,10 +469,10 @@ local function summarize(sim: any, parsed): any
 		end
 	end
 	return {
-		errors = errors,
-		logs = logs,
+		errors = Json.array(errors),
+		logs = Json.array(logs),
 		profile = profile,
-		assets = { total = #assets, failed = failedAssets },
+		assets = { total = #assets, failed = Json.array(failedAssets) },
 	}
 end
 
@@ -398,7 +516,7 @@ local function printSummary(summary: any, wantProfile: boolean, maxLogs: number?
 end
 
 local function emitJson(value: any)
-	print(serde.encode("json", value, true))
+	print(Json.encode(value, true))
 end
 
 ---------------------------------------------------------------------------
@@ -512,6 +630,7 @@ function commands.boot(parsed): number
 	if not projectPath then
 		error("usage: rbxsim boot <projectPath> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local fps = toNumber(parsed.opts.fps, 30)
 	local seconds = toNumber(parsed.opts.seconds, 2)
@@ -596,6 +715,7 @@ function commands.test(parsed): number
 	if not projectPath or not scenarioPath then
 		error("usage: rbxsim test <projectPath> <scenarioScript.luau> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local started = os.clock()
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed))
@@ -634,6 +754,7 @@ function commands.capture(parsed): number
 	if not projectPath then
 		error("usage: rbxsim capture <projectPath> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local Snapshot = require("./visual/Snapshot")
 	local fps = toNumber(parsed.opts.fps, 15)
@@ -707,6 +828,7 @@ function commands.serve(parsed): number
 	if not projectPath then
 		error("usage: rbxsim serve <projectPath> [--port N] [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local Server = require("./visual/Server")
 	local opts = bootOptions(parsed)
@@ -949,36 +1071,52 @@ local function gitTouchedFiles(projDir: string): { string }?
 	return out
 end
 
+-- luau-lsp emits preamble/log lines on stderr that are not diagnostics. Matching one of these
+-- means the line must never be misreported as "unparseable luau-lsp diagnostics".
+local function isAnalyzerNoise(line: string): boolean
+	if string.match(line, "^%[%u+%]") then return true end -- [INFO] [WARN] [ERROR] [FATAL]
+	if string.match(line, "^%s*$") then return true end
+	if string.match(line, "^Loading definitions") then return true end
+	if string.match(line, "^%s*client does not allow didChangeWatchedFiles") then return true end
+	if string.match(line, "^Registering") then return true end
+	if string.match(line, "^ConfigurationService") then return true end
+	if string.match(line, "^LuauLSP") then return true end
+	if string.match(line, "^%s*Content%-Length:") then return true end
+	if string.match(line, '^%s*{"jsonrpc"') then return true end
+	if string.match(line, "^%s*[%{%}%[%]]") then return true end -- bare JSON braces/brackets
+	if string.match(line, "^%s*[%w_-]+: .+[%{%}]") then return true end -- JSON-RPC header lines
+	return false
+end
+
 local function parseDiagnostics(text: string): { any }
 	local diags = {}
 	for line in string.gmatch(text, "[^\r\n]+") do
-		if not string.match(line, "^%[%u+%]") then
-			local head, l, c, msg = string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$")
-			if head then
-				local file = string.gsub(head, "%s*%[game/[^%]]*%]%s*$", "")
-				local isErr = string.match(msg, "^%w*Error:") ~= nil
-				table.insert(diags, {
-					file = normalize(file),
-					line = tonumber(l),
-					col = tonumber(c),
-					severity = if isErr then "Error" else "Warning",
-					msg = msg,
-				})
-			end
+		local head, l, c, msg = string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$")
+		if head then
+			local file = string.gsub(head, "%s*%[game/[^%]]*%]%s*$", "")
+			local isErr = string.match(msg, "^%w*Error:") ~= nil
+			local code = string.match(msg, "%((%w+)%)%s*$")
+			table.insert(diags, {
+				file = normalize(file),
+				line = tonumber(l),
+				col = tonumber(c),
+				severity = if isErr then "Error" else "Warning",
+				msg = msg,
+				code = code,
+			})
 		end
 	end
 	return diags
 end
 
--- Counts non-empty output lines that parseDiagnostics could not consume (blank
--- lines and "[Category]" headers are ignored). Used to detect lsp output we
--- cannot attribute to a file, so a non-zero exit can't read as a clean pass.
+-- Counts non-empty output lines that parseDiagnostics could not consume (noise ignored). Used to
+-- detect lsp output we cannot attribute to a file, so a non-zero exit can't read as a clean pass.
 local function unparsedDiagnosticLines(text: string): number
 	local n = 0
 	for line in string.gmatch(text, "[^\r\n]+") do
 		if line:match("^%[ERROR%]%s+%S") or line:match("^%[FATAL%]%s+%S") then
 			n += 1
-		elseif string.match(line, "%S") and not string.match(line, "^%[%u+%]") then
+		elseif string.match(line, "%S") and not isAnalyzerNoise(line) then
 			if not string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$") then
 				n += 1
 			end
@@ -987,13 +1125,42 @@ local function unparsedDiagnosticLines(text: string): number
 	return n
 end
 
+-- Deduplicates diagnostics by (file, line, col, severity, code, message). Returns the deduped list
+-- plus rawErrorCount / rawWarningCount (pre-dedup) and duplicateCount (removed by dedup).
+local function dedupDiagnostics(diags: { any }): ({ any }, number, number, number)
+	local seen, out = {}, Json.array()
+	local rawErr, rawWarn, dups = 0, 0, 0
+	for _, d in diags do
+		if d.severity == "Error" then rawErr += 1 else rawWarn += 1 end
+		local key = string.format("%s|%d|%d|%s|%s|%s", tostring(d.file), d.line or 0, d.col or 0,
+			tostring(d.severity), tostring(d.code or ""), tostring(d.msg or ""))
+		if seen[key] then
+			dups += 1
+		else
+			seen[key] = true
+			table.insert(out, d)
+		end
+	end
+	return out, rawErr, rawWarn, dups
+end
+
 -- In touched scope, diagnostics on other mapped files are baseline.
 local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: any): any
-	local normProj = toAbsolute(projectPath)
 	local scope = opts.scope or (if #overlays > 0 then "touched" else "all")
-	local function skipped(reason: string): any
-		return { ran = false, ok = true, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = reason }
+	local allowMissing = opts.allowMissingAnalyzer == true
+	local function resultBase(): any
+		return { ran = false, ok = true, status = "no_targets", scope = scope, warnings = 0, errorCount = 0,
+			warningCount = 0, rawErrorCount = 0, rawWarningCount = 0, duplicateCount = 0,
+			baselineIgnored = 0, diagnostics = Json.array(), errors = Json.array(), output = "" }
 	end
+	local function unavailable(reason: string): any
+		local r = resultBase()
+		r.status = "unavailable"
+		r.ok = allowMissing
+		r.output = reason
+		return r
+	end
+
 	local configuredLsp = process.env.RBXSIM_LUAU_LSP
 	local pinned = opts.luauLsp or (if configuredLsp ~= "" then configuredLsp else nil)
 	local userProfile = process.env.USERPROFILE or ""
@@ -1001,21 +1168,21 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 	local lsp = if pinned then toAbsolute(pinned)
 		else latestMatch(userProfile .. "/.vscode/extensions", "^johnnymorganz%.luau%-lsp%-", "/bin/server.exe")
 	if pinned then
+		-- A user-pinned binary that is missing is a configuration error, not "analyzer unavailable".
 		assert(pinned ~= "" and fs.isFile(lsp), "luau-lsp binary not found: " .. lsp)
 	end
-	local normOverlays = {}
-	local manifest = normProj .. "/default.project.json"
-	for _, path in overlays do
-		local overlay = toAbsolute(path)
-		table.insert(normOverlays, overlay)
-		if fs.isFile(overlay .. "/default.project.json") then
-			manifest = overlay .. "/default.project.json"
-		end
+
+	-- Manifest + overlay resolution mirrors SimWorld's loader, so analyzed files always match
+	-- runtime bytes (canonical src/ precedence, arbitrary mapped $path roots, explicit manifests).
+	local manifest, root = ProjectLoader.resolveProjectManifest(projectPath)
+	local resolution = ProjectLoader.resolveOverlays(projectPath, overlays)
+	manifest, root = resolution.manifest, resolution.root
+	if not fs.isFile(manifest) then
+		return unavailable("skipped (no default.project.json)")
 	end
-	if not fs.isFile(manifest) then return skipped("skipped (no default.project.json)") end
 	local defs = latestMatch(appData .. "/Code/User/globalStorage/johnnymorganz.luau-lsp", "^globalTypes.*%.d%.luau$")
 	if not lsp or not defs then
-		return skipped("skipped (luau-lsp or globalTypes not found)")
+		return unavailable("skipped (luau-lsp or globalTypes not found)")
 	end
 
 	local tempStage = nil
@@ -1023,15 +1190,17 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 	local tmpMap = tmp .. string.format("/rbxsim_sourcemap_%d_%d.json", os.time(), math.random(1000, 9999))
 	local okExec, res = pcall(function()
 		local projectJson = fs.readFile(manifest)
-		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, normProj)
-		local workDir = normProj
+		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, root)
+		local workDir = root
 		local candidates
-		if #normOverlays > 0 then
+		if #overlays > 0 then
 			tempStage = tmp .. string.format("/rbxsim_stage_%d_%d", os.time(), math.random(1000, 9999))
 			fs.writeDir(tempStage)
-			for _, root in roots do
-				local src = if root == "." then normProj else normProj .. "/" .. root
-				local dst = if root == "." then tempStage else tempStage .. "/" .. root
+			-- Stage baseline project roots first, then overlay winners on top (authoritative
+			-- logicalPath from resolveOverlays handles src/ precedence and mapped $path roots).
+			for _, r in roots do
+				local src = if r == "." then root else root .. "/" .. r
+				local dst = if r == "." then tempStage else tempStage .. "/" .. r
 				if fs.isDir(src) then
 					copyRecursive(src, dst, tempStage)
 				elseif fs.isFile(src) then
@@ -1041,18 +1210,30 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 				end
 			end
 			candidates = {}
-			for _, overlay in normOverlays do
-				applyOverlayToDir(overlay, tempStage)
-				for _, file in overlayFiles(overlay) do table.insert(candidates, file) end
+			for _, entry in resolution.files do
+				if entry.inProject then
+					local dst = tempStage .. "/" .. entry.logicalPath
+					local parent = dst:match("^(.*)/[^/]+$")
+					if not fs.isDir(parent) then fs.writeDir(parent) end
+					if fs.isFile(entry.physicalPath) then
+						fs.writeFile(dst, fs.readFile(entry.physicalPath))
+					end
+					if entry.overlayDir and isLuauFile(entry.logicalPath) then
+						table.insert(candidates, entry.logicalPath)
+					end
+				end
 			end
-			fs.writeFile(tempStage .. "/default.project.json", projectJson)
+			fs.writeFile(tempStage .. "/" .. manifest:match("[^/]+$"), projectJson)
 			workDir = tempStage
 		elseif scope == "touched" then
-			candidates = gitTouchedFiles(normProj)
+			candidates = gitTouchedFiles(root)
 			if not candidates then scope = "all" end
 		end
 
-		local result = { ran = true, ok = true, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = "" }
+		local result = resultBase()
+		result.ran = true
+		result.status = "passed"
+		result.conflicts = resolution.conflicts
 		local touched, touchedSet, seen = {}, {}, {}
 		local skippedNonProject = 0
 		for _, file in candidates or {} do
@@ -1066,10 +1247,15 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 				table.insert(touched, file)
 			end
 		end
+		-- resolveOverlays already classified non-project overlay scripts authoritatively.
+		if #overlays > 0 then
+			skippedNonProject = math.max(skippedNonProject, #resolution.skippedNonProject)
+		end
 		result.skippedNonProject = skippedNonProject
 		result.touchedCount = if scope == "touched" then #touched else nil
 		if scope == "touched" and #touched == 0 then
 			result.ran = false
+			result.status = "no_targets"
 			result.output = "skipped (no touched project Luau files)"
 			return result
 		end
@@ -1077,24 +1263,27 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		if scope == "touched" and #touched <= 150 then
 			targets = touched
 		else
-			for _, root in roots do
-				if scope == "all" and root:match("^[Pp]ackages/?") then
+			for _, r in roots do
+				if scope == "all" and r:match("^[Pp]ackages/?") then
 					continue
 				end
-				local path = workDir .. "/" .. root
-				if fs.isDir(path) or (isLuauFile(root) and fs.isFile(path)) then
-					table.insert(targets, root)
+				local path = workDir .. "/" .. r
+				if fs.isDir(path) or (isLuauFile(r) and fs.isFile(path)) then
+					table.insert(targets, r)
 				end
 			end
 		end
 		if #targets == 0 then
 			result.ran = false
+			result.status = "no_targets"
 			result.output = "skipped (no mapped project Luau files)"
 			return result
 		end
-		local sm = process.exec("rojo", { "sourcemap", "default.project.json", "--include-non-scripts", "-o", tmpMap }, { cwd = workDir })
+		local manifestName = manifest:match("[^/]+$") or "default.project.json"
+		local sm = process.exec("rojo", { "sourcemap", manifestName, "--include-non-scripts", "-o", tmpMap }, { cwd = workDir })
 		if not sm.ok then
 			result.ok = false
+			result.status = "failed"
 			result.output = "rojo sourcemap failed:\n" .. trunc(sm.stdout .. sm.stderr, 800)
 			return result
 		end
@@ -1104,7 +1293,9 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		end
 		local an = process.exec(lsp, args, { cwd = workDir })
 		local combined = an.stdout .. "\n" .. an.stderr
-		local all = parseDiagnostics(combined)
+		local parsed = parseDiagnostics(combined)
+		local all, rawErr, rawWarn, dups = dedupDiagnostics(parsed)
+		result.rawErrorCount, result.rawWarningCount, result.duplicateCount = rawErr, rawWarn, dups
 		local prefix = pathKey(workDir:gsub("/+$", "")) .. "/"
 		for _, d in all do
 			d.file = d.file:gsub("^%./", "")
@@ -1129,16 +1320,18 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		for _, d in mine do
 			if d.severity == "Error" then
 				result.errorCount += 1
+				table.insert(result.errors, d)
 			else
 				result.warningCount += 1
 			end
 		end
-		result.diagnostics = mine
+		result.diagnostics = Json.array(mine)
 		result.warnings = #mine
 		local unparseable = not an.ok and (#all == 0 or unparsedDiagnosticLines(combined) > 0)
 		result.ok = result.errorCount == 0
 			and (opts.strictAnalyze ~= true or result.warningCount == 0)
 			and not unparseable and (an.ok or #all > 0)
+		result.status = if result.ok then "passed" else "failed"
 		if unparseable then
 			result.output = "unparseable luau-lsp diagnostics:\n" .. trunc(combined, 800)
 		end
@@ -1152,32 +1345,120 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		end
 	end
 	if not okExec then
-		return { ran = true, ok = false, scope = scope, warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = trunc(tostring(res), 800) }
+		local r = resultBase()
+		r.ran, r.ok, r.status = true, false, "failed"
+		r.output = trunc(tostring(res), 800)
+		return r
 	end
 	return res
 end
 
 -- Text/JSON-safe view of an analyze result: diagnostics capped to maxDiag, project-relative file names.
 local function analyzeReport(an: any, maxDiag: number): any
-	local shown = {}
+	local shown, shownErrors = Json.array(), Json.array()
 	for i = 1, math.min(#an.diagnostics, maxDiag) do
 		shown[i] = an.diagnostics[i]
+	end
+	for i = 1, math.min(#(an.errors or {}), maxDiag) do
+		shownErrors[i] = an.errors[i]
 	end
 	return {
 		ran = an.ran,
 		scope = an.scope,
+		status = an.status,
 		ok = an.ok,
 		errorCount = an.errorCount,
 		warnings = an.warningCount,
 		warningCount = an.warningCount,
+		rawErrorCount = an.rawErrorCount,
+		rawWarningCount = an.rawWarningCount,
+		duplicateCount = an.duplicateCount,
 		baselineIgnored = an.baselineIgnored,
 		baselineFiles = an.baselineFiles,
 		touchedCount = an.touchedCount,
 		skippedNonProject = if (an.skippedNonProject or 0) > 0 then an.skippedNonProject else nil,
+		conflicts = if (an.conflicts and #an.conflicts > 0) then an.conflicts else nil,
 		truncated = #an.diagnostics > maxDiag,
 		note = if an.output ~= "" then an.output else nil,
+		errors = shownErrors,
 		diagnostics = shown,
 	}
+end
+
+-- Finds the Lune executable used to re-spawn isolated workers.
+local function luneExecutable(): string
+	local env = process.env.RBXSIM_LUNE
+	if env and env ~= "" then
+		return env
+	end
+	local ok, res = pcall(process.exec, "lune", { "--version" })
+	if ok and res.ok then
+		return "lune"
+	end
+	return normalize(process.env.USERPROFILE or "") .. "/.local/bin/lune.exe"
+end
+
+-- Boots a clean baseline sim (no overlays), runs the same seconds/scenario/act, audits every
+-- resolution and collects hanging waits. Returns (sim, audits, waits). The sim is left alive so
+-- --diff-overlay can reuse it instead of booting a third sim.
+local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resSpec: string, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
+	local baseParsed = {
+		opts = parsed.opts,
+		lists = (function()
+			local l = {}
+			for k, v in parsed.lists do
+				if k ~= "overlay" then l[k] = v end
+			end
+			return l
+		end)(),
+		positional = parsed.positional,
+	}
+	local sim = bootWorld(SimWorld, projectPath, bootOptions(baseParsed, { players = players, fps = fps, profile = true }))
+	stepFor(sim, seconds, fps)
+	if parsed.opts.scenario then
+		pcall(runScenario, parsed.opts.scenario, scenarioContext(SimWorld, projectPath, baseParsed, sim))
+	end
+	pcall(applyActions, sim, baseParsed, fps, { noTelemetry = noTelemetry })
+	local audits, waits = Json.array(), listFrom(sim, "getHangingWaits")
+	for res in string.gmatch(resSpec, "[^,]+") do
+		local w, h = parseResolution(res)
+		local issues = {}
+		if #(sim.clients or {}) > 0 then
+			local modes = {}
+			local ok, result = pcall(function()
+				if mobileTouch and w < 900 then
+					for _, client in sim.clients do
+						modes[client] = client.inputMode or (client.ctx and client.ctx.inputMode) or "desktop"
+						client:setInputMode("touch")
+					end
+					sim.scheduler:flushDeferred()
+				end
+				return sim:auditUI(1, { viewport = Vector2.new(w, h) })
+			end)
+			for client, mode in modes do client:setInputMode(mode) end
+			if next(modes) then sim.scheduler:flushDeferred() end
+			issues = if ok and type(result) == "table" then result else {}
+		end
+		Fingerprint.tagAuditIssues(res, issues)
+		table.insert(audits, { resolution = res, issues = Json.array(issues) })
+	end
+	Fingerprint.tagWaits(waits)
+	return sim, audits, waits
+end
+
+-- Builds an in-memory baseline set (fingerprint -> entry) from tagged audits and waits.
+local function baselineSetFrom(audits: { any }, waits: { any }): any
+	local ui = {}
+	for _, a in audits do
+		for _, issue in a.issues do
+			ui[issue.fingerprint] = issue
+		end
+	end
+	local waitsSet = {}
+	for _, entry in waits do
+		waitsSet[entry.fingerprint] = entry
+	end
+	return { ui = ui, waits = waitsSet }
 end
 
 function commands.gate(parsed): number
@@ -1185,6 +1466,7 @@ function commands.gate(parsed): number
 	if not projectPath then
 		error("usage: rbxsim gate <projectPath> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local Snapshot = require("./visual/Snapshot")
 	local players = math.floor(toNumber(parsed.opts.players, 2))
@@ -1193,25 +1475,162 @@ function commands.gate(parsed): number
 	local resSpec = parsed.opts.resolutions or "1280x720,800x450,667x375"
 	local maxDesc = toNumber(parsed.opts["max-frame-descendants"], 0)
 	local maxAvgStep = toNumber(parsed.opts["max-avg-step-ms"], 50)
-	local strictUi = parsed.opts["strict-ui"] == true
 	local mobileTouch = parsed.opts["mobile-touch"] == true
-
 	local analyzeMax = math.max(0, math.floor(toNumber(parsed.opts["analyze-max"], 25)))
 	local analyzeScope = parsed.opts["analyze-scope"]
 	if analyzeScope ~= nil and analyzeScope ~= "touched" and analyzeScope ~= "all" then
 		error("--analyze-scope must be 'touched' or 'all'")
 	end
 	local noTelemetry = parsed.opts["no-telemetry"] == true
-	local analyzeResult = { ran = false, ok = true, scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = {}, output = "" }
+	local strict = parsed.opts.strict == true
+	local strictUi = parsed.opts["strict-ui"] == true or strict
+	local strictWaits = parsed.opts["strict-waits"] == true or strict
+	local strictPerf = parsed.opts["strict-perf"] == true
+	local writeBaseline = parsed.opts["write-baseline"]
+	local skipStrictUiWait = writeBaseline ~= nil
+	local hasOverlay = parsed.lists.overlay and #parsed.lists.overlay > 0
+
+	-- --baseline boot and --diff-overlay both need an overlay to diff against. Fail fast (exit 2)
+	-- before boot/staging rather than running a no-op gate.
+	if parsed.opts["diff-overlay"] == true and not hasOverlay then
+		print("rbxsim: usage: rbxsim gate --diff-overlay requires --overlay")
+		return 2
+	end
+	if parsed.opts.baseline == "boot" and not hasOverlay then
+		print("rbxsim: usage: rbxsim gate --baseline boot requires --overlay")
+		return 2
+	end
+
+	-- --isolate parent: re-run this gate (including --probe-module) in a child Lune process with
+	-- a fresh per-run diagnostic dir. The worker writes done.marker after reporting; missing marker
+	-- means a native crash or unhandled worker abort.
+	if parsed.opts.isolate == true and parsed.opts["_isolated-worker"] ~= true then
+		local baseDiag = parsed.opts["_diag-dir"]
+		if not baseDiag or baseDiag == "" then
+			baseDiag = tempDir()
+		end
+		local runDir = string.gsub(normalize(baseDiag), "/+$", "")
+			.. string.format("/rbxsim_diag_%d_%d", os.time(), math.random(10000, 99999))
+		if not fs.isDir(runDir) then fs.writeDir(runDir) end
+		local cliPath = rbxsimRoot .. "/src/cli.luau"
+		local workerArgs = { "run", cliPath, "--" }
+		local startIdx = 1
+		for idx, a in process.args do
+			if a == "--" then
+				startIdx = idx + 1
+				break
+			end
+		end
+		local i = startIdx
+		while i <= #process.args do
+			local a = process.args[i]
+			if a == "--isolate" or a == "--_isolated-worker" then
+				i += 1
+			elseif a == "--_diag-dir" then
+				i += 2
+			else
+				table.insert(workerArgs, a)
+				i += 1
+			end
+		end
+		table.insert(workerArgs, "--_isolated-worker")
+		table.insert(workerArgs, "--_diag-dir")
+		table.insert(workerArgs, runDir)
+		local res = process.exec(luneExecutable(), workerArgs, { env = { RBXSIM_ROOT = rbxsimRoot } })
+		local doneMarker = runDir .. "/done.marker"
+		local crashed = not fs.isFile(doneMarker)
+		local crashReport: any = nil
+		if crashed then
+			crashReport = {
+				phase = "unknown", vm = nil, logicalPath = nil, physicalPath = nil,
+				requireChain = Json.array(), rawCode = res.code,
+				stderr = if res.stderr and res.stderr ~= "" then trunc(res.stderr, 800) else nil,
+			}
+			local breadcrumb = runDir .. "/breadcrumb.json"
+			if fs.isFile(breadcrumb) then
+				local ok, b = pcall(function() return Json.decode(fs.readFile(breadcrumb)) end)
+				if ok and type(b) == "table" then
+					crashReport.phase = b.phase
+					crashReport.vm = b.vm
+					crashReport.logicalPath = b.logicalPath
+					crashReport.physicalPath = b.physicalPath
+					crashReport.requireChain = b.requireChain or Json.array()
+				end
+			end
+			local code = res.code
+			if code < 0 then
+				code = code + 2 ^ 32
+			end
+			crashReport.exitCode = string.format("0x%x", code)
+		end
+		pcall(removeRecursive, runDir)
+		if crashed then
+			if parsed.opts.json then
+				emitJson({ ok = false, crashed = true, crash = crashReport })
+			else
+				print("[rbxsim gate] CRASH during isolated run:")
+				print(string.format("  phase: %s", tostring(crashReport.phase)))
+				print(string.format("  vm: %s", tostring(crashReport.vm)))
+				print(string.format("  logicalPath: %s", tostring(crashReport.logicalPath)))
+				print(string.format("  physicalPath: %s", tostring(crashReport.physicalPath)))
+				print(string.format("  requireChain: %s", table.concat(crashReport.requireChain, " -> ")))
+				print(string.format("  exitCode: %s (raw %d)", tostring(crashReport.exitCode), res.code))
+				if crashReport.stderr then
+					print("  stderr: " .. crashReport.stderr)
+				end
+			end
+			return 1
+		end
+		if res.stdout and res.stdout ~= "" then
+			print(res.stdout)
+		end
+		return if res.code >= 0 then res.code else 1
+	end
+
+	local workerMode = parsed.opts["_isolated-worker"] == true
+	local diagDir = parsed.opts["_diag-dir"]
+	local breadcrumbPath = if workerMode and diagDir and diagDir ~= "" then diagDir .. "/breadcrumb.json" else nil
+
+	-- --probe-module: boot minimal sim, require one module, report and exit.
+	if parsed.opts["probe-module"] then
+		local target = parsed.opts["probe-module"]
+		local probeBootOpts = bootOptions(parsed, { players = 0, autoStartScripts = false, profile = false })
+		if breadcrumbPath then
+			probeBootOpts.breadcrumbPath = breadcrumbPath
+		end
+		local sim = bootWorld(SimWorld, projectPath, probeBootOpts)
+		local probe = sim:probeModule(target)
+		pcall(function() sim:destroy() end)
+		if parsed.opts.json then
+			emitJson({ ok = probe.ok, error = probe.error, elapsedMs = probe.elapsedMs, modulePath = probe.modulePath })
+		else
+			print(string.format("[rbxsim probe] %s: %s (%.1fms)",
+				target, if probe.ok then "OK" else "FAIL: " .. tostring(probe.error), probe.elapsedMs))
+		end
+		if workerMode and diagDir and diagDir ~= "" then
+			pcall(fs.writeFile, diagDir .. "/done.marker", "ok")
+		end
+		return if probe.ok then 0 else 1
+	end
+
+	local analyzeResult = { ran = false, ok = true, status = "no_targets", scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = Json.array(), errors = Json.array(), output = "" }
 	if parsed.opts.analyze == true then
 		analyzeResult = runLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
 			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
+			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true,
 		})
 	end
 
 	local started = os.clock()
-	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { players = players, fps = fps, profile = true }))
+	local bootOpts = bootOptions(parsed, { players = players, fps = fps, profile = true })
+	if breadcrumbPath then
+		bootOpts.breadcrumbPath = breadcrumbPath
+	end
+	local sim = bootWorld(SimWorld, projectPath, bootOpts)
+	sim:markBootComplete()
+	sim:beginMeasuredWindow() -- reset so only the main step window counts toward gameplay perf
 	local frames = stepFor(sim, seconds, fps)
+	local measured = sim:endMeasuredWindow()
 	local wall = os.clock() - started
 
 	local scenarioResult = nil
@@ -1222,7 +1641,7 @@ function commands.gate(parsed): number
 	end
 	local actResult = applyActions(sim, parsed, fps, { noTelemetry = noTelemetry })
 
-	local audits = {}
+	local audits = Json.array()
 	local totalUiIssues = 0
 	for res in string.gmatch(resSpec, "[^,]+") do
 		local w, h = parseResolution(res)
@@ -1244,11 +1663,12 @@ function commands.gate(parsed): number
 			if not ok then error(result, 0) end
 			issues = result
 		end
+		Fingerprint.tagAuditIssues(res, issues)
 		totalUiIssues += #issues
-		table.insert(audits, { resolution = res, issues = issues })
+		table.insert(audits, { resolution = res, issues = Json.array(issues) })
 	end
 
-	local captures = {}
+	local captures = Json.array()
 	local captureDir = parsed.opts["capture-dir"]
 	if captureDir and #(sim.clients or {}) > 0 then
 		local outDir = string.gsub(normalize(captureDir), "/+$", "")
@@ -1277,23 +1697,187 @@ function commands.gate(parsed): number
 
 	local summary = summarize(sim, parsed)
 	local waits = listFrom(sim, "getHangingWaits")
+	Fingerprint.tagWaits(waits)
+	local hangingWaitsDetail = Json.array()
+	for _, w in waits do
+		local parentPath = nil
+		if w.parent ~= nil and type(w.parent) ~= "string" then
+			local ok, path = pcall(function() return w.parent:GetFullName() end)
+			if ok and type(path) == "string" then parentPath = path end
+		end
+		table.insert(hangingWaitsDetail, {
+			fingerprint = w.fingerprint,
+			parent = tostring(w.parent or ""), parentPath = parentPath,
+			name = tostring(w.childName or w.name or ""),
+			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil,
+		})
+	end
+
+	-- Logs, datastore failures, and large-chunk warnings for the rich report.
+	local logEntries = listFrom(sim, "getLogs", "logs")
+	local warningEntries = Json.array(listFrom(sim, "getWarnings", "warnings"))
+	local datastoreLog = Json.array(listFrom(sim, "getDatastoreLog", "datastoreLog"))
+	local datastoreFailed = Json.array(listFrom(sim, "getDatastoreFailed", "datastoreFailed"))
+	local chunkWarnings = Json.array()
+	local chunkMetrics = (sim.project and sim.project.chunkMetrics) or ProjectLoader.getChunkMetrics()
+	for _, metric in chunkMetrics do
+		if metric.warning then
+			table.insert(chunkWarnings, {
+				logicalPath = metric.logicalPath, bytes = metric.bytes, lines = metric.lines,
+				largeTopLevelTable = metric.largeTopLevelTable, warning = metric.warning,
+			})
+		end
+	end
+
+	-- Baseline resolution (--baseline none|boot|FILE|auto-discovered).
+	local baselineSet, baselineSource = nil, nil
+	local baseSim, baseAudits, baseWaits = nil, nil, nil
+	local function ensureBaselineSim()
+		if baseSim then return end
+		baseSim, baseAudits, baseWaits = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resSpec, mobileTouch, noTelemetry)
+	end
+	local baselineFile = parsed.opts.baseline
+	if baselineFile == "none" then
+		baselineSource = "none"
+	elseif baselineFile == "boot" then
+		if not (parsed.lists.overlay and #parsed.lists.overlay > 0) then
+			error("usage: rbxsim gate --baseline boot requires --overlay", 0)
+		end
+		ensureBaselineSim()
+		baselineSet = baselineSetFrom(baseAudits, baseWaits)
+		baselineSource = "boot"
+	elseif baselineFile then
+		if not fs.isFile(baselineFile) then
+			error("baseline file not found: " .. baselineFile, 0)
+		end
+		local parsedBaseline, berr = Fingerprint.parseBaseline(fs.readFile(baselineFile))
+		if not parsedBaseline then
+			error(berr, 0)
+		end
+		baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+		baselineSource = baselineFile:match("[^/]+$") or baselineFile
+	else
+		local _, projectRoot = ProjectLoader.resolveProjectManifest(projectPath)
+		local autoPath = projectRoot .. "/.rbxsim/baseline.json"
+		if fs.isFile(autoPath) then
+			local parsedBaseline, berr = Fingerprint.parseBaseline(fs.readFile(autoPath))
+			if not parsedBaseline then
+				error(berr, 0)
+			end
+			baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+			baselineSource = "auto"
+		end
+	end
+
+	-- Partition current UI issues and waits against the baseline into new/known/fixed.
+	local uiPartition, waitPartition
+	if baselineSet then
+		local allCurrentUi = Json.array()
+		for _, a in audits do
+			for _, issue in a.issues do
+				table.insert(allCurrentUi, issue)
+			end
+		end
+		uiPartition = Fingerprint.partition(allCurrentUi, baselineSet.ui)
+		waitPartition = Fingerprint.partition(waits, baselineSet.waits)
+	else
+		uiPartition = { new = Json.array(), known = Json.array(), fixed = Json.array() }
+		for _, a in audits do
+			for _, issue in a.issues do
+				table.insert(uiPartition.new, issue)
+			end
+		end
+		waitPartition = { new = Json.array(), known = Json.array(), fixed = Json.array() }
+		for _, w in waits do
+			table.insert(waitPartition.new, w)
+		end
+	end
+
+	if writeBaseline then
+		local parent = writeBaseline:match("^(.*)/[^/]+$")
+		if parent and parent ~= "" and not fs.isDir(parent) then
+			fs.writeDir(parent)
+		end
+		local meta = { project = projectPath, resolutions = resSpec, seconds = seconds, generatedAt = os.time() }
+		fs.writeFile(writeBaseline, Fingerprint.serializeBaseline(meta, audits, waits))
+	end
+
+	local prof = summary.profile
+	local perfBase = prof.measured or prof
+	local perfFlags = Json.array()
+	local perfFlagsStructured = Json.array()
+	if (perfBase.maxFrameGetDescendants or 0) > maxDesc then
+		table.insert(perfFlags, string.format("maxFrameGetDescendants=%d (budget=%d)", perfBase.maxFrameGetDescendants or 0, maxDesc))
+		table.insert(perfFlagsStructured, { metric = "maxFrameGetDescendants", value = perfBase.maxFrameGetDescendants or 0, budget = maxDesc })
+	end
+	if (perfBase.avgStepMs or 0) > maxAvgStep then
+		table.insert(perfFlags, string.format("avgStepMs=%.2f (budget=%.2f)", perfBase.avgStepMs or 0, maxAvgStep))
+		table.insert(perfFlagsStructured, { metric = "avgStepMs", value = perfBase.avgStepMs or 0, budget = maxAvgStep })
+	end
+
+	-- --diff-overlay: diff the baseline sim against this patched sim (reuses --baseline boot's sim).
+	local diffResult = nil
+	if parsed.opts["diff-overlay"] == true then
+		if not (parsed.lists.overlay and #parsed.lists.overlay > 0) then
+			error("usage: rbxsim gate --diff-overlay requires --overlay", 0)
+		end
+		ensureBaselineSim()
+		diffResult = loadAgentTools().diff(baseSim, sim, { resolutions = resSpec }) or {}
+		diffResult.regressions = diffResult.regressions or Json.array()
+	end
+
+	-- --fuzz-remotes: run AFTER captures + summarize so fuzz errors never pollute boot errors.
+	local fuzzResult = nil
+	if parsed.opts["fuzz-remotes"] == true then
+		fuzzResult = loadAgentTools().fuzz(sim, {
+			exploitRemotes = true,
+			churnPlayers = false,
+			seed = toNumber(parsed.opts.seed, 1),
+			steps = toNumber(parsed.opts["fuzz-steps"] or parsed.opts.steps, 15),
+			allowRemotes = parsed.lists["allow-remote"],
+			denyRemotes = parsed.lists["deny-remote"],
+			remoteTypes = parsed.opts["remote-types"],
+		})
+	end
+
+	local failReasons = Json.array()
+	if parsed.opts.analyze == true and not analyzeResult.ok then
+		table.insert(failReasons, "analyze")
+	end
+	if scenarioResult ~= nil and not scenarioResult.ok then
+		table.insert(failReasons, "scenario")
+	end
+	if actResult ~= nil and not actResult.ok then
+		table.insert(failReasons, "act")
+	end
+	if #summary.errors > 0 then
+		table.insert(failReasons, string.format("errors:%d", #summary.errors))
+	end
+	if strictUi and not skipStrictUiWait and #uiPartition.new > 0 then
+		table.insert(failReasons, string.format("strictUi:%d new", #uiPartition.new))
+	end
+	if strictWaits and not skipStrictUiWait and #waitPartition.new > 0 then
+		table.insert(failReasons, string.format("strictWaits:%d new", #waitPartition.new))
+	end
+	if strictPerf and #perfFlags > 0 then
+		table.insert(failReasons, string.format("strictPerf:%d", #perfFlags))
+	end
+	if diffResult ~= nil and #diffResult.regressions > 0 then
+		table.insert(failReasons, string.format("diff:%d regressions", #diffResult.regressions))
+	end
+	if fuzzResult ~= nil and not fuzzResult.ok then
+		table.insert(failReasons, string.format("fuzz:%d crashes", fuzzResult.crashCount or 0))
+	end
+	local failed = #failReasons > 0
+
 	pcall(function()
 		sim:destroy()
 	end)
-	local prof = summary.profile
-	local perfFlags = {}
-	if (prof.maxFrameGetDescendants or 0) > maxDesc then
-		table.insert(perfFlags, string.format("maxFrameGetDescendants=%d (budget=%d)", prof.maxFrameGetDescendants or 0, maxDesc))
+	if baseSim then
+		pcall(function()
+			baseSim:destroy()
+		end)
 	end
-	if (prof.avgStepMs or 0) > maxAvgStep then
-		table.insert(perfFlags, string.format("avgStepMs=%.2f (budget=%.2f)", prof.avgStepMs or 0, maxAvgStep))
-	end
-
-	local failed = (parsed.opts.analyze == true and not analyzeResult.ok)
-		or (scenarioResult ~= nil and not scenarioResult.ok)
-		or (actResult ~= nil and not actResult.ok)
-		or #summary.errors > 0
-		or (strictUi and totalUiIssues > 0)
 
 	if parsed.opts.json then
 		emitJson({
@@ -1307,11 +1891,24 @@ function commands.gate(parsed): number
 			act = actResult,
 			errors = summary.errors,
 			hangingWaits = #waits,
+			hangingWaitsDetail = hangingWaitsDetail,
+			logs = { total = #logEntries, warningCount = #warningEntries, warnings = warningEntries },
+			datastore = { total = #datastoreLog, failedCount = #datastoreFailed, failed = datastoreFailed },
+			chunkWarnings = chunkWarnings,
 			profile = prof,
 			perfFlags = perfFlags,
+			perfFlagsStructured = perfFlagsStructured,
 			assets = summary.assets,
 			audits = audits,
 			totalUiIssues = totalUiIssues,
+			baseline = {
+				source = baselineSource,
+				ui = { new = #uiPartition.new, known = #uiPartition.known, fixed = #uiPartition.fixed },
+				waits = { new = #waitPartition.new, known = #waitPartition.known, fixed = #waitPartition.fixed },
+			},
+			failReasons = failReasons,
+			fuzz = fuzzResult,
+			diff = diffResult,
 			captures = captures,
 		})
 	else
@@ -1364,14 +1961,26 @@ function commands.gate(parsed): number
 			print("  act: " .. if actResult.ok then "PASS" else "FAIL: " .. tostring(actResult.error or "unknown error"))
 		end
 		print(string.format(
-			"  runtime: errors=%d | hangingWaits=%d | assets=%d (%d failed)",
+			"  runtime: errors=%d | warnings=%d | hangingWaits=%d (new=%d) | assets=%d (%d failed) | datastore=%d (%d failed)",
 			#summary.errors,
+			#warningEntries,
 			#waits,
+			#waitPartition.new,
 			summary.assets.total,
-			#summary.assets.failed
+			#summary.assets.failed,
+			#datastoreLog,
+			#datastoreFailed
 		))
 		for _, e in summary.errors do
 			print("    ERROR: " .. e)
+		end
+		if #hangingWaitsDetail > 0 then
+			for i = 1, math.min(#hangingWaitsDetail, 10) do
+				local w = hangingWaitsDetail[i]
+				print(string.format("    WAIT %s:WaitForChild(%q)%s",
+					w.parentPath or w.parent, w.name,
+					if type(w.startedAt) == "number" then string.format(" for %.1fs", (sim.scheduler and sim.scheduler.now or 0) - w.startedAt) else ""))
+			end
 		end
 		print(string.format(
 			"  profile: bootWallMs=%.1f | avgStepMs=%.2f | maxStepMs=%.2f | frameDesc=%d | raycasts=%d",
@@ -1384,15 +1993,58 @@ function commands.gate(parsed): number
 		if #perfFlags > 0 then
 			print("  PERF WARN: " .. table.concat(perfFlags, ", "))
 		end
+		for _, cw in chunkWarnings do
+			print(string.format("  CHUNK WARN: %s (%d lines, %d bytes): %s", cw.logicalPath, cw.lines, cw.bytes, cw.warning))
+		end
 		local uiParts = {}
 		for _, a in audits do
 			table.insert(uiParts, string.format("%s=%d", a.resolution, #a.issues))
 		end
-		print(string.format("  ui-audit: %s (total=%d)", table.concat(uiParts, " | "), totalUiIssues))
+		print(string.format("  ui-audit: %s (total=%d, new=%d, baseline=%d, fixed=%d)",
+			table.concat(uiParts, " | "), totalUiIssues, #uiPartition.new, #uiPartition.known, #uiPartition.fixed))
+		local uiToShow = if baselineSet then uiPartition.new else (function()
+			local t = Json.array()
+			for _, a in audits do
+				for _, issue in a.issues do
+					table.insert(t, issue)
+				end
+			end
+			return t
+		end)()
+		for i = 1, math.min(#uiToShow, 10) do
+			local issue = uiToShow[i]
+			local res = " ?"
+			for _, a in audits do
+				if table.find(a.issues, issue) then res = a.resolution break end
+			end
+			print(string.format("    NEW UI %s [%s] %s: %s", res, tostring(issue.kind or "?"), tostring(issue.path or "?"), tostring(issue.message or "")))
+		end
+		if #uiToShow > 10 then
+			print(string.format("    ... %d more UI issues", #uiToShow - 10))
+		end
 		for _, c in captures do
 			print(string.format("  capture: %s (%s)", c.path, if c.ok then "OK" else "FAIL"))
 		end
+		if diffResult then
+			print(string.format("  diff: %s (%d regressions)", if diffResult.ok then "PASS" else "FAIL", #diffResult.regressions))
+			for _, r in diffResult.regressions do
+				print("    - " .. tostring(r))
+			end
+		end
+		if fuzzResult then
+			print(string.format("  fuzz: %s (crashes=%d, remotes=%d, buttons=%d)",
+				if fuzzResult.ok then "PASS" else "FAIL", fuzzResult.crashCount or 0, fuzzResult.remotesFuzzed or 0, fuzzResult.buttonsClicked or 0))
+		end
+		if failed then
+			print("FAIL REASONS: " .. table.concat(failReasons, ", "))
+			if strictUi and not skipStrictUiWait and #uiPartition.new > 0 and not baselineSet then
+				print("  hint: write a baseline with --write-baseline to track known UI issues, or pass --baseline <file>")
+			end
+		end
 		print("GATE: " .. if failed then "FAIL" else "PASS")
+	end
+	if workerMode and diagDir and diagDir ~= "" then
+		pcall(fs.writeFile, diagDir .. "/done.marker", "ok")
 	end
 	return if failed then 1 else 0
 end
@@ -1402,6 +2054,7 @@ function commands.eval(parsed): number
 	if not projectPath then
 		error("usage: rbxsim eval <projectPath> [--dm server|client] (--code '...' | -f file.luau)")
 	end
+	validateOverlays(parsed)
 	local code = parsed.opts.code
 	if parsed.opts.file then
 		code = fs.readFile(parsed.opts.file)
@@ -1453,6 +2106,7 @@ function commands.inspect(parsed): number
 	if not projectPath then
 		error("usage: rbxsim inspect <projectPath> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local fps = toNumber(parsed.opts.fps, 30)
 	local seconds = toNumber(parsed.opts.seconds, 2)
@@ -1464,19 +2118,35 @@ function commands.inspect(parsed): number
 		local okRun, res = runScenario(parsed.opts.scenario, scenarioContext(SimWorld, projectPath, parsed, sim))
 		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 	end
-	local actResult = applyActions(sim, parsed, fps)
 
-	local data = loadAgentTools().inspect(sim, {
+	local inspectOpts = {
 		filter = parsed.opts.filter,
 		maxGui = toNumber(parsed.opts["max-gui"], 80),
 		audit = parsed.opts.audit == true,
-	}) or {}
+	}
+	local AgentTools = loadAgentTools()
+	local diffOpts = {
+		filter = parsed.opts.filter,
+		maxGui = 100000,
+		audit = false,
+	}
+	local before = nil
+	if parsed.opts["diff-act"] == true then
+		before = AgentTools.inspect(sim, diffOpts)
+	end
+	local actResult = applyActions(sim, parsed, fps)
+
+	local data = AgentTools.inspect(sim, inspectOpts) or {}
 	data.ok = (actResult == nil or actResult.ok) and (scenarioResult == nil or scenarioResult.ok)
 	if actResult then
 		data.act = actResult
 	end
 	if scenarioResult then
 		data.scenario = scenarioResult
+	end
+	if parsed.opts["diff-act"] == true and before ~= nil then
+		local afterFull = AgentTools.inspect(sim, diffOpts)
+		data.changed = AgentTools.diffInspectSnapshots(before, afterFull)
 	end
 
 	pcall(function()
@@ -1487,11 +2157,79 @@ function commands.inspect(parsed): number
 		emitJson(data)
 	else
 		print("[rbxsim inspect] " .. projectPath)
-		print(serde.encode("json", data, false))
+		local s = data.summary or {}
+		print(string.format(
+			"  runtime: errors=%d | warnings=%d | hangingWaits=%d | assetsFailed=%d | datastoreFailed=%d",
+			s.errorCount or 0, s.warningCount or 0, s.hangingWaitCount or 0, s.assetFailedCount or 0, s.datastoreFailedCount or 0
+		))
+		print(string.format(
+			"  players: %d | gui: %d items (%d clickable) | workspace: %d parts",
+			s.playerCount or 0, s.guiItemCount or 0, s.clickableCount or 0, (data.workspace and data.workspace.partCount) or 0
+		))
+		print(string.format("  errors: %d | hints: %d", s.errorCount or 0, #(data.diagnostics and data.diagnostics.hints or {})))
+		if data.changed then
+			print(string.format(
+				"  changed: leaderstats=%d | guiText=%d | newErrors=%d | newWarnings=%d | remotes=%d",
+				#(data.changed.leaderstats or {}), #(data.changed.guiText or {}),
+				#(data.changed.newErrors or {}), #(data.changed.newWarnings or {}), #(data.changed.remotesFired or {})
+			))
+		end
+		if data.uiAudit then
+			print(string.format("  ui-audit: total=%d", data.uiAudit.total or 0))
+		end
+		print(Json.encode(data, false))
 	end
 
 	local failed = (actResult ~= nil and not actResult.ok) or (scenarioResult ~= nil and not scenarioResult.ok)
 	return if failed then 1 else 0
+end
+
+local function cloneParsed(parsed)
+	return {
+		opts = (function()
+			local o = {}
+			for k, v in parsed.opts do
+				o[k] = v
+			end
+			return o
+		end)(),
+		lists = (function()
+			local l = {}
+			for k, v in parsed.lists do
+				l[k] = table.clone(v)
+			end
+			return l
+		end)(),
+		positional = parsed.positional,
+	}
+end
+
+-- Applies --against-flag "<opt> [val]" strings to a cloned parsed table.
+local function applyAgainstFlags(p, flags)
+	for _, f in flags or {} do
+		local rawName, val = string.match(f, "^%s*([^%s]+)%s*(.*)$")
+		if not rawName then
+			error("invalid --against-flag: empty specification")
+		end
+		local name = string.gsub(rawName, "^%-+", "")
+		val = if val and val ~= "" then val else nil
+		if BOOLEAN[name] then
+			p.opts[name] = true
+		elseif REPEATABLE[name] then
+			if not val then
+				error("--against-flag --" .. name .. " expects a value")
+			end
+			p.lists[name] = p.lists[name] or {}
+			table.insert(p.lists[name], val)
+		elseif VALUE_OPTS[name] then
+			if not val then
+				error("--against-flag --" .. name .. " expects a value")
+			end
+			p.opts[name] = val
+		else
+			error("unknown option in --against-flag: --" .. name)
+		end
+	end
 end
 
 function commands.diff(parsed): number
@@ -1499,41 +2237,58 @@ function commands.diff(parsed): number
 	if not projectPath then
 		error("usage: rbxsim diff <projectPath> [options]")
 	end
-	if not parsed.lists.overlay or #parsed.lists.overlay == 0 then
-		error("usage: rbxsim diff <projectPath> --overlay <dir>...")
+	validateOverlays(parsed)
+	local hasOverlay = parsed.lists.overlay and #parsed.lists.overlay > 0
+	local hasAgainstFlag = parsed.lists["against-flag"] and #parsed.lists["against-flag"] > 0
+	if not hasOverlay and not hasAgainstFlag then
+		error("usage: rbxsim diff <projectPath> --overlay <dir>... | --against-flag \"<opt> [val]\"...")
 	end
 	local SimWorld = loadSimWorld()
-	local fps = toNumber(parsed.opts.fps, 30)
-	local seconds = toNumber(parsed.opts.seconds, 2)
 
-	local baseParsed = {
-		opts = parsed.opts,
-		lists = {
-			["fail-assets"] = parsed.lists["fail-assets"],
-			["fail-datastore"] = parsed.lists["fail-datastore"],
-		},
-		positional = parsed.positional,
-	}
+	-- Baseline runs with overlays removed AND --against-flag values stripped (not applied).
+	-- Patched runs with overlays kept AND --against-flag values applied on top.
+	local baseParsed = cloneParsed(parsed)
+	baseParsed.lists.overlay = nil
+	baseParsed.lists["against-flag"] = nil
+	local patchParsed = cloneParsed(parsed)
+	applyAgainstFlags(patchParsed, parsed.lists["against-flag"])
 
 	local function bootAndRun(p)
-		local sim = bootWorld(SimWorld, projectPath, bootOptions(p, { fps = fps }))
-		stepFor(sim, seconds, fps)
+		local pFps = toNumber(p.opts.fps, 30)
+		local pSeconds = toNumber(p.opts.seconds, 2)
+		local sim = bootWorld(SimWorld, projectPath, bootOptions(p, { fps = pFps }))
+		stepFor(sim, pSeconds, pFps)
 		local scenarioResult = nil
 		if p.opts.scenario then
 			local okRun, res = runScenario(p.opts.scenario, scenarioContext(SimWorld, projectPath, p, sim))
 			scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 		end
-		local actResult = applyActions(sim, p, fps)
+		local actResult = applyActions(sim, p, pFps)
 		return sim, scenarioResult, actResult
 	end
 
-	local baseSim = bootAndRun(baseParsed)
-	local patchSim, patchScenario, patchAct = bootAndRun(parsed)
+	local baseSim, baseScenario, baseAct = bootAndRun(baseParsed)
+	local patchSim, patchScenario, patchAct = bootAndRun(patchParsed)
 
 	local d = loadAgentTools().diff(baseSim, patchSim, {
 		resolutions = parsed.opts.resolutions,
 	}) or {}
-	d.regressions = d.regressions or {}
+	d.regressions = d.regressions or Json.array()
+	-- Preserve & report both baseline and patched act/scenario results.
+	d.baseline = d.baseline or {}
+	d.baseline.scenario = baseScenario
+	d.baseline.act = baseAct
+	d.patched = d.patched or {}
+	d.patched.scenario = patchScenario
+	d.patched.act = patchAct
+	if baseScenario and not baseScenario.ok then
+		table.insert(d.regressions, "baseline scenario: " .. tostring(baseScenario.error))
+		d.ok = false
+	end
+	if baseAct and not baseAct.ok then
+		table.insert(d.regressions, "baseline act: " .. tostring(baseAct.error or "unknown error"))
+		d.ok = false
+	end
 	if patchScenario and not patchScenario.ok then
 		table.insert(d.regressions, "scenario: " .. tostring(patchScenario.error))
 		d.ok = false
@@ -1581,6 +2336,53 @@ function commands.diff(parsed): number
 		for _, r in d.regressions do
 			print("    - " .. tostring(r))
 		end
+		local function showSection(label: string, items: { any }, fmt: (any) -> string)
+			if not items or #items == 0 then return end
+			print(string.format("  %s: %d", label, #items))
+			for i = 1, math.min(#items, 10) do
+				print("    " .. fmt(items[i]))
+			end
+			if #items > 10 then
+				print(string.format("    ... %d more", #items - 10))
+			end
+		end
+		if d.errors then
+			showSection("errors.added", d.errors.added, function(m) return tostring(m) end)
+		end
+		if d.uiAudit then
+			showSection("uiAudit.added", d.uiAudit.addedIssues, function(i)
+				return string.format("[%s] %s: %s", tostring(i.kind or "?"), tostring(i.path or "?"), tostring(i.message or ""))
+			end)
+		end
+		if d.hangingWaits then
+			showSection("hangingWaits.added", d.hangingWaits.added, function(fp) return tostring(fp) end)
+		end
+		if d.gui then
+			showSection("gui.textChanges", d.gui.textChanges, function(c)
+				return string.format("%s: %q -> %q", tostring(c.path), tostring(c.before), tostring(c.after))
+			end)
+		end
+		if d.remotes then
+			showSection("remotes.addedRemotes", d.remotes.addedRemotes, function(p) return tostring(p) end)
+			showSection("remotes.callDeltas", d.remotes.callDeltas, function(c)
+				return string.format("%s: %s -> %s (delta=%s)", tostring(c.path), tostring(c.before), tostring(c.after), tostring(c.delta))
+			end)
+		end
+		if d.workspace then
+			showSection("workspace.addedModels", d.workspace.addedModels, function(m) return tostring(m) end)
+			showSection("workspace.removedModels", d.workspace.removedModels, function(m) return tostring(m) end)
+		end
+		if d.profile then
+			local parts = {}
+			for key, ch in d.profile do
+				if type(ch) == "table" and type(ch.delta) == "number" then
+					table.insert(parts, string.format("%s=%+g", key, ch.delta))
+				end
+			end
+			if #parts > 0 then
+				print("  profile: " .. table.concat(parts, ", "))
+			end
+		end
 		if d.visualDiff then
 			print(string.format(
 				"  visualDiff: changed=%s/%s (%s%%)",
@@ -1598,18 +2400,41 @@ function commands.fuzz(parsed): number
 	if not projectPath then
 		error("usage: rbxsim fuzz <projectPath> [options]")
 	end
+	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local fps = toNumber(parsed.opts.fps, 30)
 	local seconds = toNumber(parsed.opts.seconds, 2)
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
 	stepFor(sim, seconds, fps)
 
+	-- --act runs after stepFor; a failed action exits 1 before fuzzing (and is reported in JSON).
+	local actResult = applyActions(sim, parsed, fps)
+	if actResult ~= nil and not actResult.ok then
+		pcall(function()
+			sim:destroy()
+		end)
+		local payload = { ok = false, act = actResult, crashes = Json.array(), crashCount = 0 }
+		if parsed.opts.json then
+			emitJson(payload)
+		else
+			print(string.format("[rbxsim fuzz] %s", projectPath))
+			print("  act: FAIL " .. tostring(actResult.error or "unknown error"))
+		end
+		return 1
+	end
+
 	local res = loadAgentTools().fuzz(sim, {
 		seed = toNumber(parsed.opts.seed, 1),
 		steps = toNumber(parsed.opts.steps, 15),
 		exploitRemotes = parsed.opts["exploit-remotes"] == true,
 		churnPlayers = parsed.opts["no-churn"] ~= true,
+		allowRemotes = parsed.lists["allow-remote"],
+		denyRemotes = parsed.lists["deny-remote"],
+		remoteTypes = parsed.opts["remote-types"],
 	})
+	if actResult ~= nil then
+		res.act = actResult
+	end
 
 	pcall(function()
 		sim:destroy()
@@ -1627,9 +2452,24 @@ function commands.fuzz(parsed): number
 			tostring(res.buttonsClicked),
 			tostring(res.remotesFuzzed)
 		))
+		if res.startupErrorCount and res.startupErrorCount > 0 then
+			print(string.format("  startupErrors: %d", res.startupErrorCount))
+			for i = 1, math.min(#(res.startupErrors or {}), 10) do
+				print("    " .. tostring(res.startupErrors[i]))
+			end
+		end
+		if res.didNothing == true then
+			print("WARN: fuzz tested 0 remotes and 0 buttons; pass --exploit-remotes or add interactive GUI/remotes")
+		end
 		if res.crashes and #res.crashes > 0 then
 			for _, c in res.crashes do
-				print("  CRASH: " .. tostring(c))
+				local payloads = if type(c.payloads) == "table" then table.concat(c.payloads, ",") else tostring(c.payloads or "")
+				print(string.format("  CRASH [%s] %s (count=%s, payloads=%s): %s",
+					tostring(c.kind or "?"), tostring(c.target or "?"),
+					tostring(c.errorCount or 0), payloads, tostring(c.firstError or c.message or c.error or "")))
+				if c.repro then
+					print("    repro: " .. tostring(c.repro))
+				end
 			end
 		end
 		if res.playerChurnErrors and res.playerChurnErrors > 0 then
@@ -1649,9 +2489,17 @@ local function main(): number
 		print("rbxsim: " .. tostring(parsed))
 		return 2
 	end
+	if parsed.opts.version == true then
+		print("rbxsim " .. VERSION)
+		return 0
+	end
 	local name = parsed.positional[1]
 	if parsed.opts.help or name == nil or name == "help" then
-		print(USAGE)
+		if name ~= nil and COMMAND_HELP[name] then
+			print(COMMAND_HELP[name])
+		else
+			print(USAGE)
+		end
 		return 0
 	end
 	local command = commands[name]

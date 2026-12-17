@@ -283,7 +283,11 @@ return function(t)
 				sim:addPlayer("Bob")
 			end, "Duplicate player")
 
+			local departed = bob.serverPlayer
 			sim:removePlayer("Bob")
+			local before = #sim:getRemoteLog()
+			sim.server.game.ReplicatedStorage.Ping:FireClient(departed, "late")
+			t.eq(#sim:getRemoteLog(), before)
 			t.eq(#sim.clients, 1)
 			t.eq(serverValue(sim, "return _G.left"), 1)
 			t.eq(serverValue(sim, "return _G.lastLeft"), "Bob")
