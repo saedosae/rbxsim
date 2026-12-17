@@ -1174,14 +1174,18 @@ end
 -- Counts non-empty output lines that parseDiagnostics could not consume (noise ignored). Used to
 -- detect lsp output we cannot attribute to a file, so a non-zero exit can't read as a clean pass.
 local function unparsedDiagnosticLines(text: string): number
-	local n = 0
+	local n, inDiag = 0, false
 	for line in string.gmatch(text, "[^\r\n]+") do
 		if line:match("^%[ERROR%]%s+%S") or line:match("^%[FATAL%]%s+%S") then
+			inDiag = false
 			n += 1
+		elseif string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$") then
+			inDiag = true
+		elseif inDiag and string.match(line, "^%s+%S") then
+			-- Multi-line indented continuation of a parsed luau-lsp diagnostic.
 		elseif string.match(line, "%S") and not isAnalyzerNoise(line) then
-			if not string.match(line, "^(.+)%((%d+),(%d+)%):%s*(.+)$") then
-				n += 1
-			end
+			inDiag = false
+			n += 1
 		end
 	end
 	return n
@@ -1357,6 +1361,17 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 			return result
 		end
 		local args = { "analyze", "--platform", "roblox", "--sourcemap", tmpMap, "--definitions", "@roblox=" .. defs }
+		-- Mirror any --flag:<Name>=<Val> analyzer flags configured in the project's sync.ps1 (e.g. --flag:LuauSolverV2=false).
+		local syncScript = root .. "/sync.ps1"
+		if fs.isFile(syncScript) then
+			local seenFlag = {}
+			for flag in string.gmatch(fs.readFile(syncScript), "%-%-flag:[%w_]+=[%w_%-%.]+") do
+				if not seenFlag[flag] then
+					seenFlag[flag] = true
+					table.insert(args, flag)
+				end
+			end
+		end
 		for _, t in targets do
 			table.insert(args, t)
 		end
