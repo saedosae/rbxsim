@@ -231,7 +231,14 @@ function Content.fromObject(obj)
 	assert(type(obj)=="table" or type(obj)=="userdata", "Content.fromObject expects an object")
 	return content(Enum.ContentSourceType.Object, nil, obj)
 end
-function Content.__tostring(c) return c.Uri or (if c.Object then tostring(c.Object) else "") end
+function Content.__tostring(c)
+	if c.Uri then return c.Uri end
+	if c.Object then
+		local kind = if type(c.Object) == "table" and type(c.Object.ClassName) == "string" then c.Object.ClassName else "Object"
+		return "rbxsim://object/" .. kind
+	end
+	return ""
+end
 function Content.__eq(a,b)
 	return a.SourceType==b.SourceType and a.Uri==b.Uri and a.Object==b.Object
 end

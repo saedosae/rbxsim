@@ -97,7 +97,7 @@ function Loader.resolveOverlays(projectPath,overlays)
 			if key:sub(1,1)~="$" and type(child)=="table" then collect(child) end
 		end
 	end
-	if manifest:match("%.json$") then collect(serde.decode("json",fs.readFile(result.manifest)).tree) end
+	if pathKey(manifest):match("%.json$") then collect(serde.decode("json",fs.readFile(result.manifest)).tree) end
 	local function mapped(rel)
 		local absolute=Loader.normalize(root.."/"..rel)
 		if pathKey(absolute)==pathKey(manifest) then return true end
@@ -165,7 +165,8 @@ function Loader.resolveOverlays(projectPath,overlays)
 					break
 				end
 			end
-			rel = existingMatch or tail or mappedMatch or rel
+			local usableTail = if tail and (mapped(tail) or mapped("src/"..tail)) then tail else nil
+			rel = existingMatch or usableTail or mappedMatch or tail or rel
 			visit(dir,rel)
 		end
 	end

@@ -910,7 +910,7 @@ end)
 			t.eq(#data.fuzz.crashes, 1) -- deduped by (kind, target)
 			t.ok(#data.fuzz.allCrashes > 1, "every crash payload is preserved in allCrashes")
 			t.contains(data.fuzz.crashes[1].target, "SetAmount")
-			t.contains(data.fuzz.crashes[1].repro, "fireRemote:")
+			t.contains(data.fuzz.crashes[1].repro, "FireServer(nil)")
 		end)
 		withProject({ ["src/server/Main.server.luau"] = GUARDED_REMOTE }, function(root)
 			local data = runJson({ "gate", ".", "--seconds", "0.2", "--fuzz-remotes", "--seed", "1", "--json" }, 0, root)
@@ -940,10 +940,11 @@ end)
 		end)
 	end)
 
-	t.test("gate --probe-module reports module boot status", function()
+	t.test("gate --probe-module runs standalone or additive with gate checks", function()
 		withProject({
 			["src/shared/Good.luau"] = "return { value = 42 }",
 			["src/shared/Bad.luau"] = "error('module exploded')",
+			["src/server/Main.server.luau"] = "error('server boom')",
 		}, function(root)
 			local good = runJson({ "gate", ".", "--probe-module", "src/shared/Good.luau", "--json" }, 0, root)
 			t.eq(good.ok, true)
@@ -951,16 +952,107 @@ end)
 			local bad = runJson({ "gate", ".", "--probe-module", "src/shared/Bad.luau", "--json" }, 1, root)
 			t.eq(bad.ok, false)
 			t.contains(bad.error, "module exploded")
-			local plain = run({ "gate", ".", "--probe-module", "src/shared/Good.luau" }, 0, root)
-			t.contains(plain.stdout, "OK")
+			-- Combined with gate checks: runs the probe AND the full gate (catches server boom).
+			local combined = runJson({
+				"gate", ".", "--seconds", "0.2", "--probe-module", "src/shared/Good.luau", "--strict-ui", "--json",
+			}, 1, root)
+			t.eq(combined.ok, false)
+			t.eq(combined.probe.ok, true)
+			t.ok(#combined.errors >= 1, "combined gate still ran server scripts")
 		end)
 	end)
 
-	t.test("gate --isolate records a clean completion instead of a false crash", function()
+	t.test("gate --isolate preserves normal errors without false crash reports", function()
 		withProject({}, function(root)
 			local data = runJson({ "gate", ".", "--seconds", "0.2", "--isolate", "--json" }, 0, root)
 			t.eq(data.crashed, nil)
 			t.eq(data.ok, true)
+			local missing = run({ "gate", ".", "--seconds", "0.2", "--isolate", "--baseline", "nope.json" }, 1, root)
+			t.contains(missing.stdout, "baseline file not found")
+			t.ok(not missing.stdout:find("CRASH during isolated run", 1, true), "handled error must not report as crash")
+		end)
+	end)
+
+	t.test("gate --strict-perf uses measured gameplay window, not boot calls", function()
+		withProject({
+			["src/server/Main.server.luau"] = "for _ = 1, 5 do workspace:GetDescendants() end",
+		}, function(root)
+			local pass = runJson({
+				"gate", ".", "--seconds", "0.2", "--strict-perf", "--max-frame-descendants", "0", "--json",
+			}, 0, root)
+			t.eq(pass.ok, true)
+			t.ok(pass.profile.bootMaxGetDescendants >= 5, "boot calls recorded separately")
+			t.eq(pass.profile.measured.maxFrameGetDescendants, 0)
+		end)
+		withProject({
+			["src/server/Main.server.luau"] = 'game:GetService("RunService").Heartbeat:Connect(function() workspace:GetDescendants() end)',
+		}, function(root)
+			local fail = runJson({
+				"gate", ".", "--seconds", "0.2", "--strict-perf", "--max-frame-descendants", "0", "--json",
+			}, 1, root)
+			t.contains(table.concat(fail.failReasons, ","), "strictPerf")
+			t.ok(fail.profile.measured.maxFrameGetDescendants >= 1, "heartbeat calls fail measured budget")
+		end)
+	end)
+
+	t.test("fuzz handles yielding RemoteFunctions without aborting", function()
+		withProject({
+			["src/server/Main.server.luau"] = [[
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local rf = Instance.new("RemoteFunction")
+rf.Name = "SlowRF"
+rf.Parent = ReplicatedStorage
+rf.OnServerInvoke = function(_p, x)
+	task.wait(0.05)
+	if type(x) ~= "number" then error("bad slow arg") end
+	return x + 1
+end
+]],
+		}, function(root)
+			local data = runJson({
+				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--remote-types", "function",
+				"--fuzz-steps", "2", "--no-churn", "--json",
+			}, 1, root)
+			t.eq(data.ok, false)
+			t.eq(data.steps, 2)
+			t.eq(data.remotesTested, 1)
+			t.ok(data.crashCount >= 1, "yielding RemoteFunction crash captured")
+			t.contains(data.crashes[1].firstError, "bad slow arg")
+		end)
+	end)
+
+	t.test("CLI rejects malformed flags, supports backslash --write-baseline, and diffs duplicate GUI siblings", function()
+		withProject({
+			["src/client/Main.client.luau"] = [[
+local Players = game:GetService("Players")
+local sg = Instance.new("ScreenGui")
+sg.Name = "DupGui"
+sg.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+for i = 1, 2 do
+	local b = Instance.new("TextButton")
+	b.Name = "Item"
+	b.Size = UDim2.fromOffset(100, 44)
+	b.Position = UDim2.fromOffset(10, 10 + (i - 1) * 50)
+	b.Text = "Row" .. i
+	b.Parent = sg
+end
+]],
+		}, function(root)
+			local badEq = run({ "gate", ".", "--strict-ui=true" }, 2, root)
+			t.contains(badEq.stdout, "unsupported option syntax")
+			local badFree = run({ "gate", ".", "--allow-remote", "--strict-perf" }, 2, root)
+			t.contains(badFree.stdout, "expects a value")
+			local badRes = run({ "gate", ".", "--resolutions", "," }, 1, root)
+			t.contains(badRes.stdout, "invalid --resolutions")
+			local wb = run({ "gate", ".", "--seconds", "0.2", "--write-baseline", "sub\\base.json" }, 0, root)
+			t.ok(fs.isFile(root .. "/sub/base.json"), "backslash baseline path created")
+			local insp = runJson({
+				"inspect", ".", "--seconds", "0.2", "--diff-act",
+				"--act", "eval:game.Players.LocalPlayer.PlayerGui.DupGui:GetChildren()[1].Text = 'Changed1'", "--json",
+			}, 0, root)
+			t.eq(#insp.changed.guiText, 1)
+			t.eq(insp.changed.guiText[1].before, "Row1")
+			t.eq(insp.changed.guiText[1].after, "Changed1")
 		end)
 	end)
 
@@ -1036,7 +1128,7 @@ end)
 				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
 			}, 1, root)
 			t.contains(res.stdout, "CRASH [remote] ReplicatedStorage.SetAmount")
-			t.contains(res.stdout, "repro: fireRemote:ReplicatedStorage.SetAmount:")
+			t.contains(res.stdout, "repro: eval:game:GetService(\"ReplicatedStorage\")[\"SetAmount\"]:FireServer(nil)")
 			t.ok(not res.stdout:find("table: 0x", 1, true), "crash text leaked a table address")
 		end)
 	end)

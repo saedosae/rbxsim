@@ -47,12 +47,18 @@ end
 
 -- Stamps `.fingerprint` on each entry; repeats of a key get "#2", "#3" suffixes. Returns entries.
 function Fingerprint.stamp(entries, getFp)
-	local seen = {}
+	local seen, used = {}, {}
 	for _, entry in entries do
 		local base = getFp(entry)
 		local count = (seen[base] or 0) + 1
+		local fp = if count == 1 then base else base .. "#" .. count
+		while used[fp] do
+			count += 1
+			fp = base .. "#" .. count
+		end
 		seen[base] = count
-		entry.fingerprint = if count == 1 then base else base .. "#" .. count
+		used[fp] = true
+		entry.fingerprint = fp
 	end
 	return entries
 end
@@ -95,8 +101,10 @@ function Fingerprint.partition(currentEntries, baselineSet, getFp)
 	local new, known, fixed, present = Json.array(), Json.array(), Json.array(), {}
 	for _, entry in currentEntries or {} do
 		local fp = getFp(entry)
-		present[fp] = true
-		table.insert(if baseline[fp] ~= nil then known else new, entry)
+		if fp ~= nil then
+			present[fp] = true
+		end
+		table.insert(if fp ~= nil and baseline[fp] ~= nil then known else new, entry)
 	end
 	for fp in baseline do
 		if not present[fp] then table.insert(fixed, fp) end
@@ -170,8 +178,20 @@ function Fingerprint.parseBaseline(jsonStr: string)
 	local function rows(list, field)
 		if list == nil then return {} end
 		if type(list) ~= "table" then error(string.format("Malformed baseline: '%s' must be an array", field), 0) end
+		local count, maxIndex = 0, 0
+		for k in list do
+			if type(k) ~= "number" or k < 1 or k % 1 ~= 0 then
+				error(string.format("Malformed baseline: '%s' must be an array", field), 0)
+			end
+			count += 1
+			if k > maxIndex then maxIndex = k end
+		end
+		if count ~= maxIndex then
+			error(string.format("Malformed baseline: '%s' must be a dense array", field), 0)
+		end
 		local out = {}
-		for _, row in list do
+		for i = 1, maxIndex do
+			local row = list[i]
 			if type(row) == "string" then row = { fingerprint = row } end
 			if type(row) ~= "table" or type(row.fingerprint) ~= "string" then
 				error(string.format("Malformed baseline: every '%s' entry needs a fingerprint string", field), 0)

@@ -36,11 +36,27 @@ local function escapeChar(c)
 	return escapes[c] or string.format("\\u%04x", string.byte(c))
 end
 
-local function encodeString(s: string): string
-	if not utf8.len(s) then
-		-- Invalid UTF-8: read the bytes as Latin-1 so the output is always valid JSON.
-		s = (s:gsub("[\128-\255]", function(c) return utf8.char(string.byte(c)) end))
+local function sanitizeUtf8(s: string): string
+	if utf8.len(s) then return s end
+	-- Invalid UTF-8: preserve valid UTF-8 sequences and escape only invalid bytes as Latin-1.
+	local parts, i, len = {}, 1, #s
+	while i <= len do
+		local okLen, errPos = utf8.len(s, i)
+		if okLen then
+			table.insert(parts, string.sub(s, i))
+			break
+		end
+		if errPos > i then
+			table.insert(parts, string.sub(s, i, errPos - 1))
+		end
+		table.insert(parts, utf8.char(string.byte(s, errPos)))
+		i = errPos + 1
 	end
+	return table.concat(parts)
+end
+
+local function encodeString(s: string): string
+	s = sanitizeUtf8(s)
 	return '"' .. s:gsub('[%c"\\]', escapeChar) .. '"'
 end
 
@@ -54,17 +70,15 @@ local function encodeNumber(n: number): string
 	return string.format("%.17g", n)
 end
 
-local function sequenceLength(t): number?
-	local count, maxIndex = 0, 0
+local function arraySpan(t): number?
+	local maxIndex = 0
 	for k in t do
 		if type(k) ~= "number" or k < 1 or k % 1 ~= 0 then
 			return nil
 		end
-		count += 1
 		if k > maxIndex then maxIndex = k end
 	end
-	if count == maxIndex then return maxIndex end
-	return nil
+	return maxIndex
 end
 
 local function keyText(key): string
@@ -94,9 +108,25 @@ local function encodeValue(value, out, pretty: boolean, indent: string, seen)
 		local open = if pretty then "\n" .. inner else ""
 		local sep = if pretty then ",\n" .. inner else ","
 		local close = if pretty then "\n" .. indent else ""
-		local n = sequenceLength(value)
-		if (arrays[value] and (n ~= nil or next(value) == nil)) or (n and n > 0) then
-			local length = n or #value
+		local marked = arrays[value] == true
+		local n = nil
+		if marked then
+			n = arraySpan(value)
+		else
+			local count, maxIndex = 0, 0
+			local allInt = true
+			for k in value do
+				if type(k) ~= "number" or k < 1 or k % 1 ~= 0 then
+					allInt = false
+					break
+				end
+				count += 1
+				if k > maxIndex then maxIndex = k end
+			end
+			if allInt and count == maxIndex and maxIndex > 0 then n = maxIndex end
+		end
+		if (marked and n ~= nil) or (n and n > 0) then
+			local length = n
 			if length == 0 then
 				table.insert(out, "[]")
 			else
@@ -113,8 +143,15 @@ local function encodeValue(value, out, pretty: boolean, indent: string, seen)
 			if #keys == 0 then
 				table.insert(out, "{}")
 			else
-				local texts = {}
-				for _, key in keys do texts[key] = keyText(key) end
+				local texts, seenKeys = {}, {}
+				for _, key in keys do
+					local text = sanitizeUtf8(keyText(key))
+					if seenKeys[text] then
+						error("Json.encode: duplicate object key '" .. text .. "'", 0)
+					end
+					seenKeys[text] = true
+					texts[key] = text
+				end
 				table.sort(keys, function(a, b) return texts[a] < texts[b] end)
 				table.insert(out, "{" .. open)
 				for i, key in keys do

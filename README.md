@@ -2,7 +2,7 @@
 
 **Studio-free Roblox simulator, headless renderer and live inspector, built so many AI agents can develop the same game in parallel.**
 
-`rbxsim` runs real Rojo projects (`default.project.json`, `.rbxm`/`.rbxmx`, `.rbxl`/`.rbxlx`) on [Lune](https://lune-org.github.io/docs) with one Server VM and N Client VMs, deterministic virtual time, 3D physics and raycasts, 2D GUI layout and hit-testing, and 34 Roblox services. It never opens Roblox Studio.
+`rbxsim` runs real Rojo projects (`default.project.json`, `.rbxm`/`.rbxmx`, `.rbxl`/`.rbxlx`) on [Lune](https://lune-org.github.io/docs) with one Server VM and N Client VMs, deterministic virtual time, 3D physics and raycasts, 2D GUI layout and hit-testing, and 39 Roblox services. It never opens Roblox Studio.
 
 ## Why it exists
 
@@ -36,7 +36,7 @@ rbxsim gate MyIdea --analyze --capture-dir _preview   # pre-Studio quality gate
 rbxsim inspect MyIdea --act "clickText:Buy; wait:0.5" --json
 rbxsim diff MyIdea --overlay staged --capture-dir _preview
 rbxsim fuzz MyIdea --exploit-remotes --seed 1
-rbxsim gate MyIdea --write-baseline .rbxsim/baseline.json   # record known issues once
+rbxsim gate MyIdea --write-baseline MyIdea/.rbxsim/baseline.json   # record known issues once
 rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz-remotes --diff-overlay --json
 ```
 
@@ -89,7 +89,7 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` fail only on new ones:
 
 ```sh
-rbxsim gate . --write-baseline .rbxsim/baseline.json   # always passes; records ui[] and waits[]
+rbxsim gate . --write-baseline .rbxsim/baseline.json   # records ui[] and waits[] (suppresses strict UI/wait failures only)
 rbxsim gate . --strict --overlay ../staged             # fails only on new UI issues / waits
 ```
 
@@ -110,7 +110,7 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 | `--strict-perf` | Fails on `--max-avg-step-ms` / `--max-frame-descendants` breaches (`PERF WARN` prints either way) |
 | `--fuzz-remotes [--fuzz-steps N] [--seed N]` | Exploit-fuzz remotes after boot; `--allow-remote` / `--deny-remote` / `--remote-types` narrow the set |
 | `--diff-overlay` | Diff this boot against the unpatched baseline (needs `--overlay`) |
-| `--probe-module PATH` | Require one module in a fresh VM, report `{ ok, error, elapsedMs }`, exit |
+| `--probe-module PATH` | Require one module in a fresh VM (`{ ok, error, elapsedMs }`); exits alone, or runs as an additive pre-check when combined with other gate flags |
 | `--isolate` | Re-run the gate in a child Lune process with a breadcrumb file so a native crash reports its phase |
 | `--chunk-warn-lines N` / `--chunk-warn-kb N` | Report `chunkWarnings` for large scripts without failing |
 | `--no-studio` / `--prod` | `RunService:IsStudio()` is false, so dev-only handlers are skipped |
@@ -125,7 +125,7 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 
 ## `--act` DSL
 
-`--act "<token>; <token>; ..."` works on `inspect`, `gate` and `capture`, and can be repeated. Tokens run in order. Escape a literal semicolon with `\;`, as in `--act "eval:local a=1\; return a"`. A pair of backslashes before a separator leaves one literal backslash and starts the next action.
+`--act "<token>; <token>; ..."` works on `inspect`, `gate`, `capture`, `diff`, and `fuzz`, and can be repeated. Tokens run in order. Escape a literal semicolon with `\;`, as in `--act "eval:local a=1\; return a"`. A pair of backslashes before a separator leaves one literal backslash and starts the next action.
 
 | Token | Effect |
 |---|---|

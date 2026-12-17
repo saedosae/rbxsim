@@ -146,7 +146,7 @@ local function storage(s,world)
 					entry.ok=result[1]
 					if not entry.ok then
 						entry.error=tostring(result[2])
-						error(result[2],2)
+						error(result[2],0)
 					end
 					return table.unpack(result,2,result.n)
 				end
@@ -232,14 +232,16 @@ local function assets(s,ctx)
 		return self:CreateSurfaceAppearance(...)
 	end
 	function s.AssetService:CreateMeshPartAsync(id)
-		id=assetId(id)
-		Services.asset(ctx,"CreateMeshPartAsync",id)
+		local sourceObj = if D.typeof(id)=="Content" then id.Object else nil
+		local resolved=assetId(id)
+		Services.asset(ctx,"CreateMeshPartAsync",resolved)
 		local mesh=Instance.new("MeshPart",ctx)
-		mesh:_rawSet("MeshId",id,true)
+		mesh:_rawSet("MeshId",resolved,true)
+		if sourceObj then mesh.__contentObject=sourceObj end
 		return mesh
 	end
 	function s.AssetService:CreateEditableMesh()
-		local mesh={vertices={},faces={}}
+		local mesh={ClassName="EditableMesh",vertices={},faces={}}
 		function mesh:AddVertex(v) table.insert(self.vertices,v) return #self.vertices end
 		function mesh:AddTriangle(a,b,c) table.insert(self.faces,{a,b,c}) return #self.faces end
 		function mesh:GetPosition(id) return self.vertices[id] end
@@ -256,7 +258,7 @@ local function assets(s,ctx)
 	end
 	function s.AssetService:CreateEditableImage(options)
 		local size=(options or {}).Size or V2.new(512,512)
-		local image={Size=size,pixels=buffer.create(size.X*size.Y*4)}
+		local image={ClassName="EditableImage",Size=size,pixels=buffer.create(size.X*size.Y*4)}
 		local function transfer(pos,area,pixels,read)
 			assert(pos.X>=0 and pos.Y>=0 and pos.X+area.X<=size.X and pos.Y+area.Y<=size.Y,"pixel bounds")
 			for y=0,area.Y-1 do
@@ -312,11 +314,37 @@ function Services.character(ctx,name)
 		m.Part0,m.Part1=a,b
 		m.C0,m.C1=CF.new(pivot),CF.new(a.Position+pivot-b.Position)
 	end
+	local function attach(host,label,cf)
+		local a=create(ctx,"Attachment",host,label)
+		a.CFrame=cf
+		return a
+	end
+	attach(root,"RootAttachment",CF.identity)
+	local head=part("Head",V.new(2,1,1),V.new(0,1.5,0))
+	local face=create(ctx,"Decal",head,"face")
+	face.Face=E.NormalId.Front
+	attach(head,"HairAttachment",CF.new(0,0.6,0))
+	attach(head,"HatAttachment",CF.new(0,0.6,0))
+	attach(head,"FaceFrontAttachment",CF.new(0,0,-0.6))
+	attach(head,"FaceCenterAttachment",CF.identity)
+	attach(torso,"NeckAttachment",CF.new(0,1,0))
+	attach(torso,"BodyFrontAttachment",CF.new(0,0,-0.5))
+	attach(torso,"BodyBackAttachment",CF.new(0,0,0.5))
+	attach(torso,"LeftCollarAttachment",CF.new(-1,1,0))
+	attach(torso,"RightCollarAttachment",CF.new(1,1,0))
+	attach(torso,"WaistFrontAttachment",CF.new(0,-1,-0.5))
+	attach(torso,"WaistCenterAttachment",CF.new(0,-1,0))
+	attach(torso,"WaistBackAttachment",CF.new(0,-1,0.5))
 	joint("RootJoint",root,torso,V.zero)
-	joint("Neck",torso,part("Head",V.new(2,1,1),V.new(0,1.5,0)),V.yAxis)
+	joint("Neck",torso,head,V.yAxis)
 	for side,sign in {Left=-1,Right=1} do
-		joint(side.." Shoulder",torso,part(side.." Arm",V.new(1,2,1),V.new(1.5*sign,0,0)),V.new(sign,.5,0))
-		joint(side.." Hip",torso,part(side.." Leg",V.new(1,2,1),V.new(.5*sign,-2,0)),V.new(.5*sign,-1,0))
+		local arm=part(side.." Arm",V.new(1,2,1),V.new(1.5*sign,0,0))
+		local leg=part(side.." Leg",V.new(1,2,1),V.new(.5*sign,-2,0))
+		attach(arm,side.."ShoulderAttachment",CF.new(0,1,0))
+		attach(arm,side.."GripAttachment",CF.new(0,-1,0)*CF.Angles(-math.pi/2,0,0))
+		attach(leg,side.."FootAttachment",CF.new(0,-1,0))
+		joint(side.." Shoulder",torso,arm,V.new(sign,.5,0))
+		joint(side.." Hip",torso,leg,V.new(.5*sign,-1,0))
 	end
 	local hum=create(ctx,"Humanoid",model)
 	hum.RigType,hum.RootPart=E.HumanoidRigType.R6,root
@@ -657,6 +685,7 @@ function Services.build(ctx)
 	assets(s,ctx)
 	platform(s,ctx,w)
 	s.Stats.InstanceCount=#game:_rawDescendants()+1
+	s.Stats.PhysicsStepTimeMs=0
 	return game,s
 end
 return Services

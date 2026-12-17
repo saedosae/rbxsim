@@ -625,6 +625,22 @@ local function indexed(items, getKey)
 	return result
 end
 
+local function indexedUnique(items, getKey)
+	local result, seen = {}, {}
+	for _, entry in items or {} do
+		local base = getKey(entry)
+		local count = (seen[base] or 0) + 1
+		local key = if count == 1 then base else base .. "#" .. count
+		while result[key] ~= nil do
+			count += 1
+			key = base .. "#" .. count
+		end
+		seen[base] = count
+		result[key] = entry
+	end
+	return result
+end
+
 local function missing(from, other)
 	local out = Json.array()
 	for key in from do
@@ -724,8 +740,8 @@ function AgentTools.diffInspectSnapshots(before, after)
 	end
 
 	local guiText = {}
-	local beforeGui = indexed(before.gui and before.gui.items, path)
-	local afterGui = indexed(after.gui and after.gui.items, path)
+	local beforeGui = indexedUnique(before.gui and before.gui.items, path)
+	local afterGui = indexedUnique(after.gui and after.gui.items, path)
 	for key, row in afterGui do
 		local old = beforeGui[key]
 		if old and old.text ~= row.text then guiText[key] = { before = old.text, after = row.text } end
@@ -841,7 +857,7 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 	local beforeWorld = inspectWorkspace(baselineSim.server.workspace, math.huge)
 	local afterWorld = inspectWorkspace(patchedSim.server.workspace, math.huge)
 	local function name(row) return row.name end
-	local beforeModels, afterModels = indexed(beforeWorld.models, name), indexed(afterWorld.models, name)
+	local beforeModels, afterModels = indexedUnique(beforeWorld.models, name), indexedUnique(afterWorld.models, name)
 	local attributes = changedAttributes(beforeWorld.attributes, afterWorld.attributes)
 	local workspace = {
 		partCountDelta = afterWorld.partCount - beforeWorld.partCount,
@@ -851,8 +867,8 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 	}
 
 	local function path(row) return row.path end
-	local beforeGui = indexed(inspectGui(baselineSim.clients[1], { maxGui = math.huge }).items, path)
-	local afterGui = indexed(inspectGui(patchedSim.clients[1], { maxGui = math.huge }).items, path)
+	local beforeGui = indexedUnique(inspectGui(baselineSim.clients[1], { maxGui = math.huge }).items, path)
+	local afterGui = indexedUnique(inspectGui(patchedSim.clients[1], { maxGui = math.huge }).items, path)
 	local textChanges, rectChanges, clickableChanges = Json.array(), Json.array(), Json.array()
 	for key, row in beforeGui do
 		local after = afterGui[key]
@@ -919,7 +935,8 @@ end
 -- Payload cases for remote fuzzing. `lua` is a source literal for eval repros; `json` is set when
 -- the value survives a JSON round trip (so `fireRemote:<path>:[json]` reproduces it exactly).
 local FUZZ_CASES = {
-	{ name = "nil", val = nil, lua = "nil", json = "null" },
+	-- No `json` field for nil: JSON decoding `[null]` drops the element in Luau tables, losing arg arity.
+	{ name = "nil", val = nil, lua = "nil" },
 	{ name = "empty_str", val = "", lua = '""', json = '""' },
 	{ name = "neg", val = -1, lua = "-1", json = "-1" },
 	{ name = "nan", val = 0 / 0, lua = "0/0" },
@@ -1111,7 +1128,25 @@ function AgentTools.fuzz(sim, opts)
 				if remote:IsA("RemoteEvent") then
 					remote:FireServer(table.unpack(values, 1, #args))
 				else
-					remote:InvokeServer(table.unpack(values, 1, #args))
+					local done, okInvoke, invokeErr = false, true, nil
+					local co = sim.scheduler:_thread(function()
+						okInvoke, invokeErr = pcall(function()
+							remote:InvokeServer(table.unpack(values, 1, #args))
+						end)
+						done = true
+					end, { vm = client })
+					sim.scheduler:spawn(co)
+					local maxPump = math.max(settleFrames, math.ceil(0.5 * fps))
+					for _ = 1, maxPump do
+						if done or coroutine.status(co) == "dead" then break end
+						sim:step(1 / fps)
+					end
+					if not done and coroutine.status(co) ~= "dead" then
+						pcall(sim.scheduler.cancel, sim.scheduler, co)
+						error(string.format("RemoteFunction timed out after %d frames (%.2fs)", maxPump, maxPump / fps), 0)
+					elseif not okInvoke then
+						error(invokeErr, 0)
+					end
 				end
 			end)
 		end

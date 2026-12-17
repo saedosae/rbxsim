@@ -224,8 +224,8 @@ local function environment(world,vm,obj)
 	env.require=function(target)
 		local mod=if type(target)=="string" then resolve(world,vm,obj,target) else target
 		assert(D.typeof(mod)=="Instance" and mod:IsA("ModuleScript"),"Module not found: "..tostring(target))
-		if world.loadChains then breadcrumb(world,vm,"require",mod,mod:GetFullName(),#mod.Source) end
 		if vm.cache[mod]~=nil then return vm.cache[mod].value end
+		if world.loadChains then breadcrumb(world,vm,"require",mod,mod:GetFullName(),#mod.Source) end
 		local loading=vm.loading[mod]
 		if loading then
 			assert(loading.owner~=coroutine.running(),"Circular require: "..mod:GetFullName())
@@ -445,6 +445,8 @@ function World:removePlayer(key)
 	client.removed=true
 	table.remove(self.clients,table.find(self.clients,client))
 	local player=client.serverPlayer
+	self.departedPlayers=self.departedPlayers or setmetatable({},{__mode="k"})
+	if player then self.departedPlayers[player]=true end
 	-- A removed client must not keep running delayed tasks in later frames.
 	for thread,label in self.scheduler.contexts do
 		if type(label)=="table" and label.vm==client and coroutine.status(thread)=="suspended" then
@@ -1042,6 +1044,9 @@ end
 function World:markBootComplete()
 	local p=self.profiler
 	p.bootMaxGetDescendants=p.maxFrameGetDescendants
+	if self.opts.breadcrumbPath then
+		writeBreadcrumb(self,self.serde.encode("json",{phase="booted",requireChain={}}))
+	end
 	self:beginMeasuredWindow()
 end
 function World:beginMeasuredWindow()
