@@ -29,7 +29,7 @@ end
 local runtime = {
 	Instance = {Archivable=true},
 	Part = {Shape=E.PartType.Block},
-	BasePart = {Material=E.Material.Plastic, Position=V.zero, Orientation=V.zero, Rotation=V.zero, BrickColor=r.BrickColor.new(194),
+	BasePart = {Material=E.Material.Plastic, Position=V.zero, BrickColor=r.BrickColor.new(194),
 		AssemblyLinearVelocity=V.zero, AssemblyAngularVelocity=V.zero, LocalTransparencyModifier=0,
 		TopSurface=E.SurfaceType.Smooth, BottomSurface=E.SurfaceType.Smooth, LeftSurface=E.SurfaceType.Smooth,
 		RightSurface=E.SurfaceType.Smooth, FrontSurface=E.SurfaceType.Smooth, BackSurface=E.SurfaceType.Smooth},
@@ -74,7 +74,7 @@ local runtime = {
 	Player = {UserId=0, DisplayName="", AccountAge=0, LocaleId="en-us", Neutral=true},
 	DataModel = {PlaceId=0, GameId=0, JobId="", PlaceVersion=0, CreatorId=0, PrivateServerId="", PrivateServerOwnerId=0},
 	Animation = {AnimationId=""},
-	Attachment = {CFrame=CF.identity, Rotation=V.zero, Position=V.zero, Orientation=V.zero, Axis=V.xAxis, SecondaryAxis=V.yAxis},
+	Attachment = {CFrame=CF.identity, Position=V.zero, Axis=V.xAxis, SecondaryAxis=V.yAxis},
 	BoolValue={Value=false}, IntValue={Value=0}, NumberValue={Value=0}, StringValue={Value=""},
 	Color3Value={Value=r.Color3.new()}, Vector3Value={Value=V.zero}, CFrameValue={Value=CF.identity},
 	BrickColorValue={Value=r.BrickColor.new(194)},
@@ -106,6 +106,10 @@ local function build(name)
 	props.Name = name
 	if name == "RemoteFunction" then known.OnServerInvoke, known.OnClientInvoke = true, true end
 	if name == "BindableFunction" then known.OnInvoke = true end
+	-- Instance derives these from CFrame on read.
+	if typeof(props.CFrame) ~= "nil" and (Types.isA(name, "BasePart") or Types.isA(name, "Attachment")) then
+		props.Orientation, props.Rotation = nil, nil
+	end
 	templates[name], members[name] = props, known
 end
 

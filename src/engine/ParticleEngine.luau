@@ -275,8 +275,20 @@ function ParticleEngine:step(workspace, dt, simTime)
 		end
 	end
 	self.active = 0
-	local desc = workspace:_rawDescendants()
-	for _, e in desc do
+	-- SimWorld registers effects as they are created; scanning a 5,000-part map every frame
+	-- was the largest cost of a step. Creation order keeps the random stream repeatable.
+	local registry = workspace.__ctx and workspace.__ctx.effects
+	local effects
+	if registry then
+		effects = {}
+		for e in registry do
+			if e.__destroyed then registry[e] = nil elseif e:IsDescendantOf(workspace) then table.insert(effects, e) end
+		end
+		table.sort(effects, function(a, b) return a.__simId < b.__simId end)
+	else
+		effects = workspace:_rawDescendants()
+	end
+	for _, e in effects do
 		local class = e.__className
 		if rates[class] and e.Enabled then
 			self.active += 1
@@ -292,7 +304,7 @@ function ParticleEngine:step(workspace, dt, simTime)
 		elseif class == "Trail" and e.Enabled then
 			trailSample(self,e,self.time)
 		elseif class == "Explosion" and not self.seen[e] then
-			explode(self,e,desc)
+			explode(self,e,workspace:_rawDescendants())
 		end
 	end
 end

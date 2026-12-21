@@ -894,9 +894,18 @@ end
 function Physics:_solveJoints(index)
 	for _, edge in index.jointOrder do
 		local j = edge.joint
+		-- CFrames are immutable, so the same objects as last time mean nothing moved.
+		local source, childProps = rawget(j.inst, "__props"), rawget(edge.child, "__props")
+		local parentCF, rec = get(edge.parent, "CFrame"), self._weldConstraintOffsets[j.inst]
+		if source and childProps then
+			if edge.out and rawequal(childProps.CFrame, edge.out) and rawequal(parentCF, edge.input) and rec == edge.rec
+				and rawequal(source.C0, edge.c0) and rawequal(source.C1, edge.c1) and rawequal(source.Transform, edge.transform) then
+				continue
+			end
+			edge.input, edge.rec, edge.c0, edge.c1, edge.transform = parentCF, rec, source.C0, source.C1, source.Transform
+		end
 		local rel
 		if j.kind == "WeldConstraint" then
-			local rec = self._weldConstraintOffsets[j.inst]
 			if not rec then continue end
 			rel = rec.offset
 		else
@@ -909,7 +918,8 @@ function Physics:_solveJoints(index)
 					* get(j.inst,"C1",CFrame.identity):Inverse()
 			end
 		end
-		set(edge.child, "CFrame", get(edge.parent, "CFrame") * (if edge.reverse then rel:Inverse() else rel))
+		set(edge.child, "CFrame", parentCF * (if edge.reverse then rel:Inverse() else rel))
+		if childProps then edge.out = childProps.CFrame end
 	end
 end
 

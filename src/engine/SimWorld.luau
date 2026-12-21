@@ -105,7 +105,7 @@ local function newVM(world,role,id)
 		sampleParticlePeak(world)
 	end
 	local ctx={vmRole=role,vmId=id,vm=vm,world=world,profiler=world.profiler,scheduler=world.scheduler,
-		particleEngine=vm.particles,hasEffects=false,signalBehavior=world.opts.signalBehavior or "Immediate",
+		particleEngine=vm.particles,hasEffects=false,effects=setmetatable({},{__mode="k"}),signalBehavior=world.opts.signalBehavior or "Immediate",
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
 		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={}}
@@ -140,7 +140,10 @@ local function newVM(world,role,id)
 	ctx.onMutate=function(kind,obj,key,value)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
-		if kind=="create" and effectClass[obj.__className] then ctx.hasEffects=true end
+		if kind=="create" and effectClass[obj.__className] then
+			ctx.hasEffects=true
+			ctx.effects[obj]=true
+		end
 		if world.measuring and obj.__className=="Highlight" and (kind=="parent" or key=="Enabled") then
 			samplePeaks(world)
 		end

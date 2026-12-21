@@ -426,6 +426,18 @@ function Methods:Clone()
 	return root
 end
 
+local function degrees(x,y,z) return V.new(math.deg(x), math.deg(y), math.deg(z)) end
+-- Angles of a part or attachment are derived on read: most CFrame writes never need them.
+local angleKeys = {
+	Orientation = function(cf) return degrees(cf:ToOrientation()) end,
+	Rotation = function(cf) return degrees(cf:ToEulerAnglesXYZ()) end,
+}
+local function readProp(props, key)
+	local value = props[key]
+	if value == nil and angleKeys[key] and props.CFrame then return angleKeys[key](props.CFrame) end
+	return value
+end
+
 local layoutGetters = {AbsolutePosition="getAbsolutePosition", AbsoluteSize="getAbsoluteSize",
 	AbsoluteRotation="getAbsoluteRotation", AbsoluteContentSize="getAbsoluteContentSize",
 	TextBounds="getTextBounds", TextFits="getTextFits"}
@@ -433,7 +445,7 @@ local layoutGetters = {AbsolutePosition="getAbsolutePosition", AbsoluteSize="get
 function Methods:_rawGet(key)
 	if key == "Parent" then return rawget(self, "__parent") end
 	if key == "ClassName" then return self.__className end
-	return self.__props[key]
+	return readProp(self.__props, key)
 end
 
 -- Methods whose names are also likely child names ("Play", "Clear", "Move") exist only on the
@@ -502,7 +514,8 @@ function Instance:__index(key)
 		local cf = (if self.Parent and self.Parent:IsA("BasePart") then self.Parent.CFrame else CF.identity) * props.CFrame
 		return if key == "WorldCFrame" then cf else cf.Position
 	end
-	if props[key] ~= nil then return props[key] end
+	local value = readProp(props, key)
+	if value ~= nil then return value end
 	if self.__signals[key] or hasEvent(self.ClassName, key) then return signal(self, self.__signals, key) end
 	if Types.hasProperty(self.ClassName, key) then
 		local ctx = self.__ctx
@@ -560,12 +573,23 @@ local function nearestBrick(color)
 	return best
 end
 
-local function degrees(x,y,z) return V.new(math.deg(x), math.deg(y), math.deg(z)) end
+local setKinds = {}
+local function setKind(className)
+	local kind = setKinds[className]
+	if kind == nil then
+		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then "Spatial"
+			elseif Types.isA(className, "Sound") then "Sound"
+			elseif Types.isA(className, "BaseScript") then "Script" else ""
+		setKinds[className] = kind
+	end
+	return kind
+end
 function Methods:_rawSet(key, value, silent)
 	value = D.fromRoblox(value)
 	if key == "Parent" then return setParent(self, value, silent) end
 	local props = self.__props
-	local old = props[key]
+	local kind = setKind(self.__className)
+	local old = if kind == "Spatial" then readProp(props, key) else props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
 	if key == "Health" and type(value) == "number" and self.__className == "Humanoid" then
 		value = math.clamp(value, 0, math.max(0, props.MaxHealth))
@@ -578,7 +602,7 @@ function Methods:_rawSet(key, value, silent)
 			props[k] = v
 		end
 	end
-	if self:IsA("BasePart") or self:IsA("Attachment") then
+	if kind == "Spatial" then
 		local cf
 		if key == "CFrame" then cf = value
 		elseif key == "Position" then cf = props.CFrame.Rotation + value
@@ -593,20 +617,27 @@ function Methods:_rawSet(key, value, silent)
 		elseif key == "AssemblyAngularVelocity" then sync("RotVelocity", value)
 		end
 		if cf then
+			local before = props.CFrame
 			sync("CFrame", cf)
 			sync("Position", cf.Position)
-			sync("Orientation", degrees(cf:ToOrientation()))
-			sync("Rotation", degrees(cf:ToEulerAnglesXYZ()))
+			if not silent then
+				for name, angles in angleKeys do
+					if name ~= key and (self.__propSignals[name] or self.__signals.Changed) then
+						local was, now = angles(before), angles(cf)
+						if was ~= now then table.insert(updates, {name, now, was}) end
+					end
+				end
+			end
 		end
-	elseif self:IsA("Sound") and (key == "Playing" or key == "IsPlaying") then
+	elseif kind == "Sound" and (key == "Playing" or key == "IsPlaying") then
 		sync("Playing", value)
 		sync("IsPlaying", value)
-	elseif self:IsA("BaseScript") and (key == "Enabled" or key == "Disabled") then
+	elseif kind == "Script" and (key == "Enabled" or key == "Disabled") then
 		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
 		rawset(self, "__userCFrame", true)
 	end
-	props[key] = value
+	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end
 	if isGui(self.__className) then invalidate(self, key) end
 	if not silent then
 		changed(self, key, value, old)
