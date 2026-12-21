@@ -541,6 +541,14 @@ return function(t)
 
 	t.test("Fingerprint rejects non-array baselines and avoids #n collisions", function()
 		local Fingerprint = require("../src/engine/Fingerprint")
+		local waits = Fingerprint.tagWaits({
+			{ vmId = "client:Player1", parent = "Workspace", name = "Missing" },
+			{ vmId = "client:Player2", parent = "Workspace", name = "Missing" },
+		})
+		t.eq(waits[2].fingerprint, "wait|client:Player2|Workspace|Missing")
+		local moved = Fingerprint.partition({ waits[2] }, Fingerprint.index({ waits[1] }), nil,
+			{ clients = { ["client:Player2"] = true } })
+		t.eq({ #moved.new, #moved.unexamined }, { 1, 1 })
 		local badBase, badErr = Fingerprint.parseBaseline('{"version":1,"ui":{"a":"b"},"waits":[]}')
 		t.eq(badBase, nil)
 		t.contains(tostring(badErr), "array")
@@ -619,7 +627,7 @@ return function(t)
 		end, "Missing project")
 	end)
 
-	t.test("ProjectLoader resolves dot paths and overlays from the working directory", function()
+	t.slow("ProjectLoader resolves dot paths and overlays from the working directory", function()
 		t.eq(Loader.normalize("."), ".")
 		t.eq(Loader.normalize("foo/.."), ".")
 		t.eq(Loader.normalize("/"), "/")
@@ -690,6 +698,44 @@ end
 			pcall(fs.removeDir, root)
 		end
 	end
+
+	t.test("absolute Rojo mappings resolve with native separators and overlays", function()
+		withProject({ ["src/server/Main.server.luau"] = 'workspace:SetAttribute("Loaded", true)',
+			["overlay/src/server/Main.server.luau"] = 'workspace:SetAttribute("Loaded", "overlay")' }, function(root)
+			local path = Loader.normalize(root .. "/src/server")
+			if process.os == "windows" then path = path:gsub("/", "\\") end
+			writeFiles(root, { ["default.project.json"] = serde.encode("json", { tree = {
+				["$className"] = "DataModel", ServerScriptService = { ["$className"] = "ServerScriptService", ["$path"] = path },
+			} }) })
+			for _, overlays in { {}, { root .. "/overlay" } } do
+				local sim = SimWorld.boot(root, { players = 0, overlays = overlays })
+				t.eq(sim.server.workspace:GetAttribute("Loaded"), if #overlays == 0 then true else "overlay")
+				sim:destroy()
+			end
+		end)
+	end)
+
+	t.test("auditDevice restores desktop silently and preserves connected gamepad state", function()
+		local sim, cleanup = bootEmpty({ players = 1 })
+		local client = sim.clients[1]
+		local input = client.services.UserInputService
+		local disconnected = 0
+		input.GamepadDisconnected:Connect(function() disconnected += 1 end)
+		local viewport = client.viewport
+		sim:auditDevice(1, "ps5_1080")
+		t.eq(disconnected, 0)
+		t.eq(client.viewport, viewport)
+		t.eq(input.GamepadEnabled, false)
+		t.eq(input.PreferredInput, Enum.PreferredInput.KeyboardAndMouse)
+		client:connectGamepad(2)
+		client:setGamepadStick("L", 0.25, 0.5, 2)
+		sim:auditDevice(1, "xbox_720")
+		t.eq(client.ctx.padState[2].sticks.Thumbstick1, Vector2.new(0.25, 0.5))
+		t.eq(disconnected, 0)
+		client:disconnectGamepad(2)
+		t.eq(disconnected, 1)
+		cleanup()
+	end)
 
 	t.test("Supported services resolve on server and client", function()
 		local sim, cleanup = bootEmpty({ players = 1 })
@@ -774,6 +820,9 @@ end
 			t.eq(input:GetStringForKeyCode(Enum.KeyCode[name]), expected)
 		end
 		t.eq(input:GetStringForKeyCode(nil), "")
+		t.eq(input:GetImageForKeyCode(Enum.KeyCode.ButtonA), "rbxasset://textures/ui/Controls/xbox/ButtonA.png")
+		t.eq(input:GetImageForKeyCode(Enum.KeyCode.Space), "")
+		client:setControllerProfile("generic")
 		t.eq(input:GetImageForKeyCode(Enum.KeyCode.ButtonA), "")
 		t.eq(services.MarketplaceService:GetProductInfoAsync(123), services.MarketplaceService:GetProductInfo(123))
 		local thumbnail, ready = services.Players:GetUserThumbnailAsync(1, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
@@ -918,6 +967,9 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.eq(observed, 0.5)
 		t.eq(scale.Scale, 1)
 		t.eq(client.viewport, original)
+		sim:auditDevice(1, "ps5_1080", { stepFrame = false })
+		t.near(observed, 1920 / 800)
+		t.eq(scale.Scale, 1, "device restoration settles AbsoluteSize listeners")
 		client.layout.audit = function() error("audit failed") end
 		t.throws(function() sim:auditUI(1, { viewport = small }) end, "audit failed")
 		t.eq(client.viewport, original)
@@ -1081,5 +1133,298 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		if not ok then
 			error(err, 0)
 		end
+	end)
+
+	-----------------------------------------------------------------------
+	-- Physics: bounce, spin, movers, joint chains, cache reuse
+	-----------------------------------------------------------------------
+	t.test("Physics: Elasticity bounces and angular impulses spin an assembly", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(40, 2, 40))
+		local ball = part(ctx, ws, "Ball", Vector3.new(0, 10, 0), Vector3.new(2, 2, 2), false)
+		ball.CustomPhysicalProperties = roblox.PhysicalProperties.new(1, 0, 1, 1, 1)
+		local rebound = 0
+		for _ = 1, 90 do
+			physics:step(ws, 1 / 60)
+			rebound = math.max(rebound, ball.AssemblyLinearVelocity.Y)
+		end
+		t.ok(rebound > 20, "elastic floor hit sends the ball back up, got " .. rebound)
+
+		local top = part(ctx, ws, "Top", Vector3.new(10, 50, 0), Vector3.new(2, 2, 2), false)
+		top:ApplyAngularImpulse(Vector3.new(0, top:GetMass() * 4, 0))
+		t.near(top.AssemblyAngularVelocity.Y, 4, 1e-4)
+		physics:step(ws, 0.25)
+		t.ok(math.abs(top.CFrame.LookVector.X) > 0.5, "angular velocity rotates the part")
+	end)
+
+	t.test("Physics preserves angular and linear impulses applied to a welded child", function()
+		local ctx, ws, physics = makeEnv()
+		ws.Gravity = 0
+		local root = part(ctx, ws, "Root", Vector3.zero, nil, false)
+		local child = part(ctx, ws, "Child", Vector3.new(3, 0, 0), nil, false)
+		local weld = Instance.new("WeldConstraint", ctx)
+		weld.Part0, weld.Part1, weld.Parent = root, child, root
+		child:ApplyImpulse(Vector3.xAxis * root:GetMass())
+		child:ApplyAngularImpulse(Vector3.yAxis * root:GetMass())
+		physics:step(ws, 0.1)
+		t.ok(root.Position.X > 0 and math.abs(root.CFrame.LookVector.X) > 0.05)
+		t.ok(child.AssemblyAngularVelocity.Y > 0 and child.AssemblyLinearVelocity.X > 0)
+	end)
+
+	t.test("Physics movers: VectorForce, BodyVelocity and BodyPosition", function()
+		local ctx, ws, physics = makeEnv()
+		ws.Gravity = 0
+		local function body(name, x)
+			return part(ctx, ws, name, Vector3.new(x, 20, 0), Vector3.new(2, 2, 2), false)
+		end
+		local forced, driven, held = body("Forced", 0), body("Driven", 10), body("Held", 20)
+		local attachment = Instance.new("Attachment", ctx)
+		attachment.Parent = forced
+		local force = Instance.new("VectorForce", ctx)
+		force.Attachment0, force.Force, force.Parent = attachment, Vector3.new(forced:GetMass() * 10, 0, 0), forced
+		force.RelativeTo = Enum.ActuatorRelativeTo.World
+		local velocity = Instance.new("BodyVelocity", ctx)
+		velocity.Velocity, velocity.MaxForce, velocity.P = Vector3.new(0, 0, 8), Vector3.one * 1e6, 1e6
+		velocity.Parent = driven
+		local goal = Instance.new("BodyPosition", ctx)
+		goal.Position, goal.MaxForce, goal.P, goal.D = Vector3.new(20, 26, 0), Vector3.one * 1e6, 1e4, 500
+		goal.Parent = held
+		for _ = 1, 120 do
+			physics:step(ws, 1 / 60)
+		end
+		t.near(forced.AssemblyLinearVelocity.X, 20, 0.2, "F/m over 2s")
+		t.near(driven.AssemblyLinearVelocity.Z, 8, 0.1)
+		t.near(held.Position.Y, 26, 0.2)
+	end)
+
+	t.test("Physics: a Root-Torso-Arm-Weapon Motor6D chain follows the root; unrelated reparents keep the cache", function()
+		local ctx, ws, physics = makeEnv()
+		local model = Instance.new("Model", ctx)
+		model.Parent = ws
+		local previous = part(ctx, ws, "Root", Vector3.new(0, 5, 0))
+		previous.Parent = model
+		local root = previous
+		for _, name in { "Torso", "Arm", "Weapon" } do
+			local limb = part(ctx, ws, name, Vector3.zero, nil, false)
+			limb.Parent = model
+			local motor = Instance.new("Motor6D", ctx)
+			motor.Part0, motor.Part1, motor.C0, motor.Parent = previous, limb, CFrame.new(0, 2, 0), model
+			previous = limb
+		end
+		physics:step(ws, 1 / 60)
+		t.vec(previous.Position, 0, 11, 0)
+		local index = physics:_index(ws)
+		local sound = Instance.new("Sound", ctx)
+		sound.Parent = ws
+		t.ok(physics:_index(ws) == index, "a non-physics reparent reuses the assembly index")
+		root.CFrame = CFrame.new(5, 5, 0)
+		physics:step(ws, 1 / 60)
+		t.vec(previous.Position, 5, 11, 0)
+		part(ctx, ws, "Extra", Vector3.new(30, 0, 0))
+		t.ok(physics:_index(ws) ~= index, "a new part rebuilds the index")
+	end)
+
+	-----------------------------------------------------------------------
+	-- ParticleEngine
+	-----------------------------------------------------------------------
+	local ParticleEngine = require("../src/engine/ParticleEngine")
+
+	local function emitterRig(ctx, ws)
+		local host = part(ctx, ws, "Host", Vector3.new(0, 5, 0))
+		local emitter = Instance.new("ParticleEmitter", ctx)
+		emitter.Rate, emitter.Lifetime, emitter.Speed = 30, roblox.NumberRange.new(5), roblox.NumberRange.new(10)
+		emitter.Drag, emitter.Parent = 1, host
+		return host, emitter
+	end
+
+	t.test("ParticleEngine halves speed for Drag 1 and recovers after non-finite Rate", function()
+		local ctx, ws = makeEnv()
+		local _, emitter = emitterRig(ctx, ws)
+		local engine = ParticleEngine.new({})
+		engine:emit(emitter, 1)
+		emitter.Rate = math.huge
+		engine:step(ws, 1)
+		t.near(engine.buffer[engine.head].v.Magnitude, 5, 1e-4)
+		emitter.Rate = 0/0
+		engine:step(ws, 0.1)
+		emitter.Rate = 4
+		engine:step(ws, 0.5)
+		t.eq(engine:getStats().totalSpawned, 3)
+	end)
+
+	t.slow("ParticleEngine: deterministic Rate, Emit, drag, Clear and max-cap eviction", function()
+		local function run()
+			local ctx, ws = makeEnv()
+			local _, emitter = emitterRig(ctx, ws)
+			local engine = ParticleEngine.new({ seed = 7, maxActiveParticles = 100 })
+			for _ = 1, 60 do
+				engine:step(ws, 1 / 60)
+			end
+			t.eq(engine:getStats().activeParticles, 30, "Rate 30 over one second")
+			engine:emit(emitter, 20)
+			t.eq(engine:getStats().activeParticles, 50)
+			return engine, ws, emitter
+		end
+		local a, ws, emitter = run()
+		local b = run()
+		t.eq(a:getSnapshotData().particles[50].pos, b:getSnapshotData().particles[50].pos, "same seed, same stream")
+		emitter.Enabled = false
+		local y0 = a:getSnapshotData().particles[50].pos[2]
+		a:step(ws, 0.5)
+		local y1 = a:getSnapshotData().particles[50].pos[2]
+		a:step(ws, 0.5)
+		local y2 = a:getSnapshotData().particles[50].pos[2]
+		t.ok(y1 - y0 > y2 - y1 and y2 > y1, "drag slows particles down")
+		a:emit(emitter, 500)
+		t.eq(a:getStats().activeParticles, 100, "cap evicts the oldest")
+		t.eq(a:getStats().peakParticles, 100)
+		a:clear(emitter)
+		t.eq(a:getStats().activeParticles, 0)
+	end)
+
+	t.test("ParticleEngine: Trail ribbons, Fire/Smoke/Sparkles and Explosion impulse with Hit", function()
+		local ctx, ws = makeEnv()
+		local host = part(ctx, ws, "Host", Vector3.new(0, 5, 0))
+		local a0, a1 = Instance.new("Attachment", ctx), Instance.new("Attachment", ctx)
+		a0.Parent, a1.Parent = host, host
+		a1.Position = Vector3.new(0, 1, 0)
+		local trail = Instance.new("Trail", ctx)
+		trail.Attachment0, trail.Attachment1, trail.Lifetime, trail.Parent = a0, a1, 1, host
+		for _, class in { "Fire", "Smoke", "Sparkles" } do
+			Instance.new(class, ctx).Parent = host
+		end
+		local engine = ParticleEngine.new({ seed = 1 })
+		for i = 1, 10 do
+			host.Position = Vector3.new(i, 5, 0)
+			engine:step(ws, 0.05)
+		end
+		local stats = engine:getStats()
+		t.eq(stats.activeTrails, 1)
+		t.ok(stats.trailPoints >= 5, "ribbon samples accumulate")
+		t.eq(stats.activeEmitters, 3)
+		t.ok(stats.activeParticles > 0)
+		t.ok(#engine:getSnapshotData().trails[1].points == stats.trailPoints)
+
+		local crate = part(ctx, ws, "Crate", Vector3.new(30, 5, 0), nil, false)
+		local explosion = Instance.new("Explosion", ctx)
+		explosion.Position, explosion.BlastRadius, explosion.BlastPressure = Vector3.new(28, 5, 0), 8, 500000
+		explosion.DestroyJointRadiusPercent = 0
+		local hits = {}
+		explosion.Hit:Connect(function(hit, distance)
+			table.insert(hits, { hit.Name, distance })
+		end)
+		explosion.Parent = ws
+		engine:step(ws, 0.05)
+		t.eq(hits[1], { "Crate", 2 })
+		t.ok(crate.AssemblyLinearVelocity.X > 0, "radial impulse pushes away from the blast")
+		t.eq(engine:getStats().activeBlasts, 1)
+	end)
+
+	-----------------------------------------------------------------------
+	-- SceneAudits
+	-----------------------------------------------------------------------
+	local SceneAudits = require("../src/engine/SceneAudits")
+
+	local function kindSet(result)
+		local out = {}
+		for _, entry in result.issues do
+			out[entry.kind] = (out[entry.kind] or 0) + 1
+		end
+		return out
+	end
+
+	t.test("auditAnimation passes a smooth clip and flags joint_snap and floor_clip", function()
+		local ctx, ws = makeEnv()
+		local rig = Instance.new("Model", ctx)
+		rig.Parent = ws
+		local root = part(ctx, ws, "HumanoidRootPart", Vector3.new(0, 3, 0))
+		local arm = part(ctx, ws, "Arm", Vector3.new(0, 3, 0), nil, false)
+		root.Parent, arm.Parent = rig, rig
+		local motor = Instance.new("Motor6D", ctx)
+		motor.Part0, motor.Part1, motor.Parent = root, arm, rig
+		local function audit(angles, floorY)
+			local samples = {}
+			for _, deg in angles do
+				table.insert(samples, { joints = { [motor] = CFrame.Angles(math.rad(deg), 0, 0) } })
+			end
+			return SceneAudits.auditAnimation(rig, nil, { samples = samples, floorY = floorY })
+		end
+		motor.Name = arm.Name
+		local flat = SceneAudits.auditAnimation(rig, nil, { samples = { { Arm = CFrame.identity } }, floorY = 0 })
+		t.eq(flat.issues, {}, "flat joint transforms are not part world positions")
+		local clean = audit({ 0, 10, 20 }, 0)
+		t.eq(clean.ok, true)
+		t.eq(#clean.issues, 0)
+		t.near(clean.metrics.maxJointStepDeg, 10, 0.01)
+		t.near(audit({ 0, -90 }, 0).metrics.maxJointStepDeg, 90, 0.01)
+		t.near(audit({ 170, -170 }, 0).metrics.maxJointStepDeg, 20, 0.01)
+		t.eq(kindSet(audit({ 0, 60 }, 0)).joint_snap, 1)
+		local clipped = audit({ 0 }, 2.9)
+		t.ok(kindSet(clipped).floor_clip, "part bottom under the floor")
+		t.eq(clipped.ok, false)
+	end)
+
+	t.test("auditMap catches floating props, z-fighting, blocked spawns and loose parts", function()
+		local ctx, ws, physics = makeEnv()
+		local terrain = Instance.new("Terrain", ctx)
+		terrain.Anchored, terrain.Size, terrain.Parent = true, Vector3.one * 1000, ws
+		local floor = part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local last = floor
+		for i, class in { "WeldConstraint", "Weld", "Motor6D", "Snap", "RigidConstraint" } do
+			local child = part(ctx, ws, class, Vector3.new(4*i, 1, -20), nil, false)
+			local joint = Instance.new(class, ctx)
+			if class == "RigidConstraint" then
+				local a, b = Instance.new("Attachment", ctx), Instance.new("Attachment", ctx)
+				a.Parent, b.Parent = last, child
+				joint.Attachment0, joint.Attachment1 = a, b
+			else
+				joint.Part0, joint.Part1 = last, child
+			end
+			joint.Parent, last = child, child
+		end
+		local center = Vector3.new(0, 1, -10)
+		part(ctx, ws, "Column", center).Shape = Enum.PartType.Cylinder
+		part(ctx, ws, "Globe", center).Shape = Enum.PartType.Ball
+		local mesh = Instance.new("SpecialMesh", ctx)
+		mesh.MeshType, mesh.Parent = Enum.MeshType.Sphere, part(ctx, ws, "LampMesh", center)
+		local spawn = Instance.new("SpawnLocation", ctx)
+		spawn.Anchored, spawn.Size, spawn.Position, spawn.Parent = true, Vector3.new(6, 1, 6), Vector3.new(0, 0.5, 30), ws
+		t.eq(#SceneAudits.auditMap(ws, physics).issues, 0)
+		part(ctx, ws, "Lamp", Vector3.new(20, 4, 0))
+		part(ctx, ws, "DecoA", Vector3.new(-20, 1, 0), Vector3.new(4, 2, 4))
+		part(ctx, ws, "DecoB", Vector3.new(-19, 1, 0), Vector3.new(4, 2, 4))
+		part(ctx, ws, "Blocker", Vector3.new(0, 2, 30), Vector3.new(2, 2, 2))
+		part(ctx, ws, "Loose", Vector3.new(40, 1, 40), nil, false)
+		local result = SceneAudits.auditMap(ws, physics)
+		local kinds = kindSet(result)
+		for _, kind in { "floating_prop", "z_fighting", "blocked_spawn", "loose_unanchored" } do
+			t.eq(kinds[kind], 1, "expected one " .. kind)
+		end
+		t.eq(result.ok, false, "blocked_spawn is an error")
+		t.eq(result.metrics.spawns, 1)
+	end)
+
+	t.test("auditVfx enforces maxFrameInstances and the 31 warn / 255 cap Highlight budget", function()
+		local function audit(highlights, maxFrameInstances)
+			local ctx, ws = makeEnv()
+			for _ = 1, highlights do
+				Instance.new("Highlight", ctx).Parent = ws
+			end
+			local world = {
+				workspace = ws,
+				getProfile = function()
+					return { maxFrameInstances = maxFrameInstances }
+				end,
+			}
+			return SceneAudits.auditVfx(world)
+		end
+		t.eq(#audit(31, 250).issues, 0)
+		local warned = audit(32, 0)
+		t.eq(warned.ok, true)
+		t.eq(warned.issues[1].kind, "highlight_budget")
+		t.eq(warned.issues[1].severity, "warning")
+		local failed = audit(256, 251)
+		t.eq(failed.ok, false)
+		t.ok(kindSet(failed).highlight_cap and kindSet(failed).frame_instances)
 	end)
 end

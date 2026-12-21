@@ -5,9 +5,60 @@ local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,r.Enum
 local Services={}
-local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService"
+local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
 local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
 	Return="\n",Tab="\t",Unknown=""}
+-- Gamepad KeyCodes and the platform strings Roblox reports for PlayStation pads.
+local gamepadKeys={ButtonA=true,ButtonB=true,ButtonX=true,ButtonY=true,ButtonL1=true,ButtonR1=true,ButtonL2=true,ButtonR2=true,
+	ButtonL3=true,ButtonR3=true,ButtonStart=true,ButtonSelect=true,DPadLeft=true,DPadRight=true,DPadUp=true,DPadDown=true,
+	Thumbstick1=true,Thumbstick2=true}
+local playStationStrings={ButtonA="ButtonCross",ButtonB="ButtonCircle",ButtonX="ButtonSquare",ButtonY="ButtonTriangle",
+	ButtonStart="ButtonOptions",ButtonSelect="ButtonTouchpad"}
+local glyphProfiles={xbox=true,ps5=true,ps4=true,switch=true}
+local hapticMotors={Large=true,Small=true,LeftTrigger=true,RightTrigger=true}
+Services.gamepadKeys=gamepadKeys
+
+-- Accepts Enum.UserInputType.GamepadN, "GamepadN" or N; returns N (default 1).
+function Services.padNumber(pad)
+	if pad==nil then return 1 end
+	if type(pad)=="number" then return math.floor(pad) end
+	local n=tonumber(tostring(pad):match("Gamepad(%d+)$"))
+	return n or 1
+end
+function Services.padState(ctx,n)
+	local pads=ctx.padState
+	if not pads[n] then
+		pads[n]={sticks={Thumbstick1=V2.zero,Thumbstick2=V2.zero},triggers={ButtonL2=0,ButtonR2=0},buttons={}}
+	end
+	return pads[n]
+end
+local function connectedList(ctx)
+	local out={}
+	for n in ctx.connectedPads do table.insert(out,n) end
+	table.sort(out)
+	return out
+end
+Services.connectedPads=connectedList
+
+-- Shared selection rule: selectable, visible all the way up, and on an enabled LayerCollector.
+function Services.isGuiSelectable(obj)
+	if not obj or not obj:IsA("GuiObject") or obj.Visible==false then return false end
+	local flag=obj:_rawGet("Selectable")
+	-- Only buttons and text boxes are Selectable by default.
+	if obj:IsA("GuiButton") or obj:IsA("TextBox") then
+		if flag==false then return false end
+	elseif flag~=true then return false end
+	local node=obj.Parent
+	while node do
+		if node:IsA("GuiObject") then
+			if node.Visible==false then return false end
+		elseif node:IsA("LayerCollector") then
+			return node.Enabled~=false
+		end
+		node=node.Parent
+	end
+	return true
+end
 
 local function create(ctx,class,parent,name)
 	local obj=Instance.new(class,ctx)
@@ -618,7 +669,7 @@ function Services.build(ctx)
 	function s.TweenService:Create(...) return ctx.tweenProvider:create(...) end
 	function s.TweenService:GetValue(alpha,style,dir) return ctx.tweenProvider.ease(style.Name,dir.Name,alpha) end
 	local input=s.UserInputService
-	events(input,"InputBegan InputChanged InputEnded WindowFocused WindowFocusReleased TouchTapInWorld TouchTap TouchStarted TouchMoved TouchEnded GamepadConnected GamepadDisconnected LastInputTypeChanged TextBoxFocused TextBoxFocusReleased PointerAction")
+	events(input,"InputBegan InputChanged InputEnded WindowFocused WindowFocusReleased TouchTapInWorld TouchTap TouchStarted TouchMoved TouchEnded TouchLongPress TouchPan TouchPinch TouchSwipe TouchRotate GamepadConnected GamepadDisconnected LastInputTypeChanged TextBoxFocused TextBoxFocusReleased PointerAction")
 	input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,true,true,false
 	input.PreferredInput=E.PreferredInput.KeyboardAndMouse
 	input.MouseBehavior=E.MouseBehavior.Default
@@ -627,9 +678,33 @@ function Services.build(ctx)
 	input.OnScreenKeyboardSize,input.OnScreenKeyboardVisible=V2.zero,false
 	function input:GetStringForKeyCode(kc)
 		local name=kc and kc.Name or ""
+		local profile=ctx.controllerProfile or "xbox"
+		if gamepadKeys[name] and (profile=="ps5" or profile=="ps4") then return playStationStrings[name] or name end
 		return keyStrings[name] or name
 	end
-	function input:GetImageForKeyCode(_kc) return "" end
+	function input:GetImageForKeyCode(kc)
+		local name=kc and kc.Name or ""
+		local profile=ctx.controllerProfile or "xbox"
+		if not (gamepadKeys[name] and glyphProfiles[profile]) then return "" end
+		return "rbxasset://textures/ui/Controls/"..profile.."/"..name..".png"
+	end
+	-- Hidden hook read by the simulated PlayerModule ControlModule:GetMoveVector().
+	-- Priority: touch thumbstick, then Gamepad1 left stick, then WASD.
+	function input:_rbxsimMoveVector()
+		local touch=ctx.touchMoveVector
+		if touch and touch.Magnitude>0 then return touch end
+		local pad=ctx.connectedPads[1] and ctx.padState[1]
+		if pad then
+			local stick=pad.sticks.Thumbstick1
+			if stick.Magnitude>0.1 then return V.new(stick.X,0,-stick.Y) end
+		end
+		if ctx.focus then return V.zero end -- typing in a TextBox
+		local function axis(positive,negative)
+			return (if ctx.keys[tostring(E.KeyCode[positive])] then 1 else 0)-(if ctx.keys[tostring(E.KeyCode[negative])] then 1 else 0)
+		end
+		local move=V.new(axis("D","A"),0,axis("S","W"))
+		return if move.Magnitude>0 then move.Unit else V.zero
+	end
 	function input:GetMouseLocation() return ctx.mouse end
 	function input:GetMouseDelta() return V2.zero end
 	function input:GetKeysPressed()
@@ -640,11 +715,56 @@ function Services.build(ctx)
 	function input:IsKeyDown(key) return ctx.keys[tostring(key)]~=nil end
 	function input:IsMouseButtonPressed(key) return ctx.keys[tostring(key)]~=nil end
 	function input:GetFocusedTextBox() return ctx.focus end
-	function input:GetNavigationGamepads() return {} end
-	function input:GetConnectedGamepads() return if input.GamepadEnabled then {E.UserInputType.Gamepad1} else {} end
-	function input:GetGamepadState() return {} end
-	function input:GetGamepadConnected() return input.GamepadEnabled end
-	function input:IsGamepadButtonDown(_,btn) return ctx.keys[tostring(btn)]~=nil end
+	function input:GetNavigationGamepads()
+		local first=connectedList(ctx)[1]
+		return if first then {E.UserInputType["Gamepad"..first]} else {}
+	end
+	function input:GetConnectedGamepads()
+		local out={}
+		for _,n in connectedList(ctx) do table.insert(out,E.UserInputType["Gamepad"..n]) end
+		return out
+	end
+	function input:GetGamepadState(pad)
+		local n=Services.padNumber(pad)
+		if not ctx.connectedPads[n] then return {} end
+		local kind=E.UserInputType["Gamepad"..n]
+		local st=Services.padState(ctx,n)
+		local out={}
+		local function add(key,pos)
+			table.insert(out,{__rbxType="InputObject",KeyCode=E.KeyCode[key],UserInputType=kind,UserInputState=E.UserInputState.Change,
+				Position=pos,Delta=V.zero})
+		end
+		for _,stick in {"Thumbstick1","Thumbstick2"} do
+			local v=st.sticks[stick]
+			add(stick,V.new(v.X,v.Y,0))
+		end
+		for _,trigger in {"ButtonL2","ButtonR2"} do add(trigger,V.new(0,0,st.triggers[trigger])) end
+		local held={}
+		for name in st.buttons do if name~="ButtonL2" and name~="ButtonR2" then table.insert(held,name) end end
+		table.sort(held)
+		for _,name in held do
+			local obj=st.buttons[name]
+			table.insert(out,{__rbxType="InputObject",KeyCode=obj.KeyCode,UserInputType=kind,UserInputState=E.UserInputState.Begin,
+				Position=obj.Position,Delta=V.zero})
+		end
+		return out
+	end
+	function input:GetGamepadConnected(pad)
+		if pad==nil then return #connectedList(ctx)>0 end
+		return ctx.connectedPads[Services.padNumber(pad)]==true
+	end
+	function input:IsGamepadButtonDown(pad,btn)
+		local st=ctx.padState[Services.padNumber(pad)]
+		return st~=nil and btn~=nil and st.buttons[btn.Name]~=nil
+	end
+	function input:GetSupportedGamepadKeyCodes(pad)
+		if not ctx.connectedPads[Services.padNumber(pad)] then return {} end
+		local out={}
+		for name in gamepadKeys do table.insert(out,E.KeyCode[name]) end
+		table.sort(out,function(a,b) return a.Name<b.Name end)
+		return out
+	end
+	function input:GamepadSupports(pad,kc) return ctx.connectedPads[Services.padNumber(pad)]==true and kc~=nil and gamepadKeys[kc.Name]==true end
 	function input:GetLastInputType() return ctx.lastInputType or E.UserInputType.MouseMovement end
 	local cas=s.ContextActionService
 	function cas:BindActionAtPriority(name,fn,touch,priority,...)
@@ -663,7 +783,68 @@ function Services.build(ctx)
 	s.GuiService.ReducedMotionEnabled=false
 	s.GuiService:_rawSet("SelectedObject",nil,true)
 	function s.GuiService:GetGuiInset() return ctx.guiInset,V2.zero end
-	function s.GuiService:IsTenFootInterface() return ctx.inputMode=="gamepad" end
+	function s.GuiService:IsTenFootInterface()
+		if ctx.isConsole~=nil then return ctx.isConsole end
+		return ctx.inputMode=="gamepad"
+	end
+	local selectionGroups={}
+	ctx.selectionGroups=selectionGroups
+	function s.GuiService:AddSelectionParent(name,parent) selectionGroups[tostring(name)]=parent end
+	function s.GuiService:AddSelectionTuple(name,...) selectionGroups[tostring(name)]={...} end
+	function s.GuiService:RemoveSelectionGroup(name) selectionGroups[tostring(name)]=nil end
+	function s.GuiService:Select(root)
+		local target=nil
+		if root and root.__rbxType=="Instance" then
+			if Services.isGuiSelectable(root) then target=root
+			else
+				-- Lowest SelectionOrder wins; ties keep tree order.
+				local best=math.huge
+				for _,obj in root:_rawDescendants() do
+					if Services.isGuiSelectable(obj) then
+						local order=obj.SelectionOrder or 0
+						if order<best then target,best=obj,order end
+					end
+				end
+			end
+		end
+		local cur=self.SelectedObject
+		if target==cur then return end
+		if cur then cur.SelectionLost:Fire() end
+		self:_rawSet("SelectedObject",target)
+		if target then target.SelectionGained:Fire() end
+	end
+	local haptic=s.HapticService
+	ctx.hapticMotors=ctx.hapticMotors or {}
+	ctx.hapticLog=ctx.hapticLog or {}
+	local function motorName(motor) return if motor==nil then "" elseif type(motor)=="string" then motor else motor.Name end
+	function haptic:IsVibrationSupported(pad)
+		local n=Services.padNumber(pad)
+		return ctx.connectedPads[n]==true and (ctx.controllerProfile or "xbox")~="generic"
+	end
+	function haptic:IsMotorSupported(pad,motor) return self:IsVibrationSupported(pad) and hapticMotors[motorName(motor)]==true end
+	function haptic:SetMotor(pad,motor,...)
+		local n=Services.padNumber(pad)
+		local value=tonumber((...)) or 0
+		local name=motorName(motor)
+		ctx.hapticMotors[n]=ctx.hapticMotors[n] or {}
+		ctx.hapticMotors[n][name]=value
+		table.insert(ctx.hapticLog,{t=ctx.scheduler.now,pad="Gamepad"..n,motor=tostring(motor),value=value,vm=ctx.vmId,
+			supported=self:IsMotorSupported(n,motor)})
+	end
+	function haptic:GetMotor(pad,motor)
+		local motors=ctx.hapticMotors[Services.padNumber(pad)]
+		return motors and motors[motorName(motor)] or 0
+	end
+	local gamepadSvc=s.GamepadService
+	gamepadSvc.GamepadCursorEnabled=false
+	function gamepadSvc:EnableGamepadCursor(guiObject)
+		ctx.gamepadCursorTarget=guiObject
+		self.GamepadCursorEnabled=true
+	end
+	function gamepadSvc:DisableGamepadCursor()
+		ctx.gamepadCursorTarget=nil
+		self.GamepadCursorEnabled=false
+	end
 	local starterGui=s.StarterGui
 	local coreEnabled={}
 	local coreValues={}

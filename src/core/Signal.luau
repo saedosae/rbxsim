@@ -3,8 +3,11 @@ Signal.__index = Signal
 local Connection = {__type = "RBXScriptConnection"}
 Connection.__index = Connection
 
-function Signal.new(name, scheduler)
-	return setmetatable({name = name, scheduler = scheduler, connections = {}, waiters = {}}, Signal)
+-- deferred = true (or "Deferred") mirrors SignalBehavior.Deferred: listeners run on the
+-- scheduler's deferred queue instead of inside :Fire. The default stays Immediate.
+function Signal.new(name, scheduler, deferred)
+	return setmetatable({name = name, scheduler = scheduler, connections = {}, waiters = {},
+		deferred = (deferred == true or deferred == "Deferred") or nil}, Signal)
 end
 
 function Connection:Disconnect()
@@ -51,7 +54,9 @@ function Signal:Fire(...)
 		if not conn.Connected then continue end
 		local fn = conn.fn
 		if conn.once then conn:Disconnect() end
-		if self.scheduler then
+		if self.scheduler and self.deferred then
+			self.scheduler:defer(fn, ...)
+		elseif self.scheduler then
 			self.scheduler:spawn(fn, ...)
 		else
 			local ok, err = coroutine.resume(coroutine.create(fn), ...)

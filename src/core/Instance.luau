@@ -13,12 +13,14 @@ local events = {
 	GuiObject="InputBegan InputChanged InputEnded MouseEnter MouseLeave MouseMoved MouseWheelForward MouseWheelBackward SelectionGained SelectionLost TouchLongPress TouchTap TouchPan TouchPinch TouchRotate TouchSwipe",
 	GuiButton="Activated MouseButton1Click MouseButton1Down MouseButton1Up MouseButton2Click MouseButton2Down MouseButton2Up",
 	TextBox="Focused FocusLost ReturnPressedFromOnScreenKeyboard",
-	Humanoid="Died HealthChanged Running StateChanged MoveToFinished Jumping FreeFalling Seated",
+	Humanoid="Died HealthChanged Running StateChanged MoveToFinished Jumping FreeFalling Seated AnimationPlayed",
+	Animator="AnimationPlayed", AnimationController="AnimationPlayed",
 	BaseRemoteEvent="OnServerEvent OnClientEvent", BindableEvent="Event",
 	Sound="Ended Stopped Played Paused Resumed DidLoop Loaded",
 	ClickDetector="MouseClick RightMouseClick MouseHoverEnter MouseHoverLeave",
 	ProximityPrompt="Triggered TriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 	Player="CharacterAdded CharacterRemoving Chatted Idled",
+	Explosion="Hit",
 }
 local eventCache = {}
 local function hasEvent(class, key)
@@ -36,7 +38,7 @@ end
 
 local function signal(self, dict, key)
 	if not dict[key] then
-		dict[key] = Signal.new(key, self.__ctx.scheduler)
+		dict[key] = Signal.new(key, self.__ctx.scheduler, self.__ctx.signalBehavior == "Deferred")
 		if self.__destroyed then dict[key]:Destroy() end
 	end
 	return dict[key]
@@ -54,8 +56,15 @@ end
 function Instance.new(className, context)
 	nextId += 1
 	local ctx = context or {}
-	if ctx.profiler then
-		ctx.profiler.instancesCreated = (ctx.profiler.instancesCreated or 0) + 1
+	local profiler = ctx.profiler
+	if profiler then
+		profiler.instancesCreated = (profiler.instancesCreated or 0) + 1
+		local byClass = profiler.instancesByClass
+		if not byClass then
+			byClass = {}
+			profiler.instancesByClass = byClass
+		end
+		byClass[className] = (byClass[className] or 0) + 1
 	end
 	local self = setmetatable({
 		__simId=nextId, __className=className, __props=Types.defaultsFor(className),
@@ -161,9 +170,50 @@ function Methods:WaitForChild(name, timeout)
 	return coroutine.yield()
 end
 
-local function invalidate(self)
+local function invalidate(self, key)
 	local layout = self.__ctx.layoutProvider
-	if layout and layout.invalidate then layout:invalidate(self) end
+	if layout and layout.invalidate then layout:invalidate(self, key) end
+end
+
+-- Classes whose membership changes what physics and spatial queries see.
+local spatialClasses = {"BasePart", "JointInstance", "WeldConstraint", "Constraint", "BodyMover", "Attachment"}
+local spatialCache, guiCache = {}, {}
+local function isSpatial(className)
+	local hit = spatialCache[className]
+	if hit == nil then
+		hit = false
+		for _, base in spatialClasses do
+			if Types.isA(className, base) then hit = true break end
+		end
+		spatialCache[className] = hit
+	end
+	return hit
+end
+local function isGui(className)
+	local hit = guiCache[className]
+	if hit == nil then
+		hit = Types.isA(className, "GuiBase") or Types.isA(className, "UIBase")
+			or Types.isA(className, "BasePlayerGui") or className == "StarterGui"
+		guiCache[className] = hit
+	end
+	return hit
+end
+
+-- Live Highlights: a set on ctx plus a profiler counter, so audits never scan the tree.
+local function trackHighlight(self, parent)
+	local ctx = self.__ctx
+	local set = ctx.highlights
+	if not set then
+		set = {}
+		ctx.highlights = set
+	end
+	local live = parent ~= nil and not self.__destroyed
+	if (set[self] == true) == live then return end
+	set[self] = if live then true else nil
+	local profiler = ctx.profiler
+	if profiler then
+		profiler.activeHighlights = math.max(0, (profiler.activeHighlights or 0) + (if live then 1 else -1))
+	end
 end
 
 local function changed(self, key, value, old)
@@ -209,9 +259,22 @@ local function setParent(self, parent, silent)
 			node = rawget(node, "__parent")
 		end
 	end
-	invalidateParts(old)
-	invalidateParts(parent)
-	invalidate(self)
+	-- Scoped invalidation: VFX folders, values and GUI reparenting skip the spatial rebuild,
+	-- and non-GUI trees skip the layout cache flush.
+	local spatial, gui = false, isGui(self.__className)
+		or (old ~= nil and isGui(old.__className)) or (parent ~= nil and isGui(parent.__className))
+	for _, node in nodes do
+		local class = node.__className
+		if not spatial and isSpatial(class) then spatial = true end
+		if not gui and isGui(class) then gui = true end
+		if spatial and gui then break end
+	end
+	if spatial then
+		invalidateParts(old)
+		invalidateParts(parent)
+	end
+	if gui then invalidate(self, "Parent") end
+	if self.__className == "Highlight" then trackHighlight(self, parent) end
 	if silent then return end
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
@@ -320,7 +383,8 @@ function Methods:Clone()
 end
 
 local layoutGetters = {AbsolutePosition="getAbsolutePosition", AbsoluteSize="getAbsoluteSize",
-	AbsoluteRotation="getAbsoluteRotation", AbsoluteContentSize="getAbsoluteContentSize"}
+	AbsoluteRotation="getAbsoluteRotation", AbsoluteContentSize="getAbsoluteContentSize",
+	TextBounds="getTextBounds", TextFits="getTextFits"}
 
 function Methods:_rawGet(key)
 	if key == "Parent" then return rawget(self, "__parent") end
@@ -351,9 +415,41 @@ function Instance:__index(key)
 	end
 	if props[key] ~= nil then return props[key] end
 	if self.__signals[key] or hasEvent(self.ClassName, key) then return signal(self, self.__signals, key) end
-	if Types.hasProperty(self.ClassName, key) then return nil end
+	if Types.hasProperty(self.ClassName, key) then
+		local ctx = self.__ctx
+		if ctx.trackNilProps then
+			local reads = ctx.nilPropReads
+			if not reads then
+				reads = {}
+				ctx.nilPropReads = reads
+			end
+			local id = self.__className .. ":" .. tostring(key)
+			if not reads[id] then
+				reads[id] = {className=self.__className, member=key, samplePath=self:GetFullName()}
+			end
+		end
+		return nil
+	end
 	local child = Methods.FindFirstChild(self, key)
 	if child then return child end
+	local real, kind = Types.isReflectedMember(self.__className, key)
+	if real then
+		local ctx = self.__ctx
+		local gaps = ctx.simGaps
+		if not gaps then
+			gaps = {}
+			ctx.simGaps = gaps
+		end
+		local id = self.__className .. ":" .. tostring(key)
+		local gap = gaps[id]
+		if gap then
+			gap.count += 1
+		else
+			gaps[id] = {className=self.__className, member=key, kind=kind, count=1, samplePath=self:GetFullName()}
+		end
+		error(string.format('[rbxsim-gap] %s is a real Roblox %s of %s "%s" not yet implemented in rbxsim (fix rbxsim, do not patch game src)',
+			tostring(key), kind or "member", self.__className, self:GetFullName()), 2)
+	end
 	error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.ClassName, self:GetFullName()), 2)
 end
 
@@ -419,7 +515,7 @@ function Methods:_rawSet(key, value, silent)
 		rawset(self, "__userCFrame", true)
 	end
 	props[key] = value
-	if self:IsA("GuiBase") or self:IsA("UIBase") then invalidate(self) end
+	if isGui(self.__className) then invalidate(self, key) end
 	if not silent then
 		changed(self, key, value, old)
 		for _, update in updates do changed(self, table.unpack(update)) end
@@ -504,8 +600,21 @@ function Methods:GetMass()
 	local size, physical = self.Size, self.CustomPhysicalProperties
 	return size.X*size.Y*size.Z*(if physical then physical.Density else 0.7)
 end
+local function impulseRoot(part)
+	local ctx = part.__ctx
+	local physics, workspace = ctx.physicsProvider, ctx.workspace
+	if physics and physics.getAssemblyRoot and workspace and part:IsDescendantOf(workspace) then
+		return physics:getAssemblyRoot(workspace, part)
+	end
+	return part
+end
 function Methods:ApplyImpulse(v)
-	if not self.Anchored then self.AssemblyLinearVelocity += v / math.max(self:GetMass(), 1e-6) end
+	local root = impulseRoot(self)
+	if not root.Anchored then root.AssemblyLinearVelocity += v / math.max(root:GetMass(), 1e-6) end
+end
+function Methods:ApplyAngularImpulse(v)
+	local root = impulseRoot(self)
+	if not root.Anchored then root.AssemblyAngularVelocity += v / math.max(root:GetMass(), 0.1) end
 end
 function Methods:SetNetworkOwner(player) self.__owner = player end
 function Methods:GetNetworkOwner() return self.__owner end
@@ -533,25 +642,401 @@ function Methods:ChangeState(state)
 	self.__state = state
 	if old ~= state then fire(self.__signals, "StateChanged", old, state) end
 end
-function Methods:LoadAnimation(animation)
-	local scheduler = self.__ctx.scheduler
-	local track = {Animation=animation, Length=0.5, IsPlaying=false, Speed=1, Looped=false,
-		Stopped=Signal.new("Stopped",scheduler), Ended=Signal.new("Ended",scheduler),
-		DidLoop=Signal.new("DidLoop",scheduler)}
-	local markers = {}
-	function track:Play(_, _, speed) self.IsPlaying, self.Speed = true, speed or 1 end
-	function track:Stop()
-		if not self.IsPlaying then return end
-		self.IsPlaying = false
-		self.Stopped:Fire()
+-- AnimationTrack ------------------------------------------------------------
+-- Tracks sample a KeyframeSequence (the Animation itself, a descendant of it, or
+-- ctx.animationRegistry[AnimationId]). Playing tracks sit in the ordered array
+-- ctx.activeAnimTracks; Instance.stepAnimations(ctx, dt) (or track:_step(dt)
+-- then track:_applyToRig()) advances them and writes Motor6D.Transform.
+local Track = {__type = "AnimationTrack"}
+Track.__index = Track
+
+local priorityRank = {Core=-1, Idle=0, Movement=1, Action=2, Action2=3, Action3=4, Action4=5}
+local function rankOf(priority)
+	local name = if priority ~= nil then priority.Name else "Core"
+	return priorityRank[name] or 0
+end
+
+local function enumName(value, fallback)
+	if value == nil then return fallback end
+	local ok, name = pcall(function() return value.Name end)
+	return if ok and type(name) == "string" then name else tostring(value)
+end
+
+local function bounce(t)
+	if t < 1/2.75 then return 7.5625*t*t
+	elseif t < 2/2.75 then t -= 1.5/2.75 return 7.5625*t*t + 0.75
+	elseif t < 2.5/2.75 then t -= 2.25/2.75 return 7.5625*t*t + 0.9375 end
+	t -= 2.625/2.75
+	return 7.5625*t*t + 0.984375
+end
+local easeIn = {
+	Linear = function(t) return t end,
+	Constant = function(_) return 0 end,
+	Cubic = function(t) return t*t*t end,
+	CubicV2 = function(t) return t*t*t end,
+	Elastic = function(t)
+		if t == 0 or t == 1 then return t end
+		return -(2^(10*(t-1))) * math.sin((t - 1.075) * (2*math.pi) / 0.3)
+	end,
+	Bounce = function(t) return 1 - bounce(1 - t) end,
+}
+local function ease(style, direction, t)
+	local name = enumName(style, "Linear")
+	if name == "Linear" or name == "Constant" then return easeIn[name](t) end
+	local fn = easeIn[name] or easeIn.Linear
+	local dir = enumName(direction, "In")
+	if dir == "Out" then return 1 - fn(1 - t) end
+	if dir == "InOut" then
+		return if t < 0.5 then fn(t*2)/2 else 1 - fn((1 - t)*2)/2
+	end
+	return fn(t)
+end
+
+local function isInstance(value)
+	return type(value) == "table" and rawget(value, "__rbxType") == "Instance"
+end
+
+local function findSequence(ctx, animation)
+	if not isInstance(animation) then return nil end
+	if animation:IsA("KeyframeSequence") then return animation end
+	local child = animation:FindFirstChildWhichIsA("KeyframeSequence", true)
+	if child then return child end
+	local registry = ctx.animationRegistry
+	local id = animation.__props.AnimationId
+	if registry and id and registry[id] then return registry[id] end
+	return nil
+end
+
+-- Flatten a KeyframeSequence into sorted keyframes, markers and per-part pose curves.
+local function compile(sequence)
+	local frames, curves, markers = {}, {}, {}
+	for _, kf in sequence.__children do
+		if kf:IsA("Keyframe") then table.insert(frames, kf) end
+	end
+	table.sort(frames, function(a, b) return (a.__props.Time or 0) < (b.__props.Time or 0) end)
+	local out = {}
+	for _, kf in frames do
+		local time = kf.__props.Time or 0
+		table.insert(out, {time=time, name=kf.__props.Name})
+		for _, node in collect(kf, {}) do
+			if node:IsA("Pose") then
+				local props = node.__props
+				local curve = curves[props.Name]
+				if not curve then
+					curve = {}
+					curves[props.Name] = curve
+				end
+				table.insert(curve, {time=time, cframe=props.CFrame or CF.identity, weight=props.Weight or 1,
+					style=props.EasingStyle, direction=props.EasingDirection})
+			elseif node:IsA("KeyframeMarker") then
+				table.insert(markers, {time=time, name=node.__props.Name, value=node.__props.Value})
+			end
+		end
+	end
+	local length = if #out > 0 then out[#out].time else nil
+	return {keyframes=out, curves=curves, markers=markers, length=length}
+end
+
+local function sampleCurve(curve, t)
+	local n = #curve
+	if n == 0 then return nil end
+	if t <= curve[1].time then return curve[1].cframe end
+	if t >= curve[n].time then return curve[n].cframe end
+	for i = 1, n - 1 do
+		local a, b = curve[i], curve[i + 1]
+		if t >= a.time and t < b.time then
+			local span = b.time - a.time
+			local alpha = if span > 0 then (t - a.time) / span else 1
+			return a.cframe:Lerp(b.cframe, ease(a.style, a.direction, alpha))
+		end
+	end
+	return curve[n].cframe
+end
+
+local function activeList(ctx)
+	local list = ctx.activeAnimTracks
+	if not list then
+		list = {}
+		ctx.activeAnimTracks = list
+	end
+	return list
+end
+local function register(track)
+	local list = activeList(track._ctx)
+	if not table.find(list, track) then table.insert(list, track) end
+end
+local function unregister(track)
+	local list = track._ctx.activeAnimTracks
+	local i = list and table.find(list, track)
+	if i then table.remove(list, i) end
+end
+
+function Track:GetMarkerReachedSignal(name)
+	local sig = self._markers[name]
+	if not sig then
+		sig = Signal.new(name, self._scheduler, self._deferred)
+		self._markers[name] = sig
+	end
+	return sig
+end
+
+function Track:GetTimeOfKeyframe(name)
+	for _, kf in self._clip and self._clip.keyframes or {} do
+		if kf.name == name then return kf.time end
+	end
+	error(string.format('Keyframe "%s" not found in AnimationTrack "%s"', tostring(name), tostring(self.Name)), 2)
+end
+
+function Track:Play(fadeTime, weight, speed)
+	fadeTime = fadeTime or 0.1
+	if not self.IsPlaying then
+		if self.TimePosition >= self.Length then self.TimePosition = 0 end
+		self._fromStart = self.TimePosition == 0
+	end
+	self.IsPlaying = true
+	self.Speed = speed or 1
+	self.WeightTarget = weight or 1
+	self._fadeTime = fadeTime
+	if fadeTime <= 0 then self.WeightCurrent = self.WeightTarget end
+	self._stopping = nil
+	register(self)
+	local owner = self._owner
+	if owner and not owner.__destroyed then fire(owner.__signals, "AnimationPlayed", self) end
+end
+
+function Track:Stop(fadeTime)
+	if not self.IsPlaying then return end
+	fadeTime = fadeTime or 0.1
+	self.IsPlaying = false
+	self.WeightTarget = 0
+	self._fadeTime = fadeTime
+	self.Stopped:Fire()
+	local generation = (self._stopGen or 0) + 1
+	self._stopGen = generation
+	local function ended()
+		if self.IsPlaying or self._stopGen ~= generation then return end
+		self.WeightCurrent = 0
+		self._stopping = nil
+		unregister(self)
+		self._currentPoses = {}
+		self:_applyToRig()
 		self.Ended:Fire()
 	end
-	function track:AdjustSpeed(speed) self.Speed = speed or 1 end
-	function track:GetMarkerReachedSignal(name)
-		if not markers[name] then markers[name] = Signal.new(name,scheduler) end
-		return markers[name]
+	if fadeTime <= 0 or not self._scheduler then
+		ended()
+	else
+		-- Fade out through _step; the timer guarantees Ended even if nothing steps tracks.
+		self._stopping = true
+		self._scheduler:delay(fadeTime, ended)
 	end
+end
+
+function Track:AdjustSpeed(speed) self.Speed = speed or 1 end
+function Track:AdjustWeight(weight, fadeTime)
+	self.WeightTarget = weight or 1
+	self._fadeTime = fadeTime or 0.1
+	if self._fadeTime <= 0 then self.WeightCurrent = self.WeightTarget end
+end
+
+function Track:_fireBetween(from, to, inclusiveStart)
+	local clip = self._clip
+	if not clip then return end
+	local function crossed(time)
+		return (time > from or (inclusiveStart and time == from)) and time <= to
+	end
+	for _, kf in clip.keyframes do
+		if crossed(kf.time) and kf.name ~= "Keyframe" then self.KeyframeReached:Fire(kf.name) end
+	end
+	for _, marker in clip.markers do
+		if crossed(marker.time) then
+			local sig = self._markers[marker.name]
+			if sig then sig:Fire(marker.value) end
+		end
+	end
+end
+
+function Track:_step(dt)
+	-- Weight fades run while playing and while a Stop fade-out is pending.
+	if self.WeightCurrent ~= self.WeightTarget then
+		local fade = self._fadeTime or 0
+		if fade <= 0 then
+			self.WeightCurrent = self.WeightTarget
+		else
+			local delta = dt / fade
+			if self.WeightCurrent < self.WeightTarget then
+				self.WeightCurrent = math.min(self.WeightTarget, self.WeightCurrent + delta)
+			else
+				self.WeightCurrent = math.max(self.WeightTarget, self.WeightCurrent - delta)
+			end
+		end
+	end
+	if not self.IsPlaying then return end
+	local length, prev = self.Length, self.TimePosition
+	local now = prev + dt * (self.Speed or 1)
+	local fromStart = self._fromStart
+	self._fromStart = nil
+	if length > 0 and now >= length then
+		if self.Looped then
+			-- Bound callback work for extreme speeds, but retain the exact remainder.
+			local cycles = math.min(100, math.floor(now / length))
+			now %= length
+			for _ = 1, cycles do
+				self:_fireBetween(prev, length, fromStart)
+				self.TimePosition = 0
+				self.DidLoop:Fire()
+				if not self.IsPlaying then return end
+				prev, fromStart = 0, true
+			end
+			self.TimePosition = now
+			self:_fireBetween(0, now, true)
+		else
+			self:_fireBetween(prev, length, fromStart)
+			self.TimePosition = length
+			self:_samplePoses()
+			self:Stop(self._fadeTime)
+			return
+		end
+	elseif now < 0 then
+		if self.Looped and length > 0 then
+			now = now % length
+			self.DidLoop:Fire()
+		else
+			self.TimePosition = 0
+			self:_samplePoses()
+			self:Stop(self._fadeTime)
+			return
+		end
+	else
+		self:_fireBetween(prev, now, fromStart)
+	end
+	self.TimePosition = now
+	self:_samplePoses()
+end
+
+function Track:_samplePoses()
+	local poses = {}
+	local clip = self._clip
+	if clip then
+		for partName, curve in clip.curves do
+			poses[partName] = sampleCurve(curve, self.TimePosition)
+		end
+	end
+	self._currentPoses = poses
+end
+
+-- Blend every active track on a rig: the highest priority with weight wins per joint,
+-- same-priority tracks mix by weight. Written silently: Transform never replicates.
+local function applyRig(ctx, rig)
+	if not rig then return end
+	ctx._animatedMotors = ctx._animatedMotors or {}
+	local previous = ctx._animatedMotors[rig] or {}
+	if rig.__destroyed then
+		ctx._animatedMotors[rig] = nil
+		return
+	end
+	local joints = {}
+	for _, node in collect(rig, {}) do
+		if node.__className == "Motor6D" then
+			local part1 = node.__props.Part1
+			if part1 then joints[part1.__props.Name] = node end
+		end
+	end
+	local best = {}
+	for _, track in ctx.activeAnimTracks or {} do
+		if track._rig == rig and track.WeightCurrent > 0 then
+			local rank = rankOf(track.Priority)
+			for partName, cf in track._currentPoses do
+				if joints[partName] then
+					local entry = best[partName]
+					if not entry or rank > entry.rank then
+						best[partName] = {rank=rank, cf=cf, weight=track.WeightCurrent}
+					elseif rank == entry.rank then
+						local total = entry.weight + track.WeightCurrent
+						entry.cf = entry.cf:Lerp(cf, track.WeightCurrent / total)
+						entry.weight = total
+					end
+				end
+			end
+		end
+	end
+	local driven = {}
+	for partName, entry in best do
+		local joint = joints[partName]
+		driven[joint] = true
+		Methods._rawSet(joint, "Transform", CF.identity:Lerp(entry.cf, math.min(1, entry.weight)), true)
+	end
+	for joint in previous do
+		if not driven[joint] and not joint.__destroyed then
+			Methods._rawSet(joint, "Transform", CF.identity, true)
+			ctx._animDirty = true
+		end
+	end
+	ctx._animatedMotors[rig] = if next(driven) then driven else nil
+end
+
+function Track:_applyToRig() applyRig(self._ctx, self._rig) end
+
+function Track:Destroy()
+	self:Stop(0)
+	for _, sig in {self.Stopped, self.Ended, self.DidLoop, self.KeyframeReached} do sig:Destroy() end
+	for _, sig in self._markers do sig:Destroy() end
+end
+
+-- Step every active track in a deterministic order, then pose each rig once.
+function Instance.stepAnimations(ctx, dt)
+	local list = ctx.activeAnimTracks
+	if (not list or #list == 0) and (not ctx._animatedMotors or not next(ctx._animatedMotors)) then return end
+	local rigs, order = {}, {}
+	for _, track in table.clone(list or {}) do
+		track:_step(dt)
+		local rig = track._rig
+		if rig and not rigs[rig] then
+			rigs[rig] = true
+			table.insert(order, rig)
+		end
+	end
+	for rig in ctx._animatedMotors or {} do
+		if not rigs[rig] then table.insert(order, rig) end
+	end
+	for _, rig in order do applyRig(ctx, rig) end
+end
+
+function Methods:LoadAnimation(animation)
+	local ctx = self.__ctx
+	local scheduler = ctx.scheduler
+	local deferred = ctx.signalBehavior == "Deferred"
+	local sequence = findSequence(ctx, animation)
+	local clip = if sequence then compile(sequence) else nil
+	local rig = if self:IsA("Model") then self else self:FindFirstAncestorWhichIsA("Model")
+	local priority = if sequence then sequence.__props.Priority else nil
+	local function sig(name) return Signal.new(name, scheduler, deferred) end
+	local track = setmetatable({
+		Animation = animation,
+		Name = if isInstance(animation) then animation.__props.Name else "AnimationTrack",
+		IsPlaying = false,
+		Looped = if sequence then sequence.__props.Loop == true else false,
+		Priority = priority or E.AnimationPriority.Core,
+		Speed = 1, WeightCurrent = 0, WeightTarget = 1, TimePosition = 0,
+		Length = if clip and clip.length and clip.length > 0 then clip.length else 1.0,
+		Stopped = sig("Stopped"), Ended = sig("Ended"), DidLoop = sig("DidLoop"),
+		KeyframeReached = sig("KeyframeReached"),
+		_markers = {}, _clip = clip, _rig = rig, _owner = self, _ctx = ctx,
+		_scheduler = scheduler, _deferred = deferred, _currentPoses = {},
+	}, Track)
+	local owned = rawget(self, "__animTracks")
+	if not owned then
+		owned = {}
+		rawset(self, "__animTracks", owned)
+	end
+	table.insert(owned, track)
 	return track
+end
+function Methods:GetPlayingAnimationTracks()
+	local out = {}
+	for _, track in rawget(self, "__animTracks") or {} do
+		if track.IsPlaying then table.insert(out, track) end
+	end
+	return out
 end
 
 function Methods:Fire(...) self.Event:Fire(...) end
@@ -584,8 +1069,21 @@ function Methods:Emit(count)
 	local amount = count or 1
 	self.__emitted = (self.__emitted or 0) + amount
 	mutate(self, "emit", amount)
+	local engine = self.__ctx.particleEngine
+	if engine and engine.emit then engine:emit(self, count or 16) end
 end
-function Methods:Clear() self.__emitted = 0 end
+function Methods:Clear()
+	self.__emitted = 0
+	local engine = self.__ctx.particleEngine
+	if engine and engine.clear then engine:clear(self) end
+end
+function Methods:GetGuiObjectsAtPosition(x, y)
+	local layout = self.__ctx.layoutProvider
+	if self:IsA("BasePlayerGui") and layout and layout.getGuiObjectsAtPosition then
+		return layout:getGuiObjectsAtPosition(self, x, y, self.__ctx.viewport, self.__ctx.guiInset) or {}
+	end
+	return {}
+end
 
 local function focalLength(self)
 	return self.ViewportSize.Y * 0.5 / math.tan(math.rad(self.FieldOfView) * 0.5)
@@ -623,11 +1121,15 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	if type(partList) ~= "table" or type(cframeList) ~= "table" then return end
 	local count = math.min(#partList, #cframeList)
 	local quiet = eventMode and tostring(eventMode):find("FireCFrameChanged") ~= nil
+	-- A CFrame write never touches __queryParts (membership only), so no per-part rebuild.
 	for i = 1, count do
 		local part, cf = partList[i], cframeList[i]
-		if part and cf and Methods._rawSet then
-			Methods._rawSet(part, "CFrame", cf, quiet)
-		end
+		if part and cf then Methods._rawSet(part, "CFrame", cf, quiet) end
+	end
+	local p = self.__ctx and self.__ctx.profiler
+	if p then
+		p.bulkMoveCalls = (p.bulkMoveCalls or 0) + 1
+		p.bulkMoveParts = (p.bulkMoveParts or 0) + count
 	end
 end
 

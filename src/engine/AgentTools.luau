@@ -41,8 +41,9 @@ local clientCommands = {
 	key = "pressKey",
 	keyDown = "keyDown",
 	keyUp = "keyUp",
-	gamepad = "pressGamepad",
 	mode = "setInputMode",
+	device = "setDevicePreset",
+	controller = "setControllerProfile",
 	prompt = "triggerPrompt",
 }
 
@@ -104,6 +105,48 @@ local function auditUI(sim, clientIdx, viewport)
 	return { total = #issues, resolution = resolution, issues = Json.array(issues) }
 end
 
+-- Audit with touch/console rules for the client's current device, or for a preset (restored after).
+local function auditDevice(sim, clientIdx, preset)
+	local issues, state = sim:auditDevice(clientIdx, if preset == "" then nil else preset)
+	local resolution = Fingerprint.resolution(state.viewport)
+	local label = Fingerprint.presetLabel(state.devicePreset or state.mode or "device", resolution)
+	Fingerprint.tagAuditIssues(label, issues)
+	return {
+		total = #issues,
+		device = state.devicePreset,
+		mode = state.mode,
+		controller = state.controllerProfile,
+		console = state.tenFoot,
+		resolution = resolution,
+		issues = Json.array(issues),
+	}
+end
+
+local function numbers(arg, count, what)
+	local out = {}
+	for _, part in string.split(arg, ",") do
+		local n = tonumber(trim(part))
+		assert(n and math.abs(n) < math.huge, "Expected " .. what)
+		table.insert(out, n)
+	end
+	assert(#out == count, "Expected " .. what)
+	return table.unpack(out)
+end
+
+local function padNumber(value)
+	if value == nil then return 1 end
+	local n = tonumber(value)
+	assert(n and n % 1 == 0 and n >= 1 and n <= 8, "Expected integer pad number 1-8")
+	return n
+end
+
+local function durationValue(value)
+	if value == nil then return nil end
+	local n = tonumber(value)
+	assert(n and n >= 0 and n < math.huge, "Expected non-negative duration")
+	return n
+end
+
 local function cameraVector(arg)
 	local x, y, z = arg:match("^([^,]+),([^,]+),([^,]+)$")
 	x, y, z = tonumber(x), tonumber(y), tonumber(z)
@@ -142,10 +185,12 @@ local function runAction(sim, token, opts)
 	command, arg = trim(command or token), trim(arg or "")
 	local fps = opts.fps or 30
 	if command == "wait" then
-		sim:advance(tonumber(arg) or 0, fps)
+		sim:advance(durationValue(arg), fps)
 		return
 	elseif command == "step" then
-		sim:stepFrames(math.max(0, math.floor(tonumber(arg) or 1)), fps)
+		local count = if arg == "" then 1 else tonumber(arg)
+		assert(count and count >= 0 and count % 1 == 0, "Expected non-negative integer step count")
+		sim:stepFrames(count, fps)
 		return
 	elseif command == "addPlayer" then
 		return sim:addPlayer(if arg == "" then nil else arg).Name
@@ -164,6 +209,20 @@ local function runAction(sim, token, opts)
 			error("Capture failed: " .. tostring(result.stderr or arg), 0)
 		end
 		return result
+	elseif command == "auditMap" or command == "auditVfx" then
+		assert(arg == "", command .. " takes no arguments")
+		return if command == "auditMap" then sim:auditMap() else sim:auditVfx()
+	elseif command == "auditAnim" then
+		local fields = string.split(arg, ":")
+		local path = trim(fields[1]):gsub("/", "."):gsub("^game%.", ""):gsub("^[Ww]orkspace%.", "")
+		local frames = if fields[2] then tonumber(fields[2]) else 30
+		assert(path ~= "" and #fields <= 2 and frames and frames > 0 and frames % 1 == 0, "Expected auditAnim:<rigPath>[:positive integer frames]")
+		local rig = sim.server.workspace
+		for _, name in string.split(path, ".") do
+			rig = assert(rig:FindFirstChild(name), "Rig not found: " .. path)
+		end
+		assert(rig:IsA("Model"), "Expected a rig Model: " .. path)
+		return sim:auditAnimation(rig, { frames = frames })
 	elseif command == "camera" then
 		return setCamera(sim, arg, opts.view)
 	end
@@ -180,6 +239,58 @@ local function runAction(sim, token, opts)
 			assert(result, "Could not click " .. arg)
 		end
 		return result
+	elseif command == "gamepad" then
+		assert(client, "Client not found")
+		local fields = string.split(arg, ":")
+		assert(#fields <= 3 and trim(fields[1]) ~= "", "Expected gamepad:<Button>[:hold[:padNum]]")
+		local hold, pad = durationValue(fields[2]), padNumber(fields[3])
+		local down = client:pressGamepad(trim(fields[1]), hold, pad)
+		assert(down, "Gamepad " .. pad .. " is disconnected")
+		return down.KeyCode.Name
+	elseif command == "stick" or command == "trigger" then
+		assert(client, "Client not found")
+		local fields = string.split(arg, ":")
+		assert(#fields >= 2 and #fields <= 3, "Expected " .. command .. ":side:values[:padNum]")
+		local side, values, pad = trim(fields[1]):upper(), fields[2], padNumber(fields[3])
+		if command == "stick" then
+			assert(side == "L" or side == "R", "Expected stick side L or R")
+			local x, y = numbers(values, 2, "stick values x,y")
+			local moved = client:setGamepadStick(side, x, y, pad)
+			assert(moved, "Gamepad " .. pad .. " is disconnected")
+			return { keyCode = moved.KeyCode.Name, x = moved.Position.X, y = moved.Position.Y }
+		end
+		assert(side == "L2" or side == "R2", "Expected trigger side L2 or R2")
+		local z = numbers(values, 1, "trigger value z")
+		local pulled = client:setGamepadTrigger(side, z, pad)
+		assert(pulled, "Gamepad " .. pad .. " is disconnected")
+		return { keyCode = pulled.KeyCode.Name, z = pulled.Position.Z }
+	elseif command == "padConnect" or command == "padDisconnect" then
+		assert(client, "Client not found")
+		local pad = padNumber(if arg == "" then nil else arg)
+		return if command == "padConnect" then client:connectGamepad(pad) else client:disconnectGamepad(pad)
+	elseif command == "touchDrag" or command == "touchPinch" or command == "touchHold" then
+		assert(client, "Client not found")
+		local fields = string.split(arg, ":")
+		assert(#fields <= 2, "Expected coordinates[:duration]")
+		local head, duration = fields[1], durationValue(fields[2])
+		if command == "touchDrag" then
+			local x1, y1, x2, y2 = numbers(head, 4, "touchDrag:x1,y1,x2,y2[:dur]")
+			client:touchDrag(x1, y1, x2, y2, duration)
+		elseif command == "touchPinch" then
+			local cx, cy, s1, s2 = numbers(head, 4, "touchPinch:cx,cy,s1,s2[:dur]")
+			client:touchPinch(cx, cy, s1, s2, duration)
+		else
+			local x, y = numbers(head, 2, "touchHold:x,y[:dur]")
+			client:touchHold(x, y, duration)
+		end
+		return command
+	elseif command == "touchMove" then
+		assert(client, "Client not found")
+		local x, z = numbers(arg, 2, "touchMove:x,z")
+		return client:setTouchMoveVector(x, z)
+	elseif command == "auditDevice" then
+		assert(client, "Client not found")
+		return auditDevice(sim, opts.clientIdx or 1, arg)
 	elseif command == "click" or command == "tap" then
 		assert(client, "Client not found")
 		local x, y = arg:match("^([^,]+),([^,]+)$")
@@ -783,13 +894,13 @@ end
 local defaultResolutions = { { w = 1280, h = 720 }, { w = 800, h = 450 }, { w = 667, h = 375 } }
 
 -- Fingerprint -> issue across every resolution. Keys carry no pixels, so 1px drift is not a change.
-local function auditIssues(sim, resolutions)
+local function auditIssues(sim, resolutions, audits)
 	local issues = {}
-	if not sim.clients[1] then return issues end
-	for _, size in resolutions do
-		local label = size.label or string.format("%dx%d", size.w, size.h)
-		local found = sim:auditUI(1, { viewport = Vector2.new(size.w, size.h) })
-		Fingerprint.tagAuditIssues(label, found)
+	if not audits and not sim.clients[1] then return issues end
+	for _, size in audits or resolutions do
+		local label = size.resolution or size.label or string.format("%dx%d", size.w, size.h)
+		local found = size.issues or sim:auditUI(1, { viewport = Vector2.new(size.w, size.h) })
+		if not audits then Fingerprint.tagAuditIssues(label, found) end
 		for _, issue in found do
 			issues[issue.fingerprint] = {
 				fingerprint = issue.fingerprint, resolution = label, kind = issue.kind, path = issue.path,
@@ -831,7 +942,8 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 		resolutions = parsed
 	end
 	-- Audit first: callbacks that throw while the viewport resizes must land in the error diff.
-	local beforeAudit, afterAudit = auditIssues(baselineSim, resolutions), auditIssues(patchedSim, resolutions)
+	local beforeAudit = auditIssues(baselineSim, resolutions, opts and opts.baseAudits)
+	local afterAudit = auditIssues(patchedSim, resolutions, opts and opts.patchedAudits)
 	local beforeErrors = indexed(baselineSim:getErrors(), errorMessage)
 	local afterErrors = indexed(patchedSim:getErrors(), errorMessage)
 	local errors = { added = missing(afterErrors, beforeErrors), fixed = missing(beforeErrors, afterErrors) }
@@ -1011,19 +1123,39 @@ function AgentTools.fuzz(sim, opts)
 
 	local function errorList() return sim.errors or sim:getErrors() end
 	local cursor = #errorList()
-	local startupCount = cursor
-	local startupErrors = Json.array()
-	for i = math.max(1, cursor - LOG_CAP + 1), cursor do
-		table.insert(startupErrors, errorMessage(errorList()[i]))
+	local startupCount, startupErrors = 0, Json.array()
+	local gapMessages = {}
+	local function isGap(message)
+		local gap = message:match("(%[rbxsim%-gap%][^\n]*)")
+		if not gap then return false end
+		gapMessages[gap] = (gapMessages[gap] or 0) + 1
+		return true
+	end
+	for _, event in errorList() do
+		local message = errorMessage(event)
+		if not isGap(message) then
+			startupCount += 1
+			if #startupErrors == LOG_CAP then table.remove(startupErrors, 1) end
+			table.insert(startupErrors, message)
+		end
 	end
 
-	local function record(kind, target, payload, repro, message)
-		local entry = { step = actionsRun, kind = kind, target = target, payload = payload, repro = repro, error = message, message = message }
+	local function record(kind, target, payload, repro, message, event)
+		if isGap(message) then return end
+		local vm = if event then event.vm else "simulation"
+		local scriptName = if event then event.script else "step"
+		-- A handler can interpolate the entire payload into its error text. Group by
+		-- source location when available, preserving every raw message in allCrashes.
+		local line = message:match("^[^\n]+") or message
+		local signature = line:match("^(.-:%d+):") or line:gsub("0x%x+", "0x?")
+		local entry = { step = actionsRun, kind = kind, target = target, payload = payload, repro = repro,
+			error = message, message = message, vm = vm, script = scriptName, signature = signature }
 		table.insert(allCrashes, entry)
-		local key = kind .. "|" .. target
+		local key = table.concat({kind, target, vm or "?", scriptName or "?", signature}, "|")
 		local group = groups[key]
 		if not group then
 			group = {
+				vm = vm, script = scriptName, signature = signature,
 				kind = kind, target = target, errorCount = 0, payloads = Json.array(), step = actionsRun,
 				firstError = message, message = message, error = message, repro = repro, payload = payload,
 			}
@@ -1039,17 +1171,27 @@ function AgentTools.fuzz(sim, opts)
 
 	local function collect(kind, target, payload, repro)
 		local errors = errorList()
-		local found = #errors > cursor
-		for i = cursor + 1, #errors do record(kind, target, payload, repro, errorMessage(errors[i])) end
+		local found = {}
+		for i = cursor + 1, #errors do
+			local message = errorMessage(errors[i])
+			found[message] = true
+			record(kind, target, payload, repro, message, errors[i])
+		end
 		cursor = #errors
 		return found
+	end
+
+	local function settle(count, target, payload, repro)
+		local ok, err = pcall(sim.stepFrames, sim, count, fps)
+		if not ok then record("step", target, payload, repro, tostring(err)) end
 	end
 
 	local function run(kind, target, payload, repro, action)
 		actionsRun += 1
 		local ok, err = pcall(action)
-		pcall(sim.stepFrames, sim, settleFrames, fps)
-		if not collect(kind, target, payload, repro) and not ok then
+		settle(settleFrames, target, payload, repro)
+		local found = collect(kind, target, payload, repro)
+		if not ok and not found[tostring(err)] then
 			record(kind, target, payload, repro, tostring(err))
 		end
 	end
@@ -1167,10 +1309,17 @@ function AgentTools.fuzz(sim, opts)
 	end
 
 	-- Final drain: errors from delayed callbacks (task.delay, latency) still get reported.
-	pcall(sim.stepFrames, sim, settleFrames + 5, fps)
+	settle(settleFrames + 5, "post-fuzz", nil, nil)
 	collect("drain", "post-fuzz", nil, nil)
+	local gaps = Json.array(if sim.getSimGaps then sim:getSimGaps() else {})
+	if #gaps == 0 then
+		for message, count in gapMessages do table.insert(gaps, {message = message, count = count}) end
+		table.sort(gaps, function(a, b) return a.message < b.message end)
+	end
 
 	return {
+		simGaps = gaps, incompleteCoverage = #gaps > 0,
+		warning = if #gaps > 0 then "SIM GAPS: incomplete fuzz coverage" else nil,
 		ok = #allCrashes == 0, seed = seed, steps = steps, actionsRun = actionsRun, buttonsClicked = buttonsClicked,
 		remotesFuzzed = remotesFuzzed, remotesTested = #remotes, playerChurnErrors = playerChurnErrors,
 		didNothing = remotesFuzzed == 0 and buttonsClicked == 0,

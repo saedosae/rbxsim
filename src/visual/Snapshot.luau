@@ -15,6 +15,7 @@
 local serde = require("@lune/serde")
 local roblox = require("@lune/roblox")
 local Datatypes = require("../core/Datatypes")
+local Json = require("../core/Json")
 local Types = require("../core/Types")
 local GuiLayout = require("../engine/GuiLayout")
 
@@ -33,7 +34,6 @@ local wedgeClassCache: { [string]: boolean } = {}
 local cornerWedgeClassCache: { [string]: boolean } = {}
 local partClassCache: { [string]: boolean } = {}
 local modelClassCache: { [string]: boolean } = {}
-local textGuiClassCache: { [string]: boolean } = {}
 local guiObjectClassCache: { [string]: boolean } = {}
 local surfaceGuiClassCache: { [string]: boolean } = {}
 local surfaceLayout = GuiLayout.new() -- buildSurfaceDrawList is stateless
@@ -264,6 +264,72 @@ end
 -- Logs
 ---------------------------------------------------------------------------
 
+local function jsonString(v: any): string
+	local ok, text = pcall(tostring, v)
+	if not ok then
+		return "<" .. type(v) .. ">"
+	end
+	-- Lune's JSON encoder rejects byte strings that aren't valid UTF-8.
+	return if utf8.len(text) then text else "<non-UTF-8 string>"
+end
+
+local function jsonValue(v: any, level: number?): any
+	level = level or 0
+	local t = if type(v) == "table" and getmetatable(v) == nil then "table" else Datatypes.typeof(v)
+	if v == nil or t == "boolean" then
+		return v
+	elseif t == "string" then
+		return if utf8.len(v) then v else "<non-UTF-8 string>"
+	elseif t == "number" then
+		if v ~= v then
+			return "nan"
+		elseif v == math.huge then
+			return "inf"
+		elseif v == -math.huge then
+			return "-inf"
+		end
+		return v
+	elseif t == "Vector3" then
+		return { x = v.X, y = v.Y, z = v.Z }
+	elseif t == "Vector2" then
+		return { x = v.X, y = v.Y }
+	elseif t == "Color3" then
+		return { r = v.R, g = v.G, b = v.B }
+	elseif t == "UDim2" then
+		return { v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset }
+	elseif t == "UDim" then
+		return { v.Scale, v.Offset }
+	elseif t == "CFrame" then
+		local p = v.Position
+		return { pos = { p.X, p.Y, p.Z }, look = arr3(v.LookVector) }
+	elseif t == "Instance" then
+		return jsonString("<" .. v.ClassName .. "> " .. fullPath(v))
+	elseif t == "table" then
+		if level >= 4 or getmetatable(v) then
+			return jsonString(v)
+		end
+		if #v > 0 then
+			local list = {}
+			for i = 1, math.min(#v, 64) do
+				list[i] = jsonValue(v[i], level + 1)
+			end
+			return list
+		end
+		local out = {}
+		local count = 0
+		for k, val in v do
+			count += 1
+			if count > 32 then
+				break
+			end
+			out[jsonString(k)] = jsonValue(val, level + 1)
+		end
+		return out
+	end
+	return jsonString(v)
+end
+Snapshot.jsonValue = jsonValue
+
 local function listOf(sim: any, method: string, key: string): { any }
 	local value = callMethod(sim, method)
 	if type(value) ~= "table" then
@@ -275,10 +341,10 @@ local function listOf(sim: any, method: string, key: string): { any }
 	return value
 end
 
-local function lastN(list: { any }, n: number): { any }
+local function recentJsonValues(list: { any }): { any }
 	local out = {}
-	for i = math.max(1, #list - n + 1), #list do
-		table.insert(out, list[i])
+	for i = math.max(1, #list - RECENT + 1), #list do
+		table.insert(out, jsonValue(list[i]))
 	end
 	return out
 end
@@ -311,7 +377,7 @@ function Snapshot.diagnostics(sim: any): any
 		waiting = {}
 	end
 	local safeWaiting = {}
-	for _, w in lastN(waiting, RECENT) do
+	for _, w in recentJsonValues(waiting) do
 		if type(w) == "table" then
 			table.insert(safeWaiting, {
 				parent = tostring(w.parent or ""),
@@ -325,10 +391,10 @@ function Snapshot.diagnostics(sim: any): any
 		end
 	end
 	return {
-		errors = lastN(errors, RECENT),
-		warns = lastN(warns, RECENT),
-		prints = lastN(prints, RECENT),
-		remotes = lastN(listOf(sim, "getRemoteTraffic", "remoteLog"), RECENT),
+		errors = recentJsonValues(errors),
+		warns = recentJsonValues(warns),
+		prints = recentJsonValues(prints),
+		remotes = recentJsonValues(listOf(sim, "getRemoteTraffic", "remoteLog")),
 		waiting = safeWaiting,
 	}
 end
@@ -405,6 +471,7 @@ local function lightingInfo(vm: any): any
 		clockTime = num(lp("ClockTime", 14), 14),
 		brightness = num(lp("Brightness", 2), 2),
 		ambient = color3(lp("Ambient", nil), { 0.27, 0.27, 0.27 }),
+		outdoorAmbient = color3(lp("OutdoorAmbient", nil), { 0.5, 0.5, 0.5 }),
 		fogColor = color3(lp("FogColor", nil), { 0.75, 0.75, 0.75 }),
 		fogStart = num(lp("FogStart", 0), 0),
 		fogEnd = num(lp("FogEnd", 100000), 100000),
@@ -489,7 +556,8 @@ local function worldPosOf(inst: any): any?
 end
 
 local function collectFx(descendants: { any }): any
-	local beams, particles, billboards = {}, {}, {}
+	local beams, emitters = {}, {}
+	local highlights = 0
 	for _, inst in descendants do
 		if fastIsA(inst, beamClassCache, "Beam") then
 			if field(inst, "Enabled") ~= false then
@@ -518,7 +586,7 @@ local function collectFx(descendants: { any }): any
 					if count <= 0 then
 						count = math.max(1, math.ceil(num(field(inst, "Rate"), 20) * 0.1))
 					end
-					table.insert(particles, {
+					table.insert(emitters, {
 						pos = arr3(pos),
 						radius = math.max(0.5, size * 2),
 						color = color3(firstKeypoint(field(inst, "Color")), { 1, 1, 1 }),
@@ -527,42 +595,175 @@ local function collectFx(descendants: { any }): any
 					})
 				end
 			end
-		elseif fastIsA(inst, billboardClassCache, "BillboardGui") then
-			if field(inst, "Enabled") ~= false then
-				local anchor = field(inst, "Adornee") or rawget(inst, "__parent") or inst.Parent
-				local pos = worldPosOf(anchor)
-				if pos then
-					local text, textColor, bg, bgT = "", { 1, 1, 1 }, { 0.1, 0.1, 0.12 }, 0.35
-					local foundText, foundBg = false, false
-					for _, child in rawDescendants(inst) do
-						if not foundText and (fastIsA(child, textGuiClassCache, "TextLabel") or isA(child, "TextButton")) then
-							text = tostring(field(child, "Text") or "")
-							textColor = color3(field(child, "TextColor3"), textColor)
-							foundText = true
-						end
-						if not foundBg and fastIsA(child, guiObjectClassCache, "GuiObject") then
-							local bt = field(child, "BackgroundTransparency")
-							if type(bt) == "number" and bt < 1 then
-								bg = color3(field(child, "BackgroundColor3"), bg)
-								bgT = bt
-								foundBg = true
-							end
-						end
-					end
-					local offset = field(inst, "StudsOffsetWorldSpace") or Vector3.zero
-					local studs = field(inst, "StudsOffset") or Vector3.zero
-					table.insert(billboards, {
-						pos = arr3(pos + offset + Vector3.new(0, studs.Y, 0)),
-						text = text,
-						color = textColor,
-						bgColor = bg,
-						bgTransparency = bgT,
-					})
+		elseif fastIsA(inst, highlightClassCache, "Highlight") and field(inst, "Enabled") ~= false then
+			highlights += 1
+		end
+	end
+	-- Contract B used fx.particles for the static emitter proxies.
+	return { beams = beams, emitters = emitters, particles = emitters }, highlights
+end
+
+local function liveParticleData(engine)
+	local live = callMethod(engine, "getSnapshotData")
+	return if type(live) == "table" then live else nil
+end
+
+-- Each VM owns its particles. The world pool belongs to the server only, so a
+-- client view never shows server or sibling-client effects.
+local function particleEngineOf(sim, vm)
+	local engine = field(vm, "particles")
+	if engine == nil and vm == field(sim, "server") then
+		engine = field(sim, "particles")
+	end
+	return engine
+end
+
+local function countParticleData(live, emitters, highlights)
+	return {
+		particles = if live then #(live.particles or {}) else 0,
+		trails = if live then #(live.trails or {}) else 0,
+		blasts = if live then #(live.blasts or {}) else 0,
+		emitters = emitters,
+		highlights = highlights,
+		simulated = live ~= nil,
+	}
+end
+
+function Snapshot.particleStats(sim: any, view: string?): any
+	local vm = Snapshot.resolveVM(sim, view)
+	local highlights, emitters = 0, 0
+	local engine = particleEngineOf(sim, vm)
+	local stats = callMethod(engine, "getStats")
+	for _, inst in rawDescendants(workspaceOf(vm)) do
+		local class = rawget(inst, "__className")
+		if class == "Highlight" and field(inst, "Enabled") ~= false then
+			highlights += 1
+		elseif not stats and class == "ParticleEmitter"
+			and (field(inst, "Enabled") == true or num(rawget(inst, "__emitted"), 0) > 0)
+			and worldPosOf(rawget(inst, "__parent")) then
+			emitters += 1
+		end
+	end
+	if type(stats) == "table" then
+		return {
+			particles = stats.activeParticles or 0, trails = stats.activeTrails or 0, blasts = stats.activeBlasts or 0,
+			emitters = stats.activeEmitters or 0, highlights = highlights, simulated = true,
+		}
+	end
+	return countParticleData(liveParticleData(engine), emitters, highlights)
+end
+
+local function collectBillboards(descendants, playerDescendants)
+	local out = {}
+	for _, list in { descendants, playerDescendants } do
+		for _, inst in list do
+			if not fastIsA(inst, billboardClassCache, "BillboardGui") or field(inst, "Enabled") == false then
+				continue
+			end
+			local pos = worldPosOf(field(inst, "Adornee") or rawget(inst, "__parent"))
+			if not pos then
+				continue
+			end
+			local text, textColor, bg, bgT = "", { 1, 1, 1 }, { 0.1, 0.1, 0.12 }, 1
+			for _, child in rawDescendants(inst) do
+				if not fastIsA(child, guiObjectClassCache, "GuiObject") then
+					continue
 				end
+				local node = child
+				while node ~= inst and field(node, "Visible") ~= false do
+					node = rawget(node, "__parent")
+				end
+				if node ~= inst then
+					continue
+				end
+				local label = field(child, "Text")
+				if text == "" and type(label) == "string" and num(field(child, "TextTransparency"), 0) < 1 then
+					text = label
+					textColor = color3(field(child, "TextColor3"), textColor)
+				end
+				if bgT == 1 then
+					bgT = num(field(child, "BackgroundTransparency"), 1)
+					bg = color3(field(child, "BackgroundColor3"), bg)
+				end
+			end
+			local size = field(inst, "Size")
+			local maxDistance = num(field(inst, "MaxDistance"), 0)
+			table.insert(out, {
+				pos = arr3(pos + (field(inst, "StudsOffsetWorldSpace") or Vector3.zero)),
+				studsOffset = arr3(field(inst, "StudsOffset")),
+				sizePx = if size then { size.X.Offset, size.Y.Offset } else { 0, 0 },
+				sizeStuds = if size then { size.X.Scale, size.Y.Scale } else { 0, 0 },
+				maxDistance = if maxDistance > 0 then maxDistance else nil,
+				alwaysOnTop = field(inst, "AlwaysOnTop") == true,
+				text = text,
+				textColor = textColor,
+				bg = bg,
+				bgAlpha = 1 - bgT,
+				color = textColor,
+				bgColor = bg,
+				bgTransparency = bgT,
+			})
+			if #out == 64 then
+				return out
 			end
 		end
 	end
-	return { beams = beams, particles = particles, billboards = billboards }
+	return out
+end
+
+local function collectLights(descendants, camera)
+	local ranked = {}
+	for _, inst in descendants do
+		local kind = rawget(inst, "__className")
+		if kind ~= "PointLight" and kind ~= "SpotLight" and kind ~= "SurfaceLight" then
+			continue
+		end
+		local range, brightness = num(field(inst, "Range"), 0), num(field(inst, "Brightness"), 0)
+		if field(inst, "Enabled") == false or range <= 0 or brightness <= 0 then
+			continue
+		end
+		local parent = rawget(inst, "__parent")
+		local pos = worldPosOf(parent)
+		if not pos then
+			continue
+		end
+		local dir
+		if kind ~= "PointLight" then
+			local cf = field(parent, "WorldCFrame") or field(parent, "CFrame")
+			if cf then
+				local face = enumName(field(inst, "Face"), "Front")
+				local normal = if face == "Back" then -cf.LookVector
+					elseif face == "Right" then cf.RightVector elseif face == "Left" then -cf.RightVector
+					elseif face == "Top" then cf.UpVector elseif face == "Bottom" then -cf.UpVector
+					else cf.LookVector
+				dir = arr3(normal)
+				if fastIsA(parent, basePartClassCache, "BasePart") then
+					local size = parent.Size
+					local extent = if face == "Right" or face == "Left" then size.X
+						elseif face == "Top" or face == "Bottom" then size.Y else size.Z
+					pos += normal * (extent * 0.5)
+				end
+			end
+		end
+		local px, py, pz = pos.X - camera.pos[1], pos.Y - camera.pos[2], pos.Z - camera.pos[3]
+		table.insert(ranked, {
+			score = brightness * range / (range + math.sqrt(px * px + py * py + pz * pz)),
+			order = #ranked + 1,
+			light = {
+				kind = kind, pos = arr3(pos), dir = dir, color = color3(field(inst, "Color")),
+				range = range, brightness = brightness,
+				angle = if dir then num(field(inst, "Angle"), 90) else nil,
+			},
+		})
+	end
+	table.sort(ranked, function(a, b)
+		return if a.score == b.score then a.order < b.order else a.score > b.score
+	end)
+	local out = {}
+	for i = 1, math.min(64, #ranked) do
+		out[i] = ranked[i].light
+	end
+	return out
 end
 
 -- World corners {tl, tr, br, bl} as seen from outside the face: (tr-tl) x (bl-tl) == -normal.
@@ -641,6 +842,40 @@ local function collectSurfaceGuis(ws: any, wsDescendants: { any }, playerGui: an
 	return out
 end
 
+local notableMaterials = {
+	Neon = true, Wood = true, WoodPlanks = true, Grass = true, LeafyGrass = true,
+	Brick = true, Cobblestone = true, Slate = true, Metal = true, DiamondPlate = true,
+	Glass = true, ForceField = true, Ice = true, Sand = true, Snow = true,
+	Granite = true, Concrete = true, Pavement = true,
+}
+local primitiveMeshes = { Sphere = true, Cylinder = true, Wedge = true, Head = true, Brick = true }
+
+local function partDetails(inst, size)
+	local mesh, visualSize, decals
+	for _, child in rawget(inst, "__children") or {} do
+		local class = rawget(child, "__className")
+		if class == "SpecialMesh" and not mesh then
+			local kind = enumName(field(child, "MeshType"), "Head")
+			local scale = field(child, "Scale") or Vector3.one
+			mesh = { kind = kind, scale = arr3(scale) }
+			if primitiveMeshes[kind] then
+				visualSize = arr3(size * scale)
+			end
+		elseif (class == "Decal" or class == "Texture") and (not decals or #decals < 6) then
+			local transparency = num(field(child, "Transparency"), 0)
+			if transparency < 0.95 then
+				decals = decals or {}
+				table.insert(decals, {
+					face = enumName(field(child, "Face"), "Front"),
+					color = color3(field(child, "Color3")),
+					alpha = 1 - transparency,
+				})
+			end
+		end
+	end
+	return mesh, visualSize, decals
+end
+
 local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 	highlights = highlights or buildHighlightMap(wsDescendants)
 	local hasHighlights = next(highlights) ~= nil
@@ -661,6 +896,8 @@ local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 				local rv = cf.RightVector
 				local uv = cf.UpVector
 				local lv = cf.LookVector
+				local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
+				local mesh, visualSize, decals = partDetails(inst, size)
 				table.insert(out, {
 					id = simId(inst),
 					name = tostring(if props then props.Name else inst.Name),
@@ -673,7 +910,11 @@ local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 					size = { size.X, size.Y, size.Z },
 					color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
 					transparency = transparency,
-					material = enumName(if props then props.Material else field(inst, "Material"), "Plastic"),
+					material = material,
+					mat = if notableMaterials[material] then material else nil,
+					mesh = mesh,
+					visualSize = visualSize,
+					decals = decals,
 					highlight = if hasHighlights then highlightFor(inst, highlights) else nil,
 				})
 			end
@@ -686,6 +927,11 @@ end
 -- paths, and a Highlight can target a whole model outside its own subtree.
 local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
 	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true}
+local detailFields = {
+	SpecialMesh = {MeshType=true, Scale=true},
+	Decal = {Face=true, Color3=true, Transparency=true},
+	Texture = {Face=true, Color3=true, Transparency=true},
+}
 
 local function partChunks(ws, descendants)
 	local ctx = ws and rawget(ws,"__ctx")
@@ -704,8 +950,10 @@ local function partChunks(ws, descendants)
 				if (key=="Name" or obj.__className=="Highlight") and (obj==ws or obj:IsDescendantOf(ws)) then
 					for _,chunk in cache.chunks do chunk.json=nil end
 					cache.highlights=nil
-				elseif partFields[key] then
-					local chunk = cache.byId[obj.__simId]
+				else
+					local details = detailFields[obj.__className]
+					local owner = if details and details[key] then rawget(obj, "__parent") elseif partFields[key] then obj else nil
+					local chunk = owner and cache.byId[owner.__simId]
 					if chunk then chunk.json=nil end
 				end
 			end
@@ -757,9 +1005,9 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	local vh = viewport and num(viewport.Y, 720) or 720
 
 	local gui = {}
+	local playerGui = if kind == "client" then playerGuiOf(vm) else nil
 	if kind == "client" and vm then
 		local layout = field(vm, "layout") or field(vm, "guiLayout")
-		local playerGui = playerGuiOf(vm)
 		if layout and playerGui then
 			local ok, list = pcall(function()
 				return layout:buildDrawList(playerGui, Vector2.new(vw, vh), field(vm, "guiInset"))
@@ -781,8 +1029,10 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	end
 	local simTime = scheduler and field(scheduler, "now") or 0
 	local frame = scheduler and field(scheduler, "frame") or 0
-	local fx = collectFx(wsDescendants)
-	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, if kind == "client" and vm then playerGuiOf(vm) else nil)
+	local fx, highlightCount = collectFx(wsDescendants)
+	fx.billboards = collectBillboards(wsDescendants, rawDescendants(playerGui))
+	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, playerGui)
+	local live = liveParticleData(particleEngineOf(sim, vm))
 	return {
 		version = 1,
 		meta = {
@@ -798,7 +1048,12 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 		},
 		camera = camera,
 		lighting = lightingInfo(vm),
+		lights = Json.array(collectLights(wsDescendants, camera)),
 		parts = if encoded then partChunks(ws,wsDescendants) else collectParts(wsDescendants),
+		particles = Json.array(live and live.particles),
+		trails = Json.array(live and live.trails),
+		blasts = Json.array(live and live.blasts),
+		particleStats = countParticleData(live, #fx.emitters, highlightCount),
 		fx = fx,
 		gui = gui,
 		diagnostics = Snapshot.diagnostics(sim),
@@ -813,7 +1068,15 @@ function Snapshot.captureJson(sim: any, view: string?): string
 	local frame = capture(sim,view,true)
 	local parts = frame.parts
 	frame.parts = nil
-	return serde.encode("json",frame):sub(1,-2) .. ',"parts":' .. parts .. '}'
+	-- Keep the fast serde path for populated data while preserving empty new lists.
+	local fields = { ',"parts":', parts }
+	for _, key in { "lights", "particles", "trails", "blasts" } do
+		if #frame[key] == 0 then
+			frame[key] = nil
+			table.insert(fields, ',"' .. key .. '":[]')
+		end
+	end
+	return serde.encode("json",frame):sub(1,-2) .. table.concat(fields) .. '}'
 end
 
 ---------------------------------------------------------------------------
@@ -870,64 +1133,6 @@ function Snapshot.serializeTree(sim: any, view: string?, rootIdOrName: string?, 
 	end
 	return treeNode(root, math.clamp(depth or 1, 0, 8))
 end
-
-local function jsonValue(v: any, level: number?): any
-	level = level or 0
-	local t = Datatypes.typeof(v)
-	if v == nil or t == "boolean" or t == "string" then
-		return v
-	elseif t == "number" then
-		if v ~= v then
-			return "nan"
-		elseif v == math.huge then
-			return "inf"
-		elseif v == -math.huge then
-			return "-inf"
-		end
-		return v
-	elseif t == "Vector3" then
-		return { x = v.X, y = v.Y, z = v.Z }
-	elseif t == "Vector2" then
-		return { x = v.X, y = v.Y }
-	elseif t == "Color3" then
-		return { r = v.R, g = v.G, b = v.B }
-	elseif t == "UDim2" then
-		return { v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset }
-	elseif t == "UDim" then
-		return { v.Scale, v.Offset }
-	elseif t == "CFrame" then
-		local p = v.Position
-		return { pos = { p.X, p.Y, p.Z }, look = arr3(v.LookVector) }
-	elseif t == "EnumItem" then
-		return tostring(v)
-	elseif t == "table" then
-		if rawget(v, "__rbxType") == "Instance" then
-			return "<" .. v.ClassName .. "> " .. fullPath(v)
-		end
-		if level >= 4 or getmetatable(v) then
-			return tostring(v)
-		end
-		if #v > 0 then
-			local list = {}
-			for i = 1, math.min(#v, 64) do
-				list[i] = jsonValue(v[i], level + 1)
-			end
-			return list
-		end
-		local out = {}
-		local count = 0
-		for k, val in v do
-			count += 1
-			if count > 32 then
-				break
-			end
-			out[tostring(k)] = jsonValue(val, level + 1)
-		end
-		return out
-	end
-	return tostring(v)
-end
-Snapshot.jsonValue = jsonValue
 
 function Snapshot.inspectInstance(sim: any, view: string?, id: string): any
 	local vm = Snapshot.resolveVM(sim, view)
@@ -1017,6 +1222,73 @@ function Snapshot.computeOverviewCamera(sim: any, view: string?): (any, any)
 	local span = math.max(10, math.sqrt(dx * dx + dy * dy + dz * dz))
 	local dist = span * 0.72
 	return Vector3.new(cx - dist * 0.65, cy + dist * 0.52, cz + dist * 0.65), Vector3.new(cx, cy, cz)
+end
+
+-- Named views use the same pos/lookAt/fov values as SimWorld:setCamera().
+function Snapshot.computeMapCameras(workspace: any): any
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local parts = collectParts(rawDescendants(workspace), {})
+	local hasDetail = false
+	for _, part in parts do
+		if math.max(table.unpack(part.size)) < 350 then
+			hasDetail = true
+			break
+		end
+	end
+	for _, part in parts do
+		local sx, sy, sz = table.unpack(part.visualSize or part.size)
+		-- Exclude oversized baseplates when they would swamp the authored map.
+		if hasDetail and math.max(table.unpack(part.size)) >= 350 and sy < math.min(sx, sz) * 0.05 then
+			continue
+		end
+		local extents = {}
+		for i = 1, 3 do
+			extents[i] = (math.abs(part.right[i] * sx) + math.abs(part.up[i] * sy) + math.abs(part.look[i] * sz)) * 0.5
+		end
+		local px, py, pz = table.unpack(part.pos)
+		local ex, ey, ez = table.unpack(extents)
+		minX, maxX = math.min(minX, px - ex), math.max(maxX, px + ex)
+		minY, maxY = math.min(minY, py - ey), math.max(maxY, py + ey)
+		minZ, maxZ = math.min(minZ, pz - ez), math.max(maxZ, pz + ez)
+	end
+	if minX == math.huge then
+		minX, minY, minZ, maxX, maxY, maxZ = -8, 0, -8, 8, 8, 8
+	end
+	local center = Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+	local corners = {}
+	for _, x in { minX, maxX } do
+		for _, y in { minY, maxY } do
+			for _, z in { minZ, maxZ } do
+				table.insert(corners, Vector3.new(x, y, z) - center)
+			end
+		end
+	end
+	local directions = {
+		overview = Vector3.new(-0.9, 0.8, 1),
+		topdown = Vector3.new(0, 1, 0.0001), -- keep the camera's north/south axis defined
+		north = Vector3.new(0, 0.1, -1), east = Vector3.new(1, 0.1, 0),
+		south = Vector3.new(0, 0.1, 1), west = Vector3.new(-1, 0.1, 0),
+	}
+	local fov = 55
+	local tanV = math.tan(math.rad(fov / 2))
+	local labels = {
+		overview = "Overview", topdown = "Top-Down",
+		north = "North", east = "East", south = "South", west = "West",
+	}
+	local out = {}
+	for name, direction in directions do
+		local back = direction.Unit
+		local basis = CFrame.lookAt(back, Vector3.zero)
+		local distance = 6
+		for _, corner in corners do
+			local frustum = math.max(math.abs(corner:Dot(basis.RightVector)), math.abs(corner:Dot(basis.UpVector)))
+			distance = math.max(distance, corner:Dot(back) + 1.15 * frustum / tanV)
+		end
+		local position = center + back * distance
+		out[name] = { name = name, label = labels[name], pos = position, position = position, lookAt = center, fov = fov }
+	end
+	return out
 end
 
 return Snapshot

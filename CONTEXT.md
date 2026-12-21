@@ -1,0 +1,19 @@
+# Context
+
+rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agents can test the same game in parallel without taking a Studio slot. It loads real Rojo projects (`default.project.json`, `.rbxm(x)`, `.rbxl(x)`) with one Server VM and N Client VMs, deterministic virtual time, 3D physics/raycasts, GUI layout and hit-testing, particles, animation, scene audits and 39 services. Docs: `README.md` (commands, flags, APIs), `SKILL.md` (agent skill). Do not copy them here.
+
+## How it works
+
+- Entry: `bin/rbxsim.cmd` -> `lune run src/cli.luau -- <command>`; runs from any directory, relative project/overlay paths resolve from cwd.
+- `src/core/`: Datatypes, Types, Instance model, Scheduler, Signal, Json. `src/engine/`: ProjectLoader (sandboxed `--overlay`), Services, Physics, TweenEngine, GuiLayout, ParticleEngine, SceneAudits, Replication, SimWorld, Templates (proto: `basic|arena|tycoon`), AgentTools, Fingerprint. `src/visual/`: Snapshot, Server (HTTP behind `serve`).
+- `renderer/render.py`: Pillow + NumPy software renderer (PNG, contact sheet, MP4 via ffmpeg, pixel diff). `viewer/index.html`: zero-build browser inspector.
+- `scenarios/`: per-game end-to-end scripts (boxline, ryadc, taabs arena/e2e/devices, workflow benchmarks). `tests/`: `run_all.luau` plus `core`, `engine`, `agent_tools`, `gui_and_visual`, `multiplayer` specs and `render_zbuffer.py`.
+- Commands: `proto`, `serve`, `gate` (`--overlay`, `--analyze` needs `luau-lsp`, `--baseline`, `--strict`, `--fuzz-remotes`), `inspect` (`--act`), `diff`, `fuzz`, `selftest`.
+- Needs Python 3 with Pillow and numpy; ffmpeg for MP4. Test: `rbxsim selftest` and `lune run tests/run_all.luau`.
+
+## Current state (2026-12-21)
+
+- Version 0.9.0, latest commit `f25c74c`. Large uncommitted 0.9.0 work in `src/`, `renderer/`, `viewer/`, `tests/`, `scenarios/`: particles, scene audits (animation/map/VFX), `AnimationTrack`, `simGaps`, device audits.
+- `tests/run_all.luau` is the full suite (about 4 minutes); `RBXSIM_TIER=fast` is the ~10s loop.
+- The global `rbxsim` runs `%USERPROFILE%\.local\rbxsim-stable`; `sync-stable.ps1` promotes this checkout there after tests pass.
+- Stable build traceability: `BUILD.json` records which build the stable copy was promoted from.

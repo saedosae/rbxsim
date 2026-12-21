@@ -34,7 +34,8 @@ local function writeFiles(root: string, files: { [string]: string })
 	end
 end
 
-local function luneExecutable(): string
+local lunePath: string? = nil
+local function resolveLune(): string
 	local env = process.env.RBXSIM_LUNE
 	if env and env ~= "" then
 		return env
@@ -44,6 +45,12 @@ local function luneExecutable(): string
 		return "lune"
 	end
 	return normalize(process.env.USERPROFILE or "") .. "/.local/bin/lune.exe"
+end
+
+-- Resolved once per spec file: probing `lune --version` before every CLI call cost ~14s a run.
+local function luneExecutable(): string
+	lunePath = lunePath or resolveLune()
+	return lunePath :: string
 end
 
 local function runCli(args: { string }, cwd: string?)
@@ -400,7 +407,7 @@ return function(t)
 		return serde.decode("json", run(args, code, cwd).stdout)
 	end
 
-	t.test("inspect --json returns GUI rects, workspace bounds, player leaderstats & remote stats", function()
+	t.slow("inspect --json returns GUI rects, workspace bounds, player leaderstats & remote stats", function()
 		withProject(SHOP, function(root)
 			local data = runJson({ "inspect", root, "--seconds", "0.5", "--json" }, 0)
 			local button
@@ -430,7 +437,7 @@ return function(t)
 		end)
 	end)
 
-	t.test("inspect --audit reports clean waits, screen and surface GUIs, and the UI audit", function()
+	t.slow("inspect --audit reports clean waits, screen and surface GUIs, and the UI audit", function()
 		withProject(INSPECT_SHOP, function(root)
 			local res = run({ "inspect", root, "--seconds", "0.5", "--audit", "--json" }, 0)
 			local data = serde.decode("json", res.stdout)
@@ -462,7 +469,7 @@ return function(t)
 		end)
 	end)
 
-	t.test("--act edits GUI, triggers prompts and remotes, audits, sets cameras, and captures nested paths", function()
+	t.slow("--act edits GUI, triggers prompts and remotes, audits, sets cameras, and captures nested paths", function()
 		withProject(INSPECT_SHOP, function(root)
 			local snap = root .. "/shots/nested/overview.png"
 			local data = runJson({
@@ -491,7 +498,7 @@ return function(t)
 		end)
 	end)
 
-	t.test("boot and gate resolve relative project and overlay paths from the project directory", function()
+	t.slow("boot and gate resolve relative project and overlay paths from the project directory", function()
 		withProject({}, function(root)
 			writeFiles(root .. "/staged", {
 				["./src/server/Main.server.luau"] = "workspace:SetAttribute('Staged', true)",
@@ -505,7 +512,7 @@ return function(t)
 		end)
 	end)
 
-	t.test("gate --mobile-touch audits touch-specific controls and captures desktop, overview, then mobile", function()
+	t.slow("gate --mobile-touch audits touch-specific controls and captures desktop, overview, then mobile", function()
 		withProject({
 			["src/client/Main.client.luau"] = [[
 local input = game:GetService("UserInputService")
@@ -542,7 +549,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --analyze skips non-project overlay scripts and analyzes optional mapped paths", function()
+	t.slow("gate --analyze skips non-project overlay scripts and analyzes optional mapped paths", function()
 		local project = PROJECT:gsub('"src/shared"', '{"optional":"mapped/shared"}')
 		withProject({
 			["default.project.json"] = project,
@@ -573,7 +580,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --analyze passes warnings by default and fails them in strict mode for both scopes", function()
+	t.slow("gate --analyze passes warnings by default and fails them in strict mode for both scopes", function()
 		withProject({}, function(root)
 			writeFiles(root .. "/staged", { ["src/shared/Warning.luau"] = "local TypeError = 1\nreturn true" })
 			for _, scope in { "touched", "all" } do
@@ -595,7 +602,7 @@ end)
 		end)
 	end)
 
-	t.test("--act DSL drives clicks, eval, and assertions in inspect and gate", function()
+	t.slow("--act DSL drives clicks, eval, and assertions in inspect and gate", function()
 		withProject(SHOP, function(root)
 			run({
 				"inspect",
@@ -613,7 +620,7 @@ end)
 		end)
 	end)
 
-	t.test("diff --overlay --json --capture-dir detects clean vs regressing patches", function()
+	t.slow("diff --overlay --json --capture-dir detects clean vs regressing patches", function()
 		withProject(SHOP, function(root)
 			local clean, bad = tempDir("diffclean"), tempDir("diffbad")
 			local shots = root .. "/_preview"
@@ -644,7 +651,7 @@ end)
 		end)
 	end)
 
-	t.test("fuzz --exploit-remotes catches unguarded handlers and passes guarded ones", function()
+	t.slow("fuzz --exploit-remotes catches unguarded handlers and passes guarded ones", function()
 		local function server(body: string): { [string]: string }
 			return {
 				["src/server/Main.server.luau"] = [[
@@ -669,7 +676,7 @@ remote.OnServerEvent:Connect(function(player, arg)
 		end)
 	end)
 
-	t.test("--latency and --fail-datastore fault injection work end to end", function()
+	t.slow("--latency and --fail-datastore fault injection work end to end", function()
 		local load = "local store = game:GetService('DataStoreService'):GetDataStore('PlayerStore')\n"
 		withProject({ ["src/server/Main.server.luau"] = load .. "store:GetAsync('k')\n" }, function(root)
 			run({ "boot", root, "--seconds", "0.2" }, 0)
@@ -717,7 +724,7 @@ end)
 		end)
 	end)
 
-	t.test("render.py --diff computes zero vs non-zero pixel deltas cleanly", function()
+	t.slow("render.py --diff computes zero vs non-zero pixel deltas cleanly", function()
 		local python = findPython()
 		t.ok(python ~= nil, "python not found on PATH")
 		local dir = tempDir("pixdiff")
@@ -748,7 +755,7 @@ end)
 		end
 	end)
 
-	t.test("gate --json serializes every empty collection as [] and never as {}", function()
+	t.slow("gate --json serializes every empty collection as [] and never as {}", function()
 		withProject({}, function(root)
 			local res = run({ "gate", ".", "--seconds", "0.2", "--json" }, 0, root)
 			for _, needle in { '"errors": []', '"hangingWaitsDetail": []', '"diagnostics": []', '"issues": []', '"failReasons": []' } do
@@ -768,7 +775,7 @@ end)
 		end)
 	end)
 
-	t.test("a missing --overlay path fails cleanly for gate and diff", function()
+	t.slow("a missing --overlay path fails cleanly for gate and diff", function()
 		withProject({}, function(root)
 			for _, cmd in { "gate", "diff" } do
 				local res = run({ cmd, ".", "--overlay", "missing-overlay", "--seconds", "0.2" }, 1, root)
@@ -779,7 +786,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --strict-ui fails on new small touch targets and --write-baseline tracks them", function()
+	t.slow("gate --strict-ui fails on new small touch targets and --write-baseline tracks them", function()
 		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
 			local data = runJson(
 				{ "gate", ".", "--seconds", "0.2", "--resolutions", "800x450", "--strict-ui", "--json" },
@@ -828,7 +835,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --baseline boot, auto-discovery and --baseline none behave predictably", function()
+	t.slow("gate --baseline boot, auto-discovery and --baseline none behave predictably", function()
 		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
 			writeFiles(root .. "/clean", { ["src/shared/Unrelated.luau"] = "return 1" })
 			local boot = runJson({
@@ -869,7 +876,7 @@ end)
 		end)
 	end)
 
-	t.test("--strict-waits, --strict-perf and --strict only fail when asked", function()
+	t.slow("--strict-waits, --strict-perf and --strict only fail when asked", function()
 		withProject({ ["src/server/Main.server.luau"] = HANGING_SERVER }, function(root)
 			local waits = runJson({ "gate", ".", "--seconds", "0.2", "--strict-waits", "--json" }, 1, root)
 			t.contains(table.concat(waits.failReasons, ","), "strictWaits")
@@ -902,7 +909,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --fuzz-remotes fails on an unguarded remote and passes a guarded handler", function()
+	t.slow("gate --fuzz-remotes fails on an unguarded remote and passes a guarded handler", function()
 		withProject({ ["src/server/Main.server.luau"] = UNGUARDED_REMOTE }, function(root)
 			local data = runJson({ "gate", ".", "--seconds", "0.2", "--fuzz-remotes", "--seed", "1", "--json" }, 1, root)
 			t.contains(table.concat(data.failReasons, ","), "fuzz:")
@@ -920,7 +927,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --diff-overlay compares this boot against an unpatched baseline", function()
+	t.slow("gate --diff-overlay compares this boot against an unpatched baseline", function()
 		withProject(SHOP, function(root)
 			writeFiles(root .. "/clean", { ["src/shared/Extra.luau"] = "return 1" })
 			writeFiles(root .. "/bad", { ["src/client/Main.client.luau"] = SHOP_CLIENT .. "\nerror('patched boom')\n" })
@@ -940,7 +947,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --probe-module runs standalone or additive with gate checks", function()
+	t.slow("gate --probe-module runs standalone or additive with gate checks", function()
 		withProject({
 			["src/shared/Good.luau"] = "return { value = 42 }",
 			["src/shared/Bad.luau"] = "error('module exploded')",
@@ -962,7 +969,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --isolate preserves normal errors without false crash reports", function()
+	t.slow("gate --isolate preserves normal errors without false crash reports", function()
 		withProject({}, function(root)
 			local data = runJson({ "gate", ".", "--seconds", "0.2", "--isolate", "--json" }, 0, root)
 			t.eq(data.crashed, nil)
@@ -973,7 +980,7 @@ end)
 		end)
 	end)
 
-	t.test("gate --strict-perf uses measured gameplay window, not boot calls", function()
+	t.slow("gate --strict-perf uses measured gameplay window, not boot calls", function()
 		withProject({
 			["src/server/Main.server.luau"] = "for _ = 1, 5 do workspace:GetDescendants() end",
 		}, function(root)
@@ -995,7 +1002,7 @@ end)
 		end)
 	end)
 
-	t.test("fuzz handles yielding RemoteFunctions without aborting", function()
+	t.slow("fuzz handles yielding RemoteFunctions without aborting", function()
 		withProject({
 			["src/server/Main.server.luau"] = [[
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1021,7 +1028,7 @@ end
 		end)
 	end)
 
-	t.test("CLI rejects malformed flags, supports backslash --write-baseline, and diffs duplicate GUI siblings", function()
+	t.slow("CLI rejects malformed flags, supports backslash --write-baseline, and diffs duplicate GUI siblings", function()
 		withProject({
 			["src/client/Main.client.luau"] = [[
 local Players = game:GetService("Players")
@@ -1056,7 +1063,7 @@ end
 		end)
 	end)
 
-	t.test("gate --chunk-warn-lines reports large chunks without failing the gate", function()
+	t.slow("gate --chunk-warn-lines reports large chunks without failing the gate", function()
 		withProject({}, function(root)
 			local data = runJson({ "gate", ".", "--seconds", "0.2", "--chunk-warn-lines", "1", "--json" }, 0, root)
 			t.eq(data.ok, true)
@@ -1068,7 +1075,7 @@ end
 		end)
 	end)
 
-	t.test("diff --act is symmetric, so identical state changes are not regressions", function()
+	t.slow("diff --act is symmetric, so identical state changes are not regressions", function()
 		withProject(SHOP, function(root)
 			writeFiles(root .. "/clean", { ["src/shared/Extra.luau"] = "return 1" })
 			local data = runJson({
@@ -1085,7 +1092,7 @@ end
 		end)
 	end)
 
-	t.test("diff treats a 1px layout drift as movement, not a new UI regression", function()
+	t.slow("diff treats a 1px layout drift as movement, not a new UI regression", function()
 		withProject({ ["src/client/Main.client.luau"] = SMALL_CLIENT }, function(root)
 			writeFiles(root .. "/shift", { ["src/client/Main.client.luau"] = MOVED_CLIENT })
 			local data = runJson({
@@ -1100,7 +1107,7 @@ end
 		end)
 	end)
 
-	t.test("diff --against-flag diffs a single flag without an overlay", function()
+	t.slow("diff --against-flag diffs a single flag without an overlay", function()
 		withProject({ ["src/server/Main.server.luau"] = DATASTORE_SERVER }, function(root)
 			local data = runJson({
 				"diff", ".", "--seconds", "0.2", "--resolutions", "800x450",
@@ -1112,7 +1119,7 @@ end
 		end)
 	end)
 
-	t.test("plain-mode diff prints the failing error text, not just a count", function()
+	t.slow("plain-mode diff prints the failing error text, not just a count", function()
 		withProject(SHOP, function(root)
 			writeFiles(root .. "/bad", { ["src/client/Main.client.luau"] = SHOP_CLIENT .. "\nerror('patched boom')\n" })
 			local res = run({ "diff", ".", "--overlay", "bad", "--seconds", "0.3" }, 1, root)
@@ -1122,7 +1129,7 @@ end
 		end)
 	end)
 
-	t.test("plain-mode fuzz prints the remote path and a repro without table addresses", function()
+	t.slow("plain-mode fuzz prints the remote path and a repro without table addresses", function()
 		withProject({ ["src/server/Main.server.luau"] = UNGUARDED_REMOTE }, function(root)
 			local res = run({
 				"fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--seed", "1", "--no-churn",
@@ -1133,7 +1140,7 @@ end
 		end)
 	end)
 
-	t.test("fuzz --act reaches controls behind a navigation step", function()
+	t.slow("fuzz --act reaches controls behind a navigation step", function()
 		withProject({ ["src/client/Main.client.luau"] = NAV_CLIENT }, function(root)
 			local direct = runJson({ "fuzz", ".", "--seconds", "0.3", "--no-churn", "--steps", "1", "--json" }, 0, root)
 			t.eq(direct.crashCount, 0)
@@ -1148,7 +1155,7 @@ end
 		end)
 	end)
 
-	t.test("fuzz --allow-remote, --deny-remote and --remote-types filter the fuzzed set", function()
+	t.slow("fuzz --allow-remote, --deny-remote and --remote-types filter the fuzzed set", function()
 		withProject(TWO_REMOTES, function(root)
 			local function targets(data: any): string
 				local list = {}
@@ -1192,7 +1199,7 @@ end
 		end)
 	end)
 
-	t.test("fuzz --no-studio and --prod skip Studio-only dev handlers", function()
+	t.slow("fuzz --no-studio and --prod skip Studio-only dev handlers", function()
 		withProject({ ["src/server/Main.server.luau"] = STUDIO_ONLY_SERVER }, function(root)
 			local studio = runJson({ "fuzz", ".", "--seconds", "0.2", "--exploit-remotes", "--no-churn", "--json" }, 1, root)
 			t.eq(studio.remotesTested, 1)
@@ -1207,7 +1214,7 @@ end
 		end)
 	end)
 
-	t.test("fuzz reports didNothing, dedupes crashes and keeps delayed errors", function()
+	t.slow("fuzz reports didNothing, dedupes crashes and keeps delayed errors", function()
 		withProject({}, function(root)
 			local quiet = runJson({ "fuzz", ".", "--seconds", "0.2", "--no-churn", "--json" }, 0, root)
 			t.eq(quiet.didNothing, true)
@@ -1232,7 +1239,7 @@ end
 		end)
 	end)
 
-	t.test("inspect prints summary lines and --json exposes summary, logs, datastore and hints", function()
+	t.slow("inspect prints summary lines and --json exposes summary, logs, datastore and hints", function()
 		withProject(STOCK, function(root)
 			local plain = run({ "inspect", ".", "--seconds", "0.3" }, 0, root)
 			for _, line in { "runtime:", "players:", "gui:", "workspace:" } do
@@ -1252,7 +1259,7 @@ end
 		end)
 	end)
 
-	t.test("inspect --diff-act reports leaderstats and remote deltas", function()
+	t.slow("inspect --diff-act reports leaderstats and remote deltas", function()
 		withProject(STOCK, function(root)
 			local data = runJson({
 				"inspect", ".", "--seconds", "0.3", "--diff-act",
@@ -1270,7 +1277,7 @@ end
 		end)
 	end)
 
-	t.test("inspect --filter narrows remotes, errors, waits and the GUI", function()
+	t.slow("inspect --filter narrows remotes, errors, waits and the GUI", function()
 		withProject(FILTER, function(root)
 			local buy = runJson({ "inspect", ".", "--seconds", "0.3", "--filter", "Buy", "--json" }, 0, root)
 			t.eq(#buy.gui.items, 1)
@@ -1292,7 +1299,7 @@ end
 		end)
 	end)
 
-	t.test("--version and focused command --help document the new flags", function()
+	t.slow("--version and focused command --help document the new flags", function()
 		local version = run({ "--version" }, 0)
 		t.contains(version.stdout, "rbxsim ")
 		t.ok(version.stdout:match("%d+%.%d+%.%d+") ~= nil, "version triple printed")
@@ -1305,6 +1312,363 @@ end
 		t.contains(fuzzHelp.stdout, "rbxsim fuzz -")
 		for _, flag in { "--remote-types", "--allow-remote", "--deny-remote", "--no-studio" } do
 			t.contains(fuzzHelp.stdout, flag)
+		end
+	end)
+	local DEVICE_CLIENT = [[
+local UIS = game:GetService("UserInputService")
+_G.rec = { touchBegan = 0, touchEnded = 0, contacts = 0, pinch = 0, long = 0, r2 = 0, stick = "" }
+local seen = {}
+UIS.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.Touch then
+		_G.rec.touchBegan += 1
+		if not seen[i] then seen[i] = true _G.rec.contacts += 1 end
+	elseif i.KeyCode == Enum.KeyCode.ButtonR2 then
+		_G.rec.r2 += 1
+	end
+end)
+UIS.InputEnded:Connect(function(i) if seen[i] then _G.rec.touchEnded += 1 end end)
+UIS.InputChanged:Connect(function(i)
+	if i.KeyCode == Enum.KeyCode.Thumbstick1 then _G.rec.stick = i.UserInputType.Name .. "@" .. i.Position.X end
+end)
+UIS.TouchPinch:Connect(function() _G.rec.pinch += 1 end)
+UIS.TouchLongPress:Connect(function() _G.rec.long += 1 end)
+local gui = Instance.new("ScreenGui")
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local corner = Instance.new("TextButton")
+corner.Name = "CornerMenu"
+corner.Text = "Menu"
+corner.Size = UDim2.fromOffset(90, 44)
+corner.Position = UDim2.fromOffset(4, 4)
+corner.Parent = gui
+local tiny = Instance.new("TextLabel")
+tiny.Name = "TinyHint"
+tiny.Text = "press to continue"
+tiny.TextSize = 9
+tiny.Size = UDim2.fromOffset(200, 24)
+tiny.Position = UDim2.fromOffset(300, 200)
+tiny.Parent = gui
+local stick = Instance.new("TextButton")
+stick.Name = "StickZoneBtn"
+stick.Text = "Use"
+stick.Size = UDim2.fromOffset(80, 60)
+stick.Position = UDim2.new(0, 30, 1, -100)
+stick.Parent = gui
+]]
+
+	t.slow("--act drives console and mobile tokens: device, controller, sticks, triggers, pads, gestures, auditDevice", function()
+		withProject({ ["src/client/Main.client.luau"] = DEVICE_CLIENT }, function(root)
+			local data = runJson({
+				"inspect", root, "--seconds", "0.2", "--json",
+				"--act", "device:ps5_1080; controller:ps4; padConnect:2; gamepad:ButtonX:0.2:2; stick:L:0.5,0.25:2; trigger:R2:0.9",
+				"--act", "assertClient:game:GetService('UserInputService'):GetStringForKeyCode(Enum.KeyCode.ButtonA) == 'ButtonCross'",
+				"--act", "assertClient:#game:GetService('UserInputService'):GetConnectedGamepads() == 2",
+				"--act", "assertClient:game:GetService('UserInputService'):IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonX)",
+				"--act", "assertClient:game:GetService('UserInputService'):IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)",
+				"--act", "assertClient:_G.rec.stick == 'Gamepad2@0.5' and _G.rec.r2 == 1",
+				"--act", "auditDevice; padDisconnect:2; wait:0.3",
+				"--act", "assertClient:not game:GetService('UserInputService'):IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonX)",
+				"--act", "device:phone_notch; touchDrag:400,200,500,220:0.1; touchPinch:420,200,80,160:0.1; touchHold:420,200:0.2; touchMove:0,-1",
+				"--act", "assertClient:_G.rec.contacts == 4 and _G.rec.touchEnded == 4 and _G.rec.pinch >= 3 and _G.rec.long >= 1",
+				"--act", "assertClient:require(game.Players.LocalPlayer.PlayerScripts.PlayerModule):GetControls():GetMoveVector().Z == -1",
+				"--act", "auditDevice; auditDevice:xbox_720; padConnect",
+			}, 0)
+			t.eq(data.act.ok, true)
+			local audits = {}
+			for _, entry in data.act.log do
+				if string.sub(entry.action, 1, 11) == "auditDevice" then
+					table.insert(audits, entry.result)
+				end
+			end
+			t.eq(#audits, 3)
+			local function kinds(result)
+				local out = {}
+				for _, issue in result.issues do out[issue.kind] = true end
+				return out
+			end
+			t.eq(audits[1].device, "ps5_1080")
+			t.eq(audits[1].console, true)
+			t.eq(audits[1].controller, "ps4")
+			t.ok(kinds(audits[1]).tv_overscan and kinds(audits[1]).console_small_text, "console rules ran on ps5_1080")
+			t.eq(audits[2].device, "phone_notch")
+			t.eq(audits[2].mode, "touch")
+			t.ok(kinds(audits[2]).thumbstick_overlap, "thumbstick rule ran on phone_notch")
+			t.eq(audits[3].device, "xbox_720")
+			t.eq(audits[3].resolution, "1280x720")
+			t.eq(data.act.log[#data.act.log].result, true, "padConnect:1 connects on the restored touch device")
+
+			run({ "inspect", root, "--seconds", "0.1", "--act", "stick:Q:1,1" }, 1)
+			run({ "inspect", root, "--seconds", "0.1", "--act", "device:fridge" }, 1)
+			run({ "inspect", root, "--seconds", "0.1", "--act", "touchDrag:1,2,3" }, 1)
+			run({ "inspect", root, "--seconds", "0.1", "--act", "controller:n64" }, 1)
+		end)
+	end)
+
+	t.slow("gate --console and --device-matrix audit and capture every device preset", function()
+		withProject({ ["src/client/Main.client.luau"] = DEVICE_CLIENT .. [[
+game:GetService("UserInputService").GamepadDisconnected:Connect(function()
+	error("unexpected disconnect between device captures")
+end)
+]] }, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.2", "--device-matrix", "--capture-dir", "caps", "--json" }, 0, root)
+			local names = {}
+			for _, row in data.deviceMatrix do table.insert(names, row.name) end
+			t.eq(table.concat(names, ","), "desktop_1280x720,tablet_1024x768,phone_notch_844x390,phone_se_667x375,console_xbox_1280x720,console_ps5_1920x1080")
+			local byName = {}
+			for _, row in data.deviceMatrix do byName[row.name] = row end
+			local function hasKind(row, kind)
+				for _, k in row.kinds do
+					if k.kind == kind and k.count > 0 then return true end
+				end
+				return false
+			end
+			t.eq(byName.console_ps5_1920x1080.viewport, { 1920, 1080 })
+			t.eq(byName.console_ps5_1920x1080.console, true)
+			t.eq(byName.console_ps5_1920x1080.controller, "ps5")
+			t.eq(byName.console_xbox_1280x720.controller, "xbox")
+			t.ok(hasKind(byName.console_xbox_1280x720, "tv_overscan"))
+			t.ok(hasKind(byName.console_ps5_1920x1080, "console_small_text"))
+			t.eq(byName.phone_notch_844x390.mode, "touch")
+			t.ok(hasKind(byName.phone_notch_844x390, "thumbstick_overlap"))
+			t.eq(byName.desktop_1280x720.console, false)
+			t.eq(hasKind(byName.desktop_1280x720, "tv_overscan"), false)
+			t.eq(#byName.desktop_1280x720.kinds, 0, "empty kinds serialize as []")
+			local auditLabels = {}
+			for _, a in data.audits do auditLabels[a.resolution] = true end
+			t.ok(auditLabels["desktop_1280x720"] and auditLabels.console_ps5_1920x1080 and auditLabels.phone_notch_844x390, "device audits join the gate audits")
+			for _, row in data.deviceMatrix do
+				t.contains(row.capture or "", row.name .. ".png")
+				t.ok(fs.isFile(root .. "/caps/" .. row.name .. ".png"), "capture for " .. row.name)
+			end
+			local captureNames = {}
+			for _, cap in data.captures do captureNames[cap.name] = cap.ok end
+			t.eq(captureNames["console_ps5_1920x1080.png"], true)
+			t.eq(captureNames["mobile_667x375.png"], true, "the standard captures still run")
+
+			local consoleOnly = runJson({ "gate", ".", "--seconds", "0.2", "--console", "--json" }, 0, root)
+			t.eq(#consoleOnly.deviceMatrix, 2)
+			t.eq(consoleOnly.deviceMatrix[1].name, "console_xbox_1280x720")
+			local plain = runJson({ "gate", ".", "--seconds", "0.2", "--json" }, 0, root)
+			t.eq(plain.deviceMatrix, nil, "no deviceMatrix without the flags")
+
+			run({ "gate", ".", "--seconds", "0.2", "--console", "--strict-ui" }, 1, root)
+			run({ "gate", ".", "--seconds", "0.2", "--console", "--write-baseline", "base.json" }, 0, root)
+			run({ "gate", ".", "--seconds", "0.2", "--console", "--strict-ui", "--baseline", "base.json" }, 0, root)
+			writeFiles(root .. "/staged", { ["src/server/Clean.luau"] = "return 1" })
+			local booted = runJson({ "gate", ".", "--overlay", "staged", "--baseline", "boot", "--console", "--strict-ui", "--seconds", "0.2", "--json" }, 0, root)
+			t.ok(booted.baseline.ui.known > 0, "--baseline boot audits the same console devices")
+			t.eq(booted.baseline.ui.new, 0)
+			local text = run({ "gate", ".", "--seconds", "0.2", "--console" }, 0, root)
+			t.contains(text.stdout, "device console_ps5_1920x1080: gamepad ps5 (10ft)")
+		end)
+	end)
+
+	local BURST = [[evalServer:for i = 1, 60 do Instance.new("Part").Parent = workspace end]]
+
+	t.slow("gate runs --probe-module and --device-matrix together; --players 0 --device-matrix is a usage error", function()
+		withProject({ ["src/shared/Good.luau"] = "return { value = 1 }" }, function(root)
+			local data = runJson({
+				"gate", ".", "--seconds", "0.1", "--probe-module", "src/shared/Good.luau", "--device-matrix", "--json",
+			}, 0, root)
+			t.eq(data.probe.ok, true)
+			t.eq(#data.deviceMatrix, 6)
+			run({ "gate", ".", "--players", "0", "--device-matrix" }, 2, root)
+		end)
+	end)
+
+	t.slow("gate --diff-overlay with --console reports a console-only regression", function()
+		withProject(SHOP, function(root)
+			writeFiles(root .. "/corner", {
+				["src/client/Main.client.luau"] = SHOP_CLIENT .. [[
+local score = Instance.new("TextLabel")
+score.Name = "CornerScore"
+score.Text = "score"
+score.Size = UDim2.fromOffset(100, 30)
+score.Position = UDim2.fromOffset(2, 2)
+score.Parent = gui
+]],
+			})
+			local args = { "gate", ".", "--overlay", "corner", "--seconds", "0.2", "--diff-overlay", "--json" }
+			t.eq(runJson(args, 0, root).diff.ok, true)
+			table.insert(args, "--console")
+			local data = runJson(args, 1, root)
+			t.eq(data.diff.ok, false)
+			t.contains(table.concat(data.failReasons, ","), "diff:")
+		end)
+	end)
+
+	t.slow("gate fails when --capture-dir cannot be written and claims no capture path", function()
+		withProject({}, function(root)
+			local data = runJson({
+				"gate", ".", "--seconds", "0.1", "--device-matrix", "--capture-dir", "default.project.json", "--json",
+			}, 1, root)
+			t.contains(table.concat(data.failReasons, ","), "capture:")
+			t.eq(data.captures[1].ok, false)
+			for _, row in data.deviceMatrix do
+				t.eq(row.capture, nil)
+			end
+		end)
+	end)
+
+	t.slow("gate measures --act and --scenario gameplay against instance and Highlight budgets", function()
+		withProject({
+			["burst.luau"] = [[
+local ctx = ...
+ctx.sim:evalServer("for i = 1, 40 do Instance.new('Folder').Parent = workspace end")
+ctx.sim:step(1 / 30)
+]],
+		}, function(root)
+			local args = { "gate", ".", "--seconds", "0.1", "--max-frame-instances", "30", "--strict-perf", "--audit-vfx", "--json" }
+			t.eq(runJson(args, 0, root).profile.measured.maxFrameInstances <= 30, true)
+			for _, extra in { { "--act", BURST }, { "--scenario", "burst.luau" } } do
+				local withExtra = table.clone(args)
+				table.move(extra, 1, 2, #withExtra + 1, withExtra)
+				local data = runJson(withExtra, 1, root)
+				t.ok(data.profile.measured.maxFrameInstances >= 40, extra[1] .. " burst measured")
+				t.eq(data.vfxAudit.metrics.maxFrameInstances, data.profile.measured.maxFrameInstances)
+				t.eq(data.vfxAudit.ok, false)
+				t.contains(table.concat(data.failReasons, ","), "strictPerf")
+			end
+			local capped = runJson({
+				"gate", ".", "--seconds", "0.1", "--json", "--act",
+				[[evalServer:for i = 1, 256 do Instance.new("Highlight").Parent = workspace end; step:1]],
+			}, 1, root)
+			t.contains(table.concat(capped.failReasons, ","), "exceeds hard cap 255")
+		end)
+	end)
+
+	t.slow("--act rejects malformed gamepad and stick suffixes", function()
+		withProject({}, function(root)
+			for _, token in { "gamepad:ButtonA:oops:BAD", "stick:L:1,,0:bad" } do
+				local data = runJson({ "inspect", ".", "--seconds", "0.1", "--act", token, "--json" }, 1, root)
+				t.eq(data.act.ok, false, token)
+			end
+		end)
+	end)
+
+	t.slow("gate --audit-map/--audit-vfx report and --strict-map fails; --map-sheet and --vfx-sheet render", function()
+		withProject({
+			["src/server/Main.server.luau"] = [[
+local loose = Instance.new("Part")
+loose.Name = "Loose"
+loose.Parent = workspace
+local emitter = Instance.new("ParticleEmitter")
+emitter.Parent = loose
+]],
+		}, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.1", "--strict", "--audit-map", "--audit-vfx", "--json" }, 0, root)
+			t.eq(data.mapAudit.issues[1].kind, "loose_unanchored")
+			t.ok(data.vfxAudit.metrics.activeParticles > 0)
+			t.ok(data.wallSeconds > data.bootSeconds and data.bootSeconds > 0)
+			local strict = runJson({ "gate", ".", "--seconds", "0.1", "--strict-map", "--json" }, 1, root)
+			t.contains(table.concat(strict.failReasons, ","), "strictMap:")
+			writeFiles(root, { ["src/client/Main.client.luau"] = [[
+local gui = Instance.new("ScreenGui")
+gui.IgnoreGuiInset = true
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+local cover = Instance.new("Frame")
+cover.Size = UDim2.fromScale(1,1)
+cover.BackgroundColor3 = Color3.new(1,0,0)
+cover.Parent = gui
+]] })
+			local function sheet(name, ...)
+				local result = runJson({ "capture", ".", "--map-sheet", name, "--resolution", "320x180",
+					"--no-telemetry", "--json", ... }, 0, root)
+				t.eq(result.frames, 6)
+				return result.view
+			end
+			t.eq(sheet("map.png"), "server")
+			t.eq(sheet("hud.png", "--view", "client:1"), "client:1")
+			t.eq(sheet("clean.png", "--view", "client:1", "--no-hud"), "client:1")
+			-- The HUD covers every tile in solid red. Only the six angle badges differ.
+			local badges = process.exec(findPython(), { "-c", [[
+from PIL import Image
+im = Image.open("hud.png")
+tiles = [im.crop((x,y,x+100,y+30)).tobytes() for y in (0,180) for x in (0,320,640)]
+assert len(set(tiles)) == 6, "missing or repeated view label"
+]] }, { cwd = root })
+			t.ok(badges.ok, badges.stderr)
+			t.ok(fs.readFile(root .. "/map.png") ~= fs.readFile(root .. "/hud.png"))
+			t.ok(fs.readFile(root .. "/clean.png") ~= fs.readFile(root .. "/hud.png"))
+			run({ "capture", ".", "--seconds", "0.1", "--vfx-sheet", "vfx.png", "--frames", "2" }, 0, root)
+			t.ok(fs.isFile(root .. "/map.png") and fs.isFile(root .. "/vfx.png"))
+		end)
+	end)
+
+	t.slow("gate --audit-vfx excludes boot and detached Highlights, includes between-step allocations", function()
+		withProject({ ["src/server/Main.server.luau"] = [[
+game:GetService("RunService").Heartbeat:Once(function()
+	for i = 1, 600 do Instance.new("Folder") end
+	for i = 1, 30 do workspace:GetDescendants() end
+end)
+]] }, function(root)
+			local args = { "gate", ".", "--seconds", "0.1", "--audit-vfx", "--max-frame-instances", "500", "--json",
+				"--act", [[evalServer:local f = Instance.new("Folder") for i=1,256 do Instance.new("Highlight").Parent=f end]] }
+			local clean = runJson(args, 0, root)
+			t.ok(clean.profile.maxFrameInstances >= 600)
+			t.eq(clean.vfxAudit.metrics.residentHighlights, 0)
+			t.eq(clean.vfxAudit.metrics.instancesByClass.Folder, 1)
+			t.eq(clean.vfxAudit.metrics.maxFrameGetDescendants, 0)
+			args[#args] = [[evalServer:for i=1,600 do Instance.new("Folder") end]]
+			local burst = runJson(args, 1, root)
+			t.contains(table.concat(burst.failReasons, ","), "vfxAudit:")
+			t.eq(burst.vfxAudit.metrics.maxFrameInstances, 600)
+			t.eq(burst.vfxAudit.metrics.instancesCreated, 600)
+			t.eq(burst.vfxAudit.metrics.instancesByClass.Folder, 600)
+		end)
+	end)
+
+	t.slow("gate --audit-vfx errors fail without --strict-perf and --strict enforces the Highlight cap", function()
+		withProject({}, function(root)
+			local data = runJson({ "gate", ".", "--seconds", "0.1", "--audit-vfx", "--max-frame-instances", "1",
+				"--act", BURST .. "; step:1", "--json" }, 1, root)
+			t.contains(table.concat(data.failReasons, ","), "vfxAudit:")
+			local capped = runJson({ "gate", ".", "--seconds", "0.1", "--strict", "--audit-vfx", "--json", "--act",
+				[[evalServer:for i = 1, 256 do Instance.new("Highlight").Parent = workspace end; step:1]],
+			}, 1, root)
+			t.contains(table.concat(capped.failReasons, ","), "exceeds hard cap 255")
+			t.contains(table.concat(capped.failReasons, ","), "vfxAudit:")
+		end)
+	end)
+
+	t.slow("gate wait baseline detects a wait moving between clients", function()
+		local scriptPath = "src/client/Main.client.luau"
+		local waitFor = [[if game.Players.LocalPlayer.Name == "Player%d" then workspace:WaitForChild("Missing") end]]
+		withProject({ [scriptPath] = waitFor:format(1) }, function(root)
+			run({ "gate", ".", "--players", "2", "--seconds", "0.1", "--write-baseline", "base.json" }, 0, root)
+			writeFiles(root, { [scriptPath] = waitFor:format(2) })
+			local data = runJson({ "gate", ".", "--players", "2", "--seconds", "0.1",
+				"--strict-waits", "--baseline", "base.json", "--json" }, 1, root)
+			t.eq({ data.baseline.waits.new, data.baseline.waits.fixed }, { 1, 1 })
+		end)
+	end)
+
+	t.slow("BUILD.json supplies stable version and unknown builds omit dirty", function()
+		withProject({ ["src/cli.luau"] = "" }, function(root)
+			local function invoke(...)
+				return process.exec(luneExecutable(), { "run", ROOT .. "/src/cli.luau", "--", ... },
+					{ cwd = root, env = { RBXSIM_ROOT = root } }).stdout
+			end
+			local meta = serde.decode("json", invoke("gate", "missing", "--json")).meta
+			t.eq(meta.sha, "unknown")
+			t.eq(meta.dirty, nil)
+			t.contains(invoke("--version"), "rbxsim 0.9.0 (unknown)")
+			writeFiles(root, { ["BUILD.json"] = '{"sha":"abc1234","dirty":true}' })
+			t.contains(invoke("--version"), "rbxsim 0.9.0 (abc1234-dirty)")
+			writeFiles(root, { ["BUILD.json"] = '{"sha":"abc1234","dirty":false}' })
+			t.eq(serde.decode("json", invoke("gate", "missing", "--json")).meta.dirty, false)
+		end)
+	end)
+
+	t.slow("--json wraps unhandled errors and --version reports the build SHA", function()
+		local data = runJson({ "gate", "no_such_project_dir", "--json" }, 1)
+		t.eq(data.ok, false)
+		t.ok(#data.error > 0)
+		t.ok(data.meta.version and data.meta.sha)
+		local git = process.exec("git", { "rev-parse", "--short", "HEAD" }, { cwd = ROOT })
+		if git.ok then
+			local sha = string.match(git.stdout, "%x+")
+			t.eq(data.meta.sha, sha)
+			t.contains(run({ "--version" }, 0).stdout, sha)
 		end
 	end)
 end

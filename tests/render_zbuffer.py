@@ -5,13 +5,16 @@ Plain asserts, exit 0 on pass / non-zero on failure, no pytest needed:
 
 Camera sits at (0, 2, 0) looking down -Z, so "depth d" below means world z = -d.
 """
+import io
 import os
 import sys
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import Renderer  # noqa: E402
+from render import Renderer, make_sheet  # noqa: E402
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -229,6 +232,136 @@ def test_richtext_tags_stripped_in_gui_render():
     # Left quarter of the label box should stay pure white (no literal "<font" characters rendered there).
     left_strip = arr[25:55, 22:45, :3]
     assert np.all(left_strip == 255), "literal RichText XML tag leaked into rendered GUI"
+
+
+BASE_CAMERA = {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70}
+TOP_CAMERA = {"pos": [0, 10, 0], "right": [1, 0, 0], "up": [0, 0, -1], "look": [0, -1, 0], "fov": 70}
+
+
+def shot(parts=(), camera=BASE_CAMERA, **extra):
+    snap = {"meta": {"viewport": [W, H]}, "camera": camera, "lighting": {"clockTime": 14.0},
+            "parts": list(parts), **extra}
+    r = Renderer(snap, no_telemetry=True)
+    return r, np.array(r.render().convert("RGB")).astype(int)
+
+
+def gui_item(rect, **extra):
+    return {"rect": rect, "clip": [0, 0, W, H], "zIndex": 1, "displayOrder": 0,
+            "bgColor": [0, 0, 0], "bgTransparency": 0, "text": "", **extra}
+
+
+def test_uigradient_transparent_centre_reveals_3d_world():
+    _, world = shot([wall()])
+    gradient = {"rotation": 0, "offset": [0, 0], "transparency": [[0, 0], [0.4, 1], [0.6, 1], [1, 0]],
+                "color": [[0, [1, 1, 1]], [1, [1, 1, 1]]]}
+    _, veiled = shot([wall()], gui=[gui_item([0, 0, W, H], gradient=gradient)])
+    mid = (H // 2, W // 2)
+    assert np.array_equal(veiled[mid], world[mid]), "transparent gradient centre hid the 3D world"
+    assert veiled[H // 2, 1].sum() < 20 < world[H // 2, 1].sum(), "opaque gradient edge missing"
+
+
+def test_uigradient_color_tints_background():
+    gradient = {"color": [[0, [1, 0.5, 0]], [1, [1, 0.5, 0]]]}
+    pill = gui_item([100, 100, 100, 40], bgColor=[0.2, 0.4, 0.6], gradient=gradient,
+                    text="Play", textColor=[1, 1, 1])
+    _, image = shot(gui=[pill])
+    assert tuple(image[110, 110]) == (51, 51, 0)
+    assert (image[100:140, 100:200].min(axis=2) > 220).any(), "no light text pixels"
+
+
+def test_canvasgroup_group_alpha_blends():
+    _, world = shot()
+    _, faded = shot(gui=[gui_item([100, 100, 100, 100], bgColor=[1, 1, 1], groupAlpha=0.5)])
+    expect = (world[150, 150] + 255) / 2
+    assert np.abs(faded[150, 150] - expect).max() <= 2, f"{faded[150, 150]} != {expect}"
+
+
+def test_ps5_button_glyphs_render_ascii():
+    buttons = {"ButtonCross": "X", "ButtonSquare": "SQ", "ButtonTriangle": "TRI", "ButtonCircle": "O",
+               "ButtonA": "X", "ButtonX": "SQ", "ButtonY": "TRI", "ButtonB": "O"}
+    gui = [gui_item([32 + 70 * i, 100, 64, 64], bgTransparency=1,
+                    image=f"rbxasset://textures/ui/Controls/ps5/{key}.png")
+           for i, key in enumerate(buttons)]
+    with patch.object(ImageDraw.ImageDraw, "text", autospec=True, side_effect=ImageDraw.ImageDraw.text) as draw:
+        _, image = shot(gui=gui)
+    assert [call.args[2] for call in draw.call_args_list] == list(buttons.values())
+    for (x, y, w, h), key in zip((g["rect"] for g in gui), buttons):
+        assert (image[y:y + h, x:x + w].min(axis=2) > 220).any(), f"no light glyph pixels for {key}"
+
+
+def test_sheet_draws_one_label_per_panel_in_input_order():
+    snaps = [
+        {"camera": BASE_CAMERA, "meta": {"simTime": 2.07, "frame": 126, "errorCount": 0}},
+        {"camera": dict(BASE_CAMERA, label="North")},
+        {"camera": BASE_CAMERA, "label": "Overview"},
+    ]
+    for i, snap in enumerate(snaps):
+        snap["lighting"] = {"clockTime": 8 + 6 * i}
+    out = io.BytesIO()
+    out.name = "sheet.png"
+    with patch.object(ImageDraw.ImageDraw, "text", autospec=True, side_effect=ImageDraw.ImageDraw.text) as draw:
+        make_sheet(snaps, out, 3, 3, 240, 100, debug_ui=False)
+    assert sorted(call.args[2] for call in draw.call_args_list) == ["North", "Overview", "t=2.07s · f=126 | errs=0"]
+    with Image.open(out) as sheet:
+        for i, snap in enumerate(snaps):
+            tile = sheet.crop((240 * i, 35, 240 * (i + 1), 100))
+            frame = Renderer(snap, 240, 100, no_telemetry=True).render().convert("RGB")
+            assert tile.tobytes() == frame.crop((0, 35, 240, 100)).tobytes(), f"tile {i} is out of order"
+
+
+def test_night_ambient_and_point_light_keep_geometry_visible():
+    lighting = {"clockTime": 21, "brightness": 0.5, "ambient": [0.01, 0.01, 0.01],
+                "outdoorAmbient": [0.01, 0.01, 0.01]}
+    facade = part((0, 2, -10), (6, 6, 1), (1, 1, 1))
+    light = {"kind": "PointLight", "pos": [0, 2, -2], "range": 7, "brightness": 12, "color": [1, 0, 0]}
+    r, unlit = shot([facade], lighting=lighting)
+    _, lit = shot([facade], lighting=lighting, lights=[light])
+    _, dark = shot([dict(facade, color=[0.16, 0.16, 0.16])], lighting=lighting)
+    row, col = px(r, (0, 2, -9.5))
+    assert 58 <= unlit[row, col].min() <= unlit[row, col].max() <= 66, unlit[row, col]
+    assert 24 <= dark[row, col].min() <= dark[row, col].max() < unlit[row, col].min(), dark[row, col]
+    assert lit[row, col, 0] > unlit[row, col, 0] + 8, "point light has no effect beyond its authored range"
+    assert np.array_equal(lit[row, col, 1:], unlit[row, col, 1:])
+    assert np.array_equal(lit[0, 0], unlit[0, 0]) and unlit[0, 0].max() < 40, "night sky is too bright"
+
+
+def test_live_particles_and_trails_are_depth_tested():
+    particle = {"pos": [0, 3, -10], "size": 1.5, "color": [1, 0, 1], "alpha": 1, "rot": 0, "shape": "circle"}
+    trail = {"points": [{"p0": [x, 3.6, -10], "p1": [x, 2.4, -10], "color": [0, 1, 1], "alpha": 1}
+                        for x in (-1.5, 1.5)]}
+    near_wall, far_wall = wall(5), wall(20)
+    for name, extra in (("particles", {"particles": [particle]}), ("trails", {"trails": [trail]})):
+        _, clear = shot([far_wall])
+        _, live = shot([far_wall], **extra)
+        assert not np.array_equal(live, clear), f"{name} never drew"
+        _, blocked = shot([near_wall])
+        r, hidden = shot([near_wall], **extra)
+        row, col = px(r, (0, 3, -10))
+        assert np.array_equal(hidden[row, col], blocked[row, col]), f"{name} drew through a wall"
+
+
+def test_neon_glows_and_is_occluded():
+    lamp = dict(part((0, 3, -10), (1, 1, 1), (0.1, 1.0, 0.1)), material="Neon")
+    plain = dict(lamp, material="Plastic")
+    r, glow = shot([lamp])
+    _, flat = shot([plain])
+    row, col = px(r, (0.8, 3, -10))  # just outside the part's silhouette
+    assert glow[row, col, 1] > flat[row, col, 1], "no Neon bloom beside the part"
+    _, blocked = shot([wall(5)])
+    _, hidden = shot([wall(5), lamp])
+    assert np.array_equal(blocked, hidden), "hidden Neon bled through the wall"
+
+
+def test_specialmesh_sphere_and_cylinder_silhouettes():
+    block = part((0, 0, 0), (4, 4, 4), DUMMY_C)
+    r, sky = shot(camera=TOP_CAMERA)
+    corner, mid = px(r, (1.85, 2, 1.85)), px(r, (0, 2, 0))
+    _, boxed = shot([block], camera=TOP_CAMERA)
+    assert not np.array_equal(boxed[corner], sky[corner])
+    for kind in ("Sphere", "Cylinder"):
+        _, img = shot([dict(block, mesh={"kind": kind, "scale": [1, 1, 1]})], camera=TOP_CAMERA)
+        assert not np.array_equal(img[mid], sky[mid]), f"{kind} mesh did not draw"
+        assert np.array_equal(img[corner], sky[corner]), f"{kind} mesh drew a box corner"
 
 
 if __name__ == "__main__":

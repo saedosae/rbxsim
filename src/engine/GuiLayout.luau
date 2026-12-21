@@ -10,8 +10,13 @@
 	    ScreenGui with IgnoreGuiInset=false reports (0,0), and inside an
 	    IgnoreGuiInset=true ScreenGui reports (0,-36).
 
-	Per ScreenGui, the effective inset is Vector2.zero when IgnoreGuiInset is
-	true, otherwise guiInset (default Vector2(0, 36)).
+	Per ScreenGui (see screenInsetMode):
+	  * ScreenInsets.None: full viewport, no top-bar or device insets.
+	  * DeviceSafeInsets: left/right/bottom device insets, no top-bar inset.
+	  * CoreUISafeInsets (default): guiInset (default Vector2(0, 36)) plus device
+	    insets; with IgnoreGuiInset=true it behaves as DeviceSafeInsets.
+	  * TopbarSafeInsets: the top-bar strip between the left/right device insets.
+	safeInsets.top models the top bar itself, so only CoreUISafeInsets applies it.
 ]]
 
 local D = require("../core/Datatypes")
@@ -157,22 +162,247 @@ end
 
 function GuiLayout.new()
 	local self = setmetatable({}, GuiLayout)
-	self._cache = setmetatable({}, { __mode = "k" })
+	self._cache = setmetatable({}, { __mode = "k" }) -- playerGui -> assembled result
+	self._screenCache = setmetatable({}, { __mode = "k" }) -- ScreenGui -> solved screen
+	self._owner = setmetatable({}, { __mode = "kv" }) -- descendant -> ScreenGui it was solved under
 	return self
 end
 
-function GuiLayout:invalidate()
-	table.clear(self._cache)
+-- Properties that never move or reorder anything: every reader takes them live from the instance.
+-- GroupTransparency (solved into groupAlpha) and Name (SortOrder.Name) are deliberately absent.
+local NON_LAYOUT_PROPS = {}
+for name in
+	string.gmatch(
+		"BackgroundColor3 BackgroundTransparency BorderColor3 TextColor3 TextTransparency TextStrokeColor3 "
+			.. "TextStrokeTransparency ImageColor3 ImageTransparency Image Color Transparency GroupColor3 Active "
+			.. "AutoButtonColor Selectable NextSelectionUp NextSelectionDown NextSelectionLeft NextSelectionRight "
+			.. "SelectionOrder SelectionBehaviorUp SelectionBehaviorDown SelectionBehaviorLeft SelectionBehaviorRight "
+			.. "SelectionGroup",
+		"%S+"
+	)
+do
+	NON_LAYOUT_PROPS[name] = true
+end
+
+function GuiLayout:_dirtyScreen(sg: any)
+	self._screenCache[sg] = nil
+	table.clear(self._cache) -- reassembly is cheap; other screens stay solved
+end
+
+-- invalidate() drops everything; invalidate(inst, propKey?) drops only the ScreenGui(s) inst is or was in.
+function GuiLayout:invalidate(inst: any?, propKey: string?)
+	if inst == nil then
+		table.clear(self._cache)
+		table.clear(self._screenCache)
+		return
+	end
+	if propKey ~= nil then
+		if NON_LAYOUT_PROPS[propKey] then
+			return
+		end
+		-- Text only moves geometry through AutomaticSize; TextBounds is computed on demand.
+		if propKey == "Text" and enumName(get(inst, "AutomaticSize"), "None") == "None" then
+			return
+		end
+	end
+	local previous = self._owner[inst]
+	if previous then
+		self:_dirtyScreen(previous)
+	end
+	local node = inst
+	while node ~= nil do
+		if isA(node, "ScreenGui") then
+			self:_dirtyScreen(node)
+			break
+		end
+		node = get(node, "Parent")
+	end
+end
+
+local computeSize
+
+-- Text area of an object: its size minus any UIPadding.
+local function textArea(obj: any, w: number, h: number, childScale: number): (number, number)
+	local pad = findChildOfClass(obj, "UIPadding")
+	if pad then
+		w -= udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
+		h -= udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
+	end
+	return math.max(0, w), math.max(0, h)
+end
+
+local function plainText(obj: any): string
+	local text = tostring(get(obj, "Text", ""))
+	if get(obj, "RichText", false) == true then
+		text = (string.gsub((string.gsub(text, "<br%s*/?>", "\n")), "<[^>]*>", ""))
+	end
+	return text
+end
+
+-- Width/height of plain text at font size ts (0.56em average glyph, 1.15 line height).
+local function measureText(text: string, ts: number, wrapped: boolean, maxW: number): (number, number)
+	local lines, widest = 0, 0
+	for _, line in string.split(text, "\n") do
+		local lw = (utf8.len(line) or #line) * ts * 0.56
+		widest = math.max(widest, lw)
+		lines += if wrapped and maxW > 4 then math.max(1, math.ceil(lw / maxW)) else 1
+	end
+	if wrapped and maxW > 4 then
+		widest = math.min(widest, math.max(0, maxW - 2))
+	end
+	return math.ceil(widest) + 2, math.ceil(lines * ts * 1.15)
+end
+
+-- Largest TextScaled font size that fits w x h (Roblox caps at 100 unless UITextSizeConstraint says otherwise).
+local function scaledTextSize(obj: any, text: string, w: number, h: number, childScale: number): number
+	local lo, hi = 1, 100 * childScale
+	local limit = findChildOfClass(obj, "UITextSizeConstraint")
+	if limit then
+		lo = (get(limit, "MinTextSize", 1) or 1) * childScale
+		hi = math.max(lo, (get(limit, "MaxTextSize", 100) or 100) * childScale)
+	end
+	local wrapped = get(obj, "TextWrapped", false) == true
+	local best = lo
+	for _ = 1, 12 do
+		local mid = (lo + hi) / 2
+		local tw, th = measureText(text, mid, wrapped, w)
+		if tw <= w + 1 and th <= h + 1 then
+			best, lo = mid, mid
+		else
+			hi = mid
+		end
+	end
+	return best
+end
+
+local function estimateTextSize(obj: any, maxW: number, childScale: number): (number, number)
+	local text = plainText(obj)
+	if text == "" then
+		return 0, 0
+	end
+	local ts = (get(obj, "TextSize", 14) or 14) * childScale
+	return measureText(text, ts, get(obj, "TextWrapped", false) == true, maxW)
+end
+
+-- Forward declaration helper for automatic sizing on list/grid containers.
+local function measureAutoChildren(obj: any, baseW: number, baseH: number, childScale: number, depth: number): (number, number)
+	if depth > 12 then
+		return baseW, baseH
+	end
+	local auto = enumName(get(obj, "AutomaticSize"), "None")
+	if auto == "None" then
+		return baseW, baseH
+	end
+	local w, h = baseW, baseH
+	if hasText(obj) then
+		local tw, th = estimateTextSize(obj, w, childScale)
+		if auto == "X" or auto == "XY" then
+			w = math.max(w, tw)
+		end
+		if auto == "Y" or auto == "XY" then
+			h = math.max(h, th)
+		end
+	end
+	local guiChildren, layout = {}, nil
+	for _, c in children(obj) do
+		if isA(c, "GuiObject") and get(c, "Visible", true) ~= false then
+			table.insert(guiChildren, c)
+		elseif (isA(c, "UIListLayout") or isA(c, "UIGridLayout")) and layout == nil then
+			layout = c
+		end
+	end
+	if #guiChildren > 0 then
+		local childCtx = { size = Vector2.new(math.max(w, 1), math.max(h, 1)), scale = childScale, depth = depth + 1 }
+		local pad = findChildOfClass(obj, "UIPadding")
+		local pl, pr, pt, pb = 0, 0, 0, 0
+		if pad then
+			pl = udimPx(get(pad, "PaddingLeft"), w, childScale)
+			pr = udimPx(get(pad, "PaddingRight"), w, childScale)
+			pt = udimPx(get(pad, "PaddingTop"), h, childScale)
+			pb = udimPx(get(pad, "PaddingBottom"), h, childScale)
+		end
+		if layout and isA(layout, "UIListLayout") then
+			local vertical = enumName(get(layout, "FillDirection"), "Vertical") == "Vertical"
+			local gap = udimPx(get(layout, "Padding"), if vertical then h else w, childScale)
+			local total, cross = 0, 0
+			for i, c in guiChildren do
+				local cs = computeSize(c, childCtx)
+				local main = if vertical then cs.Y else cs.X
+				local cr = if vertical then cs.X else cs.Y
+				total += main + (if i > 1 then gap else 0)
+				cross = math.max(cross, cr)
+			end
+			local cw = (if vertical then cross else total) + pl + pr
+			local ch = (if vertical then total else cross) + pt + pb
+			if auto == "X" or auto == "XY" then w = math.max(w, cw) end
+			if auto == "Y" or auto == "XY" then h = math.max(h, ch) end
+		elseif layout and isA(layout, "UIGridLayout") then
+			local availW, availH = math.max(0, w - pl - pr), math.max(0, h - pt - pb)
+			local cellU, padU = get(layout, "CellSize"), get(layout, "CellPadding")
+			local cellW = if cellU then udimPx(cellU.X, availW, childScale) else 100
+			local cellH = if cellU then udimPx(cellU.Y, availH, childScale) else 100
+			local padX = if padU then udimPx(padU.X, availW, childScale) else 5
+			local padY = if padU then udimPx(padU.Y, availH, childScale) else 5
+			local horizontal = enumName(get(layout, "FillDirection"), "Horizontal") == "Horizontal"
+			local maxCells = get(layout, "FillDirectionMaxCells", 0)
+			local n = #guiChildren
+			local step = if horizontal then cellW + padX else cellH + padY
+			local room = if horizontal then availW + padX else availH + padY
+			local perLine = if step > 0 then math.max(1, math.floor(room / step)) else n
+			if type(maxCells) == "number" and maxCells > 0 then
+				-- An axis that grows automatically is not limited by the base size.
+				local grows = string.find(auto, if horizontal then "X" else "Y", 1, true) ~= nil
+				perLine = if grows then maxCells else math.min(perLine, maxCells)
+			end
+			local along, across = math.min(n, perLine), math.ceil(n / perLine)
+			local cols = if horizontal then along else across
+			local rows = if horizontal then across else along
+			local cw = cols * cellW + (cols - 1) * padX + pl + pr
+			local ch = rows * cellH + (rows - 1) * padY + pt + pb
+			if auto == "X" or auto == "XY" then w = math.max(w, cw) end
+			if auto == "Y" or auto == "XY" then h = math.max(h, ch) end
+		else
+			local maxR, maxB = 0, 0
+			for _, c in guiChildren do
+				local cs = computeSize(c, childCtx)
+				local pos = get(c, "Position")
+				local ap = get(c, "AnchorPoint", ZERO2)
+				local ax = if pos then udimPx(pos.X, w, childScale) else 0
+				local ay = if pos then udimPx(pos.Y, h, childScale) else 0
+				local lx = ax - ap.X * cs.X
+				local ly = ay - ap.Y * cs.Y
+				maxR = math.max(maxR, lx + cs.X)
+				maxB = math.max(maxB, ly + cs.Y)
+			end
+			if auto == "X" or auto == "XY" then w = math.max(w, maxR + pl + pr) end
+			if auto == "Y" or auto == "XY" then h = math.max(h, maxB + pt + pb) end
+		end
+	end
+	return w, h
 end
 
 -- Size of a GuiObject before layout positioning. Returns size, childScale.
-local function computeSize(obj: any, ctx: any): (any, number)
+computeSize = function(obj: any, ctx: any): (any, number)
 	local s = get(obj, "Size")
 	local w, h = 100, 100
 	if s then
-		w = udimPx(s.X, ctx.size.X, ctx.scale)
-		h = udimPx(s.Y, ctx.size.Y, ctx.scale)
+		local constraint = enumName(get(obj, "SizeConstraint"), "RelativeXY")
+		local baseX = if constraint == "RelativeYY" then ctx.size.Y else ctx.size.X
+		local baseY = if constraint == "RelativeXX" then ctx.size.X else ctx.size.Y
+		w = udimPx(s.X, baseX, ctx.scale)
+		h = udimPx(s.Y, baseY, ctx.scale)
 	end
+	local childScale = ctx.scale
+	local uiScale = findChildOfClass(obj, "UIScale")
+	local scaleFactor = 1
+	if uiScale then
+		local k = get(uiScale, "Scale", 1)
+		if type(k) == "number" then
+			scaleFactor = k
+			childScale *= k
+		end
+	end
+	w, h = measureAutoChildren(obj, w, h, ctx.scale, ctx.depth or 0)
 	local sizeC = findChildOfClass(obj, "UISizeConstraint")
 	if sizeC then
 		local mn = get(sizeC, "MinSize", ZERO2)
@@ -201,16 +431,8 @@ local function computeSize(obj: any, ctx: any): (any, number)
 			end
 		end
 	end
-	local childScale = ctx.scale
-	local uiScale = findChildOfClass(obj, "UIScale")
-	if uiScale then
-		local k = get(uiScale, "Scale", 1)
-		if type(k) == "number" then
-			w *= k
-			h *= k
-			childScale *= k
-		end
-	end
+	w *= scaleFactor
+	h *= scaleFactor
 	return Vector2.new(math.max(0, w), math.max(0, h)), childScale
 end
 
@@ -399,13 +621,18 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 	for _, it in items do
 		state.treeSeq += 1
 		local obj = it.inst
+		local groupAlpha = ctx.groupAlpha or 1
+		if isA(obj, "CanvasGroup") then
+			groupAlpha *= 1 - math.clamp(get(obj, "GroupTransparency", 0), 0, 1)
+		end
 		local rec = {
 			inst = obj,
 			screenGui = sg,
 			absPos = it.topLeft,
 			absSize = it.size,
 			absRot = ctx.rot + (get(obj, "Rotation", 0) or 0),
-			effectiveVisible = ctx.visible and get(obj, "Visible", true) ~= false and not (isA(obj, "CanvasGroup") and (get(obj, "GroupTransparency", 0) or 0) >= 1),
+			effectiveVisible = ctx.visible and get(obj, "Visible", true) ~= false and groupAlpha > 0.001,
+			groupAlpha = groupAlpha,
 			zIndex = get(obj, "ZIndex", 1),
 			effectiveZIndex = 0,
 			clipRect = ctx.clip,
@@ -465,13 +692,30 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			visible = rec.effectiveVisible,
 			rot = rec.absRot,
 			clip = clip,
+			groupAlpha = rec.groupAlpha,
 		}, sg, result, state)
 	end
 end
 
-local function cacheKey(viewport: any, guiInset: any?): string
+local function cacheKey(viewport: any, guiInset: any?, safe: any?): string
 	local ins = if guiInset then `{guiInset.X},{guiInset.Y}` else "default"
-	return `{viewport.X}x{viewport.Y}|{ins}`
+	local sk = if safe then `{safe.top or 0},{safe.left or 0},{safe.right or 0},{safe.bottom or 0}` else "none"
+	return `{viewport.X}x{viewport.Y}|{ins}|{sk}`
+end
+
+-- rbxsim-owned GUI (the simulated core TouchGui) is flagged with a raw __rbxsimInternal field.
+local function isInternal(inst: any): boolean
+	return type(inst) == "table" and rawget(inst, "__rbxsimInternal") == true
+end
+GuiLayout.isInternal = isInternal
+
+-- Effective ScreenInsets mode: IgnoreGuiInset=true turns CoreUISafeInsets into DeviceSafeInsets.
+local function screenInsetMode(sg: any): string
+	local mode = enumName(get(sg, "ScreenInsets"), "CoreUISafeInsets")
+	if mode == "CoreUISafeInsets" and get(sg, "IgnoreGuiInset", false) == true then
+		return "DeviceSafeInsets"
+	end
+	return mode
 end
 
 -- Appends one LayerCollector's records to `order` in paint order (Sibling or Global ZIndex).
@@ -492,9 +736,69 @@ local function appendPaintOrder(sg: any, recs: { any }, order: { any })
 	end
 end
 
+function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: any?, displayOrder: number)
+	local enabled = get(sg, "Enabled", true) ~= false
+	local mode = screenInsetMode(sg)
+	local baseInset = guiInset or DEFAULT_TOPBAR
+	local inset = if mode == "CoreUISafeInsets" then baseInset else ZERO2
+	local sl, sr, sb = 0, 0, 0
+	if safe and mode ~= "None" then
+		sl, sr, sb = safe.left or 0, safe.right or 0, safe.bottom or 0
+	end
+	local rootRect
+	if mode == "TopbarSafeInsets" then
+		local barH = if baseInset.Y > 0 then baseInset.Y else DEFAULT_TOPBAR.Y
+		rootRect = rect(sl, 0, math.max(0, viewport.X - sl - sr), barH)
+		sb = 0
+	else
+		rootRect = rect(
+			inset.X + sl,
+			inset.Y,
+			math.max(0, viewport.X - inset.X - sl - sr),
+			math.max(0, viewport.Y - inset.Y - sb)
+		)
+	end
+	local solved = { records = {}, contentSizes = {}, order = {} }
+	local state = {
+		treeSeq = 0,
+		paintSeq = 0,
+		recs = {},
+		displayOrder = displayOrder,
+		sgIndex = 0,
+	}
+	self:_processContainer(sg, {
+		pos = Vector2.new(rootRect.x, rootRect.y),
+		size = Vector2.new(rootRect.w, rootRect.h),
+		scale = 1,
+		visible = enabled,
+		rot = 0,
+		clip = rect(0, 0, viewport.X, viewport.Y),
+	}, sg, solved, state)
+	appendPaintOrder(sg, state.recs, solved.order)
+	solved.screen = {
+		rect = rootRect,
+		inset = inset,
+		mode = mode,
+		safe = { left = sl, right = sr, bottom = sb },
+		enabled = enabled,
+		displayOrder = displayOrder,
+		internal = isInternal(sg),
+	}
+	-- Remember every descendant (layouts and constraints too) so removing one dirties this screen.
+	local function own(node: any)
+		self._owner[node] = sg
+		for _, c in children(node) do
+			own(c)
+		end
+	end
+	own(sg)
+	return solved
+end
+
 function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 	viewport = viewport or DEFAULT_VIEWPORT
-	local key = cacheKey(viewport, guiInset)
+	local safe = self.safeInsets
+	local key = cacheKey(viewport, guiInset, safe)
 	local cached = self._cache[playerGui]
 	if cached and cached.key == key then
 		return cached.result
@@ -502,7 +806,7 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 
 	local result = {
 		records = {}, -- GuiObject -> record
-		screens = {}, -- ScreenGui -> { rect, inset, enabled, displayOrder }
+		screens = {}, -- ScreenGui -> { rect, inset, mode, safe, enabled, displayOrder }
 		contentSizes = {}, -- UILayout -> Vector2
 		order = {}, -- records in global paint order (bottom -> top)
 		viewport = viewport,
@@ -524,33 +828,23 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 
 	for sgIndex, entry in screenGuis do
 		local sg = entry.inst
-		local enabled = get(sg, "Enabled", true) ~= false
-		local ignoreInset = get(sg, "IgnoreGuiInset", false) == true
-		local inset = if ignoreInset then ZERO2 else (guiInset or DEFAULT_TOPBAR)
-		local rootRect = rect(inset.X, inset.Y, math.max(0, viewport.X - inset.X), math.max(0, viewport.Y - inset.Y))
-		result.screens[sg] = {
-			rect = rootRect,
-			inset = inset,
-			enabled = enabled,
-			displayOrder = entry.order,
-		}
-		local state = {
-			treeSeq = 0,
-			paintSeq = 0,
-			recs = {},
-			displayOrder = entry.order,
-			sgIndex = sgIndex,
-		}
-		self:_processContainer(sg, {
-			pos = Vector2.new(rootRect.x, rootRect.y),
-			size = Vector2.new(rootRect.w, rootRect.h),
-			scale = 1,
-			visible = enabled,
-			rot = 0,
-			clip = rect(0, 0, viewport.X, viewport.Y),
-		}, sg, result, state)
-
-		appendPaintOrder(sg, state.recs, result.order)
+		local solved = self._screenCache[sg]
+		if not solved or solved.key ~= key then
+			solved = self:_solveScreen(sg, viewport, guiInset, safe, entry.order)
+			solved.key = key
+			self._screenCache[sg] = solved
+		end
+		result.screens[sg] = solved.screen
+		for obj, rec in solved.records do
+			result.records[obj] = rec
+		end
+		for layout, size in solved.contentSizes do
+			result.contentSizes[layout] = size
+		end
+		for _, rec in solved.order do
+			rec.sgIndex = sgIndex
+			table.insert(result.order, rec)
+		end
 	end
 
 	self._cache[playerGui] = { key = key, result = result }
@@ -562,7 +856,7 @@ function GuiLayout:_record(inst: any, playerGui: any, viewport: any?, guiInset: 
 	local res = self:computeAll(playerGui, viewport, guiInset)
 	local rec = res.records[inst]
 	if rec == nil and res.screens[inst] == nil and res.contentSizes[inst] == nil then
-		self._cache[playerGui] = nil
+		self:invalidate()
 		res = self:computeAll(playerGui, viewport, guiInset)
 		rec = res.records[inst]
 	end
@@ -616,6 +910,39 @@ function GuiLayout:getAbsoluteContentSize(layoutInst: any, playerGui: any, viewp
 	return res.contentSizes[layoutInst] or ZERO2
 end
 
+-- Estimated rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
+function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiInset: any?): (number, number, boolean)
+	local text = plainText(obj)
+	if text == "" then
+		return 0, 0, true
+	end
+	local rec = self:_record(obj, playerGui, viewport, guiInset)
+	if not rec then
+		local tw, th = estimateTextSize(obj, 0, 1)
+		return tw, th, true
+	end
+	local sc = rec.childScale or 1
+	local w, h = textArea(obj, rec.absSize.X, rec.absSize.Y, sc)
+	local tw, th
+	if get(obj, "TextScaled", false) == true then
+		local ts = scaledTextSize(obj, text, w, h, sc)
+		tw, th = measureText(text, ts, get(obj, "TextWrapped", false) == true, w)
+	else
+		tw, th = estimateTextSize(obj, w, sc)
+	end
+	return tw, th, tw <= w + 1 and th <= h + 1
+end
+
+function GuiLayout:getTextBounds(obj: any, playerGui: any, viewport: any?, guiInset: any?)
+	local tw, th = self:_textMetrics(obj, playerGui, viewport, guiInset)
+	return Vector2.new(tw, th)
+end
+
+function GuiLayout:getTextFits(obj: any, playerGui: any, viewport: any?, guiInset: any?): boolean
+	local _, _, fits = self:_textMetrics(obj, playerGui, viewport, guiInset)
+	return fits
+end
+
 ---------------------------------------------------------------------------
 -- Hit testing, draw list, audit
 ---------------------------------------------------------------------------
@@ -627,6 +954,24 @@ end
 local function screenEnabled(res, rec): boolean
 	local scr = res.screens[rec.screenGui]
 	return scr ~= nil and scr.enabled
+end
+
+-- BasePlayerGui:GetGuiObjectsAtPosition. Unlike hitTest (screen space, like GetMouseLocation),
+-- x/y are AbsolutePosition space (top-bar inset excluded). Top-most first; Active is ignored.
+function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): { any }
+	local res = self:computeAll(playerGui, viewport, guiInset)
+	local sx, sy = x + res.topInset.X, y + res.topInset.Y
+	local out = {}
+	for i = #res.order, 1, -1 do
+		local rec = res.order[i]
+		if rec.effectiveVisible and screenEnabled(res, rec) then
+			local r = visibleRect(rec)
+			if r.w > 0 and r.h > 0 and sx >= r.x and sx < r.x + r.w and sy >= r.y and sy < r.y + r.h then
+				table.insert(out, rec.inst)
+			end
+		end
+	end
+	return out
 end
 
 function GuiLayout:hitTest(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): any?
@@ -648,6 +993,35 @@ local function color3Array(c: any, default: { number }): { number }
 		return { c.R, c.G, c.B }
 	end
 	return default
+end
+
+local function keypoints(sequence: any, map: (any) -> any, default: any): { any }
+	local out = {}
+	for _, point in get(sequence, "Keypoints", {}) do
+		table.insert(out, { point.Time, map(point.Value) })
+	end
+	if #out == 0 then
+		return { { 0, default }, { 1, default } }
+	end
+	return out
+end
+
+local function gradientOf(inst: any): any?
+	local gradient = findChildOfClass(inst, "UIGradient")
+	if not gradient or get(gradient, "Enabled", true) == false then
+		return nil
+	end
+	local offset = get(gradient, "Offset", ZERO2)
+	return {
+		rotation = get(gradient, "Rotation", 0),
+		offset = { offset.X, offset.Y },
+		transparency = keypoints(get(gradient, "Transparency"), function(v)
+			return v
+		end, 0),
+		color = keypoints(get(gradient, "Color"), function(v)
+			return color3Array(v, { 1, 1, 1 })
+		end, { 1, 1, 1 }),
+	}
 end
 
 local function recordToDrawItem(rec: any): any
@@ -684,7 +1058,7 @@ local function recordToDrawItem(rec: any): any
 		yAlign = enumName(get(inst, "TextYAlignment"), "Center")
 	end
 	local clip = rec.clipRect
-	return {
+	local item = {
 		id = tostring(get(inst, "__simId", "")),
 		name = tostring(get(inst, "Name", "")),
 		className = tostring(get(inst, "ClassName", "")),
@@ -709,7 +1083,19 @@ local function recordToDrawItem(rec: any): any
 		textXAlign = xAlign,
 		textYAlign = yAlign,
 		interactive = isInteractive(inst),
+		internal = isInternal(rec.screenGui) or nil,
+		groupAlpha = rec.groupAlpha or 1,
+		gradient = gradientOf(inst),
 	}
+	if isA(inst, "ImageLabel") or isA(inst, "ImageButton") then
+		local image = tostring(get(inst, "Image", ""))
+		if image ~= "" then
+			item.image = image
+			item.imageTransparency = get(inst, "ImageTransparency", 0)
+			item.imageColor = color3Array(get(inst, "ImageColor3"), { 1, 1, 1 })
+		end
+	end
+	return item
 end
 
 function GuiLayout:buildDrawList(playerGui: any, viewport: any?, guiInset: any?): { any }
@@ -777,7 +1163,42 @@ local function textOverflows(rec: any, text: string): boolean
 	return lines * textSize * 1.1 > h * 1.25 + 6
 end
 
-function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any }
+local BACKDROP_SHARE = 0.85 -- elements this large are backdrops, not content
+
+local function isAncestor(a: any, b: any): boolean
+	local node = get(b, "Parent")
+	while node ~= nil do
+		if node == a then
+			return true
+		end
+		node = get(node, "Parent")
+	end
+	return false
+end
+
+local function related(a: any, b: any): boolean
+	return isAncestor(a, b) or isAncestor(b, a)
+end
+
+local function isOpaque(rec: any): boolean
+	return get(rec.inst, "BackgroundTransparency", 0) < 0.2 and (rec.groupAlpha or 1) > 0.8
+end
+
+local function isTextShown(inst: any): boolean
+	return hasText(inst) and tostring(get(inst, "Text", "")) ~= "" and get(inst, "TextTransparency", 0) < 0.9
+end
+
+-- Something a player can actually see: background, text or image.
+local function paintsSomething(inst: any): boolean
+	if get(inst, "BackgroundTransparency", 0) < 0.9 or isTextShown(inst) then
+		return true
+	end
+	return isA(inst, "ImageLabel") and tostring(get(inst, "Image", "")) ~= "" and get(inst, "ImageTransparency", 0) < 0.9
+end
+
+-- opts (optional): { mode = "touch"|"gamepad"|"desktop", isConsole, touchControlsEnabled,
+--   safeInsets = { top, bottom, left, right } }. Without opts only the device-agnostic rules run.
+function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: any?): { any }
 	local res = self:computeAll(playerGui, viewport, guiInset)
 	local vp = res.viewport
 	local issues = {}
@@ -792,21 +1213,15 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 	end
 
 	local buttonsByParent = {}
-	local textByParent = {}
+	local textByScreen, textScreens = {}, {} -- screens kept in paint order for stable output
+	local indexOf = {}
 	local smallScreen = vp.X <= 900 or vp.Y <= 500
-	local hasMultiOrder, firstOrder = false, nil
-	for _, scr in res.screens do
-		if scr.enabled then
-			if firstOrder == nil then
-				firstOrder = scr.displayOrder
-			elseif scr.displayOrder ~= firstOrder then
-				hasMultiOrder = true
-				break
-			end
-		end
+	local touchCheck = smallScreen
+	if opts and opts.mode then
+		touchCheck = opts.mode == "touch"
 	end
 	for index, rec in res.order do
-		if not (rec.effectiveVisible and screenEnabled(res, rec)) then
+		if not (rec.effectiveVisible and screenEnabled(res, rec)) or isInternal(rec.screenGui) then
 			continue
 		end
 		local inst = rec.inst
@@ -830,7 +1245,7 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 		local vr = visibleRect(rec)
 		local onScreen = vr.w > 0 and vr.h > 0
 
-		if smallScreen and isControl and onScreen and get(inst, "Interactable", true) ~= false then
+		if touchCheck and isControl and onScreen and get(inst, "Interactable", true) ~= false then
 			if w > 1 and h > 1 and math.min(vr.w, vr.h) < 36 then
 				push("warning", "small_touch_target", rec, string.format("touch target %.0fx%.0f is under 36px", vr.w, vr.h))
 			end
@@ -838,25 +1253,39 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 
 		local isText = isA(inst, "TextLabel") or isA(inst, "TextButton")
 		if isText and onScreen and textStr ~= "" and get(inst, "TextTransparency", 0) < 0.9 then
-			local parent = get(inst, "Parent")
-			if parent then
-				textByParent[parent] = textByParent[parent] or {}
-				table.insert(textByParent[parent], rec)
+			if w * h < vp.X * vp.Y * BACKDROP_SHARE then
+				local list = textByScreen[rec.screenGui]
+				if not list then
+					list = {}
+					textByScreen[rec.screenGui] = list
+					table.insert(textScreens, list)
+				end
+				indexOf[rec] = index
+				table.insert(list, rec)
 			end
 			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec, textStr) then
 				push("warning", "text_overflow", rec, string.format("text does not fit in %.0fx%.0f", w, h))
 			end
 		end
 
-		if isButton and onScreen and hasMultiOrder then
+		if isButton and onScreen then
 			local cx, cy = vr.x + vr.w * 0.5, vr.y + vr.h * 0.5
 			for j = index + 1, #res.order do
 				local later = res.order[j]
-				if later.displayOrder > rec.displayOrder and later.effectiveVisible and screenEnabled(res, later) then
+				if later.effectiveVisible and screenEnabled(res, later) and not isInternal(later.screenGui) then
 					local o = visibleRect(later)
+					local covers
+					if later.displayOrder > rec.displayOrder then
+						covers = get(later.inst, "BackgroundTransparency", 0) < 0.85 or isInteractive(later.inst)
+					else
+						covers = isOpaque(later)
+							and not related(inst, later.inst)
+							-- sibling buttons are reported as overlapping_buttons
+							and not (isA(later.inst, "GuiButton") and get(later.inst, "Parent") == get(inst, "Parent"))
+					end
 					if
-						cx >= o.x and cx < o.x + o.w and cy >= o.y and cy < o.y + o.h
-						and (get(later.inst, "BackgroundTransparency", 0) < 0.85 or isInteractive(later.inst))
+						covers
+						and cx >= o.x and cx < o.x + o.w and cy >= o.y and cy < o.y + o.h
 						and o.w * o.h < vp.X * vp.Y * 0.90 -- full-screen menus cover the HUD on purpose
 					then
 						push("warning", "occluded_interactive", rec, `covered by {fullName(later.inst)}`)
@@ -900,28 +1329,152 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?): { any 
 		end
 	end
 
-	for _, list in textByParent do
+	if opts then
+		self:_auditDevice(res, opts, push)
+	end
+
+	-- True when an opaque element painted between a and b hides their shared area (e.g. a modal panel).
+	local function hiddenBetween(a: any, b: any, area: any): boolean
+		for k = indexOf[a] + 1, indexOf[b] - 1 do
+			local mid = res.order[k]
+			if mid.screenGui == a.screenGui and mid.effectiveVisible and isOpaque(mid) and not isAncestor(mid.inst, a.inst) then
+				local r = visibleRect(mid)
+				if r.x <= area.x and r.y <= area.y and r.x + r.w >= area.x + area.w and r.y + r.h >= area.y + area.h then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	for _, list in textScreens do
 		for i = 1, #list do
 			for j = i + 1, #list do
 				local a, b = list[i], list[j]
-				if isA(a.inst, "GuiButton") and isA(b.inst, "GuiButton") then
-					continue -- reported as overlapping_buttons
-				end
 				local ra, rb = visibleRect(a), visibleRect(b)
 				local inter = intersect(ra, rb)
 				local share = inter.w * inter.h / math.min(ra.w * ra.h, rb.w * rb.h)
-				if share > 0.30 then
+				if share <= 0.30 or related(a.inst, b.inst) then
+					continue
+				end
+				if
+					isA(a.inst, "GuiButton")
+					and isA(b.inst, "GuiButton")
+					and get(a.inst, "Parent") == get(b.inst, "Parent")
+				then
+					continue -- reported as overlapping_buttons
+				end
+				if not hiddenBetween(a, b, inter) then
 					push(
 						"warning",
 						"overlapping_text",
 						b,
-						string.format("text overlaps sibling %s by %.0f%%", tostring(get(a.inst, "Name", "?")), share * 100)
+						string.format("text overlaps %s by %.0f%%", tostring(get(a.inst, "Name", "?")), share * 100)
 					)
 				end
 			end
 		end
 	end
 	return issues
+end
+
+local CONSOLE_MIN_TEXT = 14 -- floor; grows to 2% of viewport height
+local TV_TITLE_SAFE = 0.05
+
+-- Touch (notch, thumbstick, jump) and console (TV overscan, 10ft text) rules for audit(..., opts).
+function GuiLayout:_auditDevice(res: any, opts: any, push: any)
+	local vp = res.viewport
+	local mode = opts.mode
+	local safe = opts.safeInsets or {}
+	local zones = {}
+	if mode == "touch" and opts.touchControlsEnabled == true then
+		local thumb, jump = nil, nil
+		for _, rec in res.order do
+			if isInternal(rec.screenGui) then
+				local name = get(rec.inst, "Name")
+				if name == "DynamicThumbstickFrame" then
+					thumb = thumb or visibleRect(rec)
+				elseif name == "JumpButton" then
+					jump = jump or visibleRect(rec)
+				end
+			end
+		end
+		thumb = thumb or rect(20 + (safe.left or 0), vp.Y - (safe.bottom or 0) - 150, 130, 130)
+		table.insert(zones, { rect = thumb, label = "thumbstick" })
+		if jump then
+			table.insert(zones, { rect = jump, label = "jump button" })
+		end
+	end
+	local tvSafe = rect(vp.X * TV_TITLE_SAFE, vp.Y * TV_TITLE_SAFE, vp.X * (1 - 2 * TV_TITLE_SAFE), vp.Y * (1 - 2 * TV_TITLE_SAFE))
+	local tenFoot = mode == "gamepad" and opts.isConsole == true
+	local minText = math.max(CONSOLE_MIN_TEXT, math.floor(vp.Y * 0.02))
+	for _, rec in res.order do
+		if not (rec.effectiveVisible and screenEnabled(res, rec)) or isInternal(rec.screenGui) then
+			continue
+		end
+		local inst = rec.inst
+		local vr = visibleRect(rec)
+		if vr.w <= 0 or vr.h <= 0 then
+			continue
+		end
+		local control = isA(inst, "GuiButton") or isA(inst, "TextBox")
+		local content = control
+			or (
+				(isA(inst, "TextLabel") or isA(inst, "ImageLabel"))
+				and vr.w * vr.h < vp.X * vp.Y * BACKDROP_SHARE
+				and paintsSomething(inst)
+			)
+		local what = if control then "control" else tostring(get(inst, "ClassName", "element"))
+		if mode == "touch" and content then
+			local l, r, t, b = safe.left or 0, safe.right or 0, safe.top or 0, safe.bottom or 0
+			local scr = res.screens[rec.screenGui]
+			local hits = {}
+			if l > 0 and vr.x < l then
+				table.insert(hits, "left")
+			end
+			if r > 0 and vr.x + vr.w > vp.X - r then
+				table.insert(hits, "right")
+			end
+			if t > 0 and vr.y < t and scr.mode ~= "TopbarSafeInsets" then
+				table.insert(hits, "top")
+			end
+			if b > 0 and vr.y + vr.h > vp.Y - b then
+				table.insert(hits, "bottom")
+			end
+			if #hits > 0 then
+				push("warning", "notch_unsafe", rec, `{what} overlaps the device {table.concat(hits, "/")} safe inset`)
+			end
+		end
+		if control then
+			for _, zone in zones do
+				local o = intersect(vr, zone.rect)
+				if o.w > 0 and o.h > 0 then
+					push("warning", "thumbstick_overlap", rec, string.format("control overlaps the touch %s zone by %.0fx%.0f", zone.label, o.w, o.h))
+				end
+			end
+		end
+		if tenFoot then
+			if content and (vr.x < tvSafe.x or vr.y < tvSafe.y or vr.x + vr.w > tvSafe.x + tvSafe.w or vr.y + vr.h > tvSafe.y + tvSafe.h) then
+				push("warning", "tv_overscan", rec, `{what} is outside the 5% TV title-safe margin`)
+			end
+			if isTextShown(inst) then
+				local text = plainText(inst)
+				local chars = utf8.len(text) or #text
+				if chars > 2 then
+					local size = get(inst, "TextSize", 14) * (rec.childScale or 1)
+					if get(inst, "TextScaled", false) == true then
+						if get(inst, "TextWrapped", false) == true then
+							size = scaledTextSize(inst, text, rec.absSize.X, rec.absSize.Y, rec.childScale or 1)
+						else
+							size = math.min(rec.absSize.Y * 0.8, rec.absSize.X / math.max(1, chars * 0.52))
+						end
+					end
+					if size < minText then
+						push("warning", "console_small_text", rec, string.format("text renders at %.0fpx, under %dpx on a 10ft TV", size, minText))
+					end
+				end
+			end
+		end
+	end
 end
 
 return GuiLayout

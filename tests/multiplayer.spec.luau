@@ -376,4 +376,53 @@ return function(t)
 			end, "Negative timestep")
 		end)
 	end)
+
+	t.test("Replication serialises tables like Roblox: metatables, sparse and mixed arrays, numeric keys", function()
+		withGame({
+			["src/server/Shapes.server.luau"] = [[
+				local probe = Instance.new("RemoteFunction")
+				probe.Name = "Shapes"
+				probe.Parent = game:GetService("ReplicatedStorage")
+				probe.OnServerInvoke = function(_, data)
+					local m, s, x, n = data.meta, data.sparse, data.mixed, data.numeric
+					return table.concat({
+						tostring(m and m.hp), tostring(m and getmetatable(m)),
+						tostring(#s), tostring(s[3]),
+						tostring(#x), tostring(x.extra),
+						tostring(n["5"]), tostring(n[5]),
+					}, ",")
+				end
+			]],
+		}, { players = 1 }, function(sim)
+			local result = sim.clients[1]:eval([[
+				local shapes = game:GetService("ReplicatedStorage"):WaitForChild("Shapes")
+				return shapes:InvokeServer({
+					meta = setmetatable({ hp = 10 }, { __index = {} }),
+					sparse = { "a", [3] = "c" },
+					mixed = { "a", "b", extra = true },
+					numeric = { [5] = "five" },
+				})
+			]])
+			t.eq(result, "10,nil,1,nil,2,nil,five,nil")
+		end)
+	end)
+
+	t.test("InvokeServer waits one latency each way", function()
+		withGame(nil, { players = 1, latencySeconds = 0.25 }, function(sim)
+			sim:advance(1, 30)
+			sim.clients[1]:eval([[
+				local echo = game:GetService("ReplicatedStorage"):WaitForChild("Echo")
+				task.spawn(function()
+					local started = os.clock()
+					_G.echo = echo:InvokeServer(21)
+					_G.elapsed = os.clock() - started
+				end)
+			]])
+			sim:advance(0.4, 60)
+			t.eq(sim.clients[1]:eval("return _G.echo"), nil, "still in flight")
+			sim:advance(0.3, 60)
+			t.eq(sim.clients[1]:eval("return _G.echo"), 42)
+			t.ok(sim.clients[1]:eval("return _G.elapsed") >= 0.5 - 1e-6, "round trip includes both legs")
+		end)
+	end)
 end

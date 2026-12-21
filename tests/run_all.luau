@@ -142,6 +142,21 @@ end
 ---------------------------------------------------------------------------
 
 local passed, failed = 0, 0
+local durations = {}
+local started = os.clock()
+
+-- RBXSIM_SPEC=core (or a comma list) and RBXSIM_TEST=<substring> run a subset while developing;
+-- RBXSIM_TIER=fast skips tests registered with t.slow (CLI subprocesses, Python renderer).
+local onlySpec = process.env.RBXSIM_SPEC
+if onlySpec == "" then
+	onlySpec = nil
+end
+local onlyTest = process.env.RBXSIM_TEST
+if onlyTest == "" then
+	onlyTest = nil
+end
+local fast = process.env.RBXSIM_TIER == "fast"
+local skippedSlow = 0
 
 local function report(ok: boolean, label: string, err: any?)
 	if ok then
@@ -155,15 +170,19 @@ local function report(ok: boolean, label: string, err: any?)
 end
 
 for _, spec in SPECS do
-	-- RBXSIM_SPEC=core (or a comma list) runs a subset while developing.
-	local only = process.env.RBXSIM_SPEC
-	if only and only ~= "" and not string.find("," .. only .. ",", "," .. spec.name .. ",", 1, true) then
+	if onlySpec and not string.find("," .. onlySpec .. ",", "," .. spec.name .. ",", 1, true) then
 		continue
 	end
 	local tests = {}
+	local function register(name: string, fn: () -> (), slow: boolean?)
+		table.insert(tests, { name = name, fn = fn, slow = slow == true })
+	end
 	local t = setmetatable({
 		test = function(name: string, fn: () -> ())
-			table.insert(tests, { name = name, fn = fn })
+			register(name, fn)
+		end,
+		slow = function(name: string, fn: () -> ())
+			register(name, fn, true)
 		end,
 	}, { __index = Assert })
 
@@ -176,15 +195,45 @@ for _, spec in SPECS do
 			report(false, spec.name .. "/<register>", regErr)
 		end
 		for _, test in tests do
+			if onlyTest and not string.find(test.name, onlyTest, 1, true) then
+				continue
+			end
+			if fast and test.slow then
+				skippedSlow += 1
+				continue
+			end
+			local label = spec.name .. "/" .. test.name
+			local before = os.clock()
 			local ok, err = xpcall(test.fn, function(e)
 				return tostring(e) .. "\n" .. debug.traceback("", 2)
 			end)
-			report(ok, spec.name .. "/" .. test.name, err)
+			table.insert(durations, { label = label, seconds = os.clock() - before })
+			report(ok, label, err)
 		end
 	end
 end
 
-print(string.format("== %d passed, %d failed", passed, failed))
+if #durations > 0 then
+	table.sort(durations, function(a, b)
+		return a.seconds > b.seconds
+	end)
+	print("== Slowest tests ==")
+	for i = 1, math.min(8, #durations) do
+		print(string.format("  %6.2fs  %s", durations[i].seconds, durations[i].label))
+	end
+end
+
+-- A filter that selects nothing is a failure, never a silent 0/0 pass.
+if passed + failed == 0 and (onlySpec or onlyTest) then
+	report(
+		false,
+		"<filter>",
+		string.format("no tests ran for RBXSIM_SPEC=%s RBXSIM_TEST=%s%s", tostring(onlySpec), tostring(onlyTest),
+			if skippedSlow > 0 then " (all matches are slow tests skipped by RBXSIM_TIER=fast)" else "")
+	)
+end
+
+print(string.format("== %d passed, %d failed, %d slow skipped, %.1fs", passed, failed, skippedSlow, os.clock() - started))
 local success = failed == 0
 
 if not _G.__RBXSIM_EMBEDDED then

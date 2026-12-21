@@ -345,6 +345,15 @@ function D.typeof(value)
 	return typeof(value)
 end
 
+-- Lune's scalar overload ignores the second endpoint. Keep native sequence values.
+for _, name in {"NumberSequence", "ColorSequence"} do
+	local sequence, point = roblox[name], roblox[name.."Keypoint"]
+	D[name] = table.freeze({new = function(a, b)
+		if b == nil then return sequence.new(a) end
+		return sequence.new({point.new(0, a), point.new(1, b)})
+	end})
+end
+
 function D.buildEnvDatatypes(scheduler, customTypes)
 	local env = {}
 	for _, name in {"Vector3","Vector2","Vector3int16","Vector2int16","CFrame","UDim","UDim2","Color3",
@@ -353,6 +362,74 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 		"TweenInfo","RaycastParams","OverlapParams","Random","DateTime","Content"} do
 		env[name] = D[name] or roblox[name]
 	end
+	-- Accept the sim Vector3, a Lune Vector3 and a native Luau vector alike.
+	local function xyz(v)
+		if type(v) == "number" then return v, v, v end
+		return v.X or v.x or 0, v.Y or v.y or 0, v.Z or v.z or 0
+	end
+	local function map1(op)
+		return function(v)
+			local x, y, z = xyz(v)
+			return V.new(op(x), op(y), op(z))
+		end
+	end
+	local function fold(op)
+		return function(first, ...)
+			local x, y, z = xyz(first)
+			for i = 1, select("#", ...) do
+				local bx, by, bz = xyz((select(i, ...)))
+				x, y, z = op(x, bx), op(y, by), op(z, bz)
+			end
+			return V.new(x, y, z)
+		end
+	end
+	local function dot(a, b)
+		local ax, ay, az = xyz(a)
+		local bx, by, bz = xyz(b)
+		return ax*bx + ay*by + az*bz
+	end
+	local function cross(a, b)
+		local ax, ay, az = xyz(a)
+		local bx, by, bz = xyz(b)
+		return V.new(ay*bz - az*by, az*bx - ax*bz, ax*by - ay*bx)
+	end
+	env.vector = table.freeze({
+		create = function(x, y, z) return V.new(x or 0, y or 0, z or 0) end,
+		zero = V.zero,
+		one = V.one,
+		magnitude = function(v) return math.sqrt(dot(v, v)) end,
+		normalize = function(v)
+			local x, y, z = xyz(v)
+			local m = math.sqrt(x*x + y*y + z*z)
+			return V.new(x/m, y/m, z/m)
+		end,
+		dot = dot,
+		cross = cross,
+		abs = map1(math.abs),
+		floor = map1(math.floor),
+		ceil = map1(math.ceil),
+		sign = map1(math.sign),
+		clamp = function(v, lo, hi)
+			local x, y, z = xyz(v)
+			local lx, ly, lz = xyz(lo)
+			local hx, hy, hz = xyz(hi)
+			return V.new(math.clamp(x, lx, hx), math.clamp(y, ly, hy), math.clamp(z, lz, hz))
+		end,
+		min = fold(math.min),
+		max = fold(math.max),
+		lerp = function(a, b, t)
+			local ax, ay, az = xyz(a)
+			local bx, by, bz = xyz(b)
+			return V.new(ax + (bx-ax)*t, ay + (by-ay)*t, az + (bz-az)*t)
+		end,
+		angle = function(a, b, axis)
+			if dot(a, a) == 0 or dot(b, b) == 0 then return 0 end
+			local c = cross(a, b)
+			local ang = math.atan2(c.Magnitude, dot(a, b))
+			if axis and dot(c, axis) < 0 then return -ang end
+			return ang
+		end,
+	})
 	env.typeof = function(value)
 		return (customTypes and customTypes[value]) or D.typeof(value)
 	end
@@ -360,6 +437,18 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 	env.tick = function() return scheduler:unixNow() end
 	env.os = table.clone(os)
 	env.os.clock = env.time
+	-- Virtual epoch: wall-clock APIs advance with simulated time, not real time.
+	if scheduler and scheduler.epoch then
+		env.os.time = function(t)
+			if t ~= nil then return os.time(t) end
+			return math.floor(scheduler:unixNow())
+		end
+		local SimDateTime = table.clone(D.DateTime)
+		SimDateTime.now = function()
+			return D.DateTime.fromUnixTimestampMillis(math.floor(scheduler:unixNow() * 1000))
+		end
+		env.DateTime = table.freeze(SimDateTime)
+	end
 	local task = scheduler:makeTaskLib("legacy")
 	env.wait, env.delay, env.spawn = task.wait, task.delay, task.spawn
 	return env

@@ -15,7 +15,9 @@ local Json = require("./core/Json")
 local Fingerprint = require("./engine/Fingerprint")
 local ProjectLoader = require("./engine/ProjectLoader")
 
-local VERSION = "0.8.0"
+local VERSION = "0.9.0"
+local runEpoch = os.time()
+local scenarioExercised = false
 local Vector2 = Datatypes.Vector2
 
 ---------------------------------------------------------------------------
@@ -63,6 +65,35 @@ local function findRoot(): string
 end
 
 local rbxsimRoot = findRoot()
+local cachedBuild
+local function buildInfo()
+	if not cachedBuild then
+		local function git(args)
+			local ok, result = pcall(process.exec, "git", args, { cwd = rbxsimRoot })
+			return if ok and result.ok then result.stdout:match("^%s*(.-)%s*$") else nil
+		end
+		-- A stable mirror may itself sit inside an unrelated Git checkout.
+		local sha, dirty
+		if fs.isDir(rbxsimRoot .. "/.git") or fs.isFile(rbxsimRoot .. "/.git") then
+			sha = git({ "rev-parse", "--short", "HEAD" })
+			local status = sha and sha ~= "" and git({ "status", "--porcelain" })
+			if status then dirty = status ~= "" end
+		end
+		if dirty == nil then
+			local ok, build = pcall(function()
+				return serde.decode("json", fs.readFile(rbxsimRoot .. "/BUILD.json"))
+			end)
+			if ok and type(build) == "table" and type(build.sha) == "string" and build.sha:match("^%x+$")
+				and type(build.dirty) == "boolean" then
+				sha, dirty = build.sha, build.dirty
+			else
+				sha = "unknown"
+			end
+		end
+		cachedBuild = { version = VERSION, sha = sha, dirty = dirty }
+	end
+	return cachedBuild
+end
 
 ---------------------------------------------------------------------------
 -- Argument parsing
@@ -92,6 +123,7 @@ local BOOLEAN = {
 	["no-watch"] = true,
 	force = true,
 	["no-telemetry"] = true,
+	["no-hud"] = true,
 	overview = true,
 	["exploit-remotes"] = true,
 	["no-churn"] = true,
@@ -108,6 +140,12 @@ local BOOLEAN = {
 	["trace-loads"] = true,
 	["allow-missing-analyzer"] = true,
 	["_isolated-worker"] = true,
+	console = true,
+	["device-matrix"] = true,
+	["audit-map"] = true,
+	["strict-map"] = true,
+	["audit-vfx"] = true,
+	["no-smoke"] = true,
 }
 local VALUE_OPTS = {
 	players = true,
@@ -123,6 +161,13 @@ local VALUE_OPTS = {
 	out = true,
 	png = true,
 	sheet = true,
+	["map-sheet"] = true,
+	["anim-sheet"] = true,
+	["vfx-sheet"] = true,
+	frames = true,
+	step = true,
+	["signal-behavior"] = true,
+	["max-frame-instances"] = true,
 	cols = true,
 	mp4 = true,
 	script = true,
@@ -225,17 +270,22 @@ Usage:
                            [--resolutions 1280x720,800x450,667x375] [--analyze] [--capture-dir DIR]
                            [--analyze-scope touched|all] [--analyze-max N] [--scenario file.luau] [--no-telemetry]
                            [--luau-lsp PATH] [--strict-analyze] [--mobile-touch] [--act STR]...
+                           [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+                           [--max-frame-instances N] [--no-smoke]
                            [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--strict-waits]
                            [--strict-perf] [--strict] [--baseline none|boot|FILE] [--write-baseline FILE]
                            [--fuzz-remotes] [--fuzz-steps N] [--seed N] [--diff-overlay] [--probe-module PATH]
-                           [--isolate] [--chunk-warn-lines N] [--chunk-warn-kb N] [--no-studio|--prod] [--json]
+                           [--isolate] [--chunk-warn-lines N] [--chunk-warn-kb N] [--console] [--device-matrix]
+                           [--no-studio|--prod] [--json]
   rbxsim boot    <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--profile] [--audit-resolutions 1280x720,844x390] [--no-studio|--prod] [--json]
   rbxsim test    <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]...
                            [--profile] [--allow-errors] [--json]
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
-                           [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--overview]
+                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png] [--frames N] [--step S]
+                           [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--no-hud] [--overview]
+                           --map-sheet defaults to --view server. --no-hud hides screen GUI in client captures.
   rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]... [--diff-act]
                            [--filter TEXT] [--max-gui N] [--audit] [--no-studio|--prod] [--json]
@@ -256,6 +306,10 @@ gate --analyze defaults to "touched" with --overlay, otherwise "all". It checks 
   --strict-analyze fails on warnings. --luau-lsp PATH pins the binary (also configurable via RBXSIM_LUAU_LSP).
 gate --mobile-touch uses touch input for audits below 900px wide and the mobile capture.
 gate --scenario runs a scenario (same context as `test`) after boot, before the UI audit and captures.
+gate --console adds Xbox 1280x720 + PS5 1920x1080 console audits (tv_overscan, console_small_text) and captures.
+gate --device-matrix audits and captures desktop_1280x720, tablet_1024x768, phone_notch_844x390, phone_se_667x375,
+  console_xbox_1280x720 and console_ps5_1920x1080 with touch (notch_unsafe, thumbstick_overlap) and console rules;
+  --json adds a deviceMatrix array. Device audits join the UI baseline and --strict-ui like resolution audits.
 
 Scenario scripts receive one argument, a table:
   { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts), render(snapshotPath, opts) }
@@ -274,15 +328,23 @@ Usage:
           [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N]
           [--strict-analyze] [--luau-lsp PATH] [--allow-missing-analyzer] [--mobile-touch] [--scenario FILE]
           [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N]
+          [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+          [--max-frame-instances N] [--no-smoke]
           [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--act STR]... [--latency MS]
           [--fail-datastore PAT]... [--baseline none|boot|FILE] [--write-baseline FILE]
           [--diff-overlay] [--fuzz-remotes] [--fuzz-steps N] [--allow-remote PAT]... [--deny-remote PAT]...
           [--remote-types all|event|function] [--probe-module PATH] [--isolate] [--seed N]
-          [--chunk-warn-lines N] [--chunk-warn-kb N] [--no-studio] [--prod] [--json]
+          [--chunk-warn-lines N] [--chunk-warn-kb N] [--console] [--device-matrix] [--no-studio] [--prod] [--json]
+
+--console audits + captures console_xbox_1280x720 and console_ps5_1920x1080 (10ft rules: tv_overscan,
+console_small_text). --device-matrix audits + captures desktop_1280x720, tablet_1024x768,
+phone_notch_844x390, phone_se_667x375 and both consoles; touch presets add notch_unsafe and
+thumbstick_overlap. --json reports them under deviceMatrix.
 
 Fails on: analyze errors (--analyze), a failed scenario/act, runtime errors, new UI issues (--strict-ui),
 new hanging waits (--strict-waits), perf budget breaches (--strict-perf), diff regressions (--diff-overlay),
-or fuzz crashes (--fuzz-remotes). Perf budgets and hanging wait counts only report unless a --strict-* flag is set.
+or fuzz crashes (--fuzz-remotes). --strict includes UI and waits. Only --strict-map fails on map issues.
+--audit-vfx fails on errors. The 255 Highlight hard cap applies even without --strict-perf.
 ]],
 	inspect = [[
 rbxsim inspect - boot and dump GUI, workspace, players, remotes and diagnostics
@@ -375,7 +437,11 @@ local function parseResolutionList(spec: string): { { label: string, w: number, 
 end
 
 local function bootOptions(parsed, extra: any?): any
+	local behavior = (parsed.opts["signal-behavior"] or "immediate"):lower()
+	assert(behavior == "immediate" or behavior == "deferred", "Expected --signal-behavior immediate|deferred")
 	local opts = {
+		epoch = runEpoch,
+		signalBehavior = if behavior == "deferred" then "Deferred" else "Immediate",
 		players = math.floor(toNumber(parsed.opts.players, 1)),
 		overlays = parsed.lists.overlay or {},
 		failAssets = parsed.lists["fail-assets"] or {},
@@ -474,6 +540,10 @@ local function summarizeMeasuredWindow(rawMeasured: any): any?
 		maxStepMs = rawMeasured.maxStepMs or 0,
 		steps = 0,
 	}
+	for _, key in { "maxFrameInstances", "totalInstancesCreated", "instancesByClass", "betweenFrameInstances",
+		"peakResidentHighlights", "peakEnabledHighlights", "peakHighlightsPerView", "bulkMoveCalls", "bulkMoveParts", "peakParticles" } do
+		m[key] = rawMeasured[key]
+	end
 	local samples = rawMeasured.stepSamplesMs
 	if type(samples) == "table" and #samples > 0 then
 		local sorted = table.clone(samples)
@@ -532,6 +602,7 @@ local function summarize(sim: any, parsed): any
 		end
 	end
 	return {
+		simGaps = Json.array(sim:getSimGaps()),
 		errors = Json.array(errors),
 		logs = Json.array(logs),
 		profile = profile,
@@ -539,7 +610,16 @@ local function summarize(sim: any, parsed): any
 	}
 end
 
+local function printGaps(gaps)
+	if not gaps or #gaps == 0 then return end
+	print(string.format("SIM GAPS: %d missing APIs, coverage incomplete", #gaps))
+	for _, gap in gaps do
+		print(string.format("  %s (%d calls)", gap.message or (gap.className .. "." .. gap.member), gap.count))
+	end
+end
+
 local function printSummary(summary: any, wantProfile: boolean, maxLogs: number?)
+	printGaps(summary.simGaps)
 	local logs = summary.logs
 	local limit = maxLogs or 40
 	if #logs > 0 then
@@ -579,7 +659,17 @@ local function printSummary(summary: any, wantProfile: boolean, maxLogs: number?
 end
 
 local function emitJson(value: any)
+	value.meta = table.clone(buildInfo())
+	value.meta.scenarioExercised = scenarioExercised
 	print(Json.encode(value, true))
+end
+
+local function reportError(message)
+	if table.find(process.args, "--json") then
+		emitJson({ ok = false, error = tostring(message) })
+	else
+		print("rbxsim: " .. tostring(message))
+	end
 end
 
 ---------------------------------------------------------------------------
@@ -614,6 +704,7 @@ local function render(snapshotPath: string, opts: any): any
 	add("--png", opts.png)
 	add("--sheet", opts.sheet)
 	add("--cols", opts.cols)
+	add("--max-frames", opts.maxFrames)
 	add("--mp4", opts.mp4)
 	add("--fps", opts.fps)
 	add("--width", opts.width)
@@ -650,6 +741,9 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 	if not ok then
 		return { ok = false, code = -1, stdout = "", stderr = tostring(r) }
 	end
+	if r.ok and not fs.isFile(outPng) then
+		r.ok, r.stderr = false, "Renderer produced no PNG: " .. outPng
+	end
 	return r
 end
 
@@ -662,6 +756,7 @@ end
 local function applyActions(sim: any, parsed, fps: number, opts: any?): any?
 	if #(parsed.lists.act or {}) > 0 then
 		opts = opts or {}
+		scenarioExercised = true
 		return loadAgentTools().runActions(sim, parsed.lists.act, {
 			fps = fps, capture = captureOne,
 			noTelemetry = opts.noTelemetry or parsed.opts["no-telemetry"] == true, view = parsed.opts.view,
@@ -722,6 +817,7 @@ function commands.boot(parsed): number
 			frames = frames,
 			seconds = seconds,
 			wallSeconds = wall,
+			simGaps = summary.simGaps,
 			errors = summary.errors,
 			logs = summary.logs,
 			profile = summary.profile,
@@ -758,6 +854,7 @@ local function scenarioContext(SimWorld: any, projectPath: string, parsed, sim: 
 end
 
 local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
+	scenarioExercised = true
 	return pcall(function()
 		local src = string.gsub(fs.readFile(scenarioPath), "^\239\187\191", "")
 		local chunk = luau.load(src, {
@@ -794,6 +891,7 @@ function commands.test(parsed): number
 			ok = not failed,
 			scenarioError = if ok then nil else tostring(res),
 			wallSeconds = wall,
+			simGaps = summary.simGaps,
 			errors = summary.errors,
 			logs = summary.logs,
 			profile = summary.profile,
@@ -821,7 +919,7 @@ function commands.capture(parsed): number
 	local Snapshot = require("./visual/Snapshot")
 	local fps = toNumber(parsed.opts.fps, 15)
 	local seconds = toNumber(parsed.opts.seconds, 2)
-	local view = parsed.opts.view
+	local view = parsed.opts.view or (if parsed.opts["map-sheet"] then "server" else nil)
 	local width, height
 	if parsed.opts.resolution then
 		width, height = parseResolution(parsed.opts.resolution)
@@ -836,33 +934,62 @@ function commands.capture(parsed): number
 	end
 	local actRes = applyActions(sim, parsed, fps)
 	if actRes and not actRes.ok then
-		print("act: FAIL " .. tostring(actRes.error or "unknown error"))
+		reportError("act: FAIL " .. tostring(actRes.error or "unknown error"))
 		return 1
 	end
 
-	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d.jsonl", os.time())
+	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d_%d.jsonl", os.time(), math.random(1000000000))
 	local lines = {}
 	if parsed.opts.overview == true then
 		-- --overview frames use the computed overview camera.
 		local eye, target = Snapshot.computeOverviewCamera(sim, view)
 		sim:setCamera(eye, target)
 	end
-	local function snap()
-		table.insert(lines, serde.encode("json", Snapshot.capture(sim, view)))
+	local function snap(label)
+		local frame = Snapshot.capture(sim, view)
+		if type(label) == "string" and label ~= "" then frame.label = label end
+		if parsed.opts["no-hud"] then frame.gui = {} end
+		table.insert(lines, serde.encode("json", frame))
 	end
-	snap()
-	stepFor(sim, seconds, fps, snap)
+	local mapSheet, animSheet, vfxSheet = parsed.opts["map-sheet"], parsed.opts["anim-sheet"], parsed.opts["vfx-sheet"]
+	local sheet = mapSheet or animSheet or vfxSheet or parsed.opts.sheet
+	local sheetCount = 0
+	for _, key in { "map-sheet", "anim-sheet", "vfx-sheet", "sheet" } do
+		if parsed.opts[key] then sheetCount += 1 end
+	end
+	assert(sheetCount <= 1, "Choose one contact sheet per capture")
+	if mapSheet then
+		local vm = Snapshot.resolveVM(sim, view)
+		local cameras = Snapshot.computeMapCameras(vm.workspace)
+		for _, label in { "Overview", "Top-Down", "North", "East", "South", "West" } do
+			local camera = cameras[label:lower():gsub("-", "")]
+			sim:setCamera(camera.pos, camera.lookAt, camera.fov)
+			snap(camera.label or camera.name or label)
+		end
+	elseif animSheet or vfxSheet then
+		local count, interval = tonumber(parsed.opts.frames or "6"), tonumber(parsed.opts.step or "0.1")
+		assert(count and count >= 1 and count % 1 == 0, "Expected --frames positive integer")
+		assert(interval and interval > 0 and interval < math.huge, "Expected --step positive seconds")
+		for i = 1, count do
+			if i > 1 then sim:advance(interval, fps) end
+			snap()
+		end
+	else
+		snap()
+		stepFor(sim, seconds, fps, snap)
+	end
 	fs.writeFile(framesPath, table.concat(lines, "\n") .. "\n")
 
 	local png = parsed.opts.png or parsed.opts.out
-	if not png and not parsed.opts.sheet and not parsed.opts.mp4 then
+	if not png and not sheet and not parsed.opts.mp4 then
 		png = "rbxsim_capture.png"
 	end
 	local r = render(framesPath, {
 		png = png,
 		frame = if png then #lines - 1 else nil,
-		sheet = parsed.opts.sheet,
-		cols = parsed.opts.cols,
+		sheet = sheet,
+		cols = if mapSheet then 3 else parsed.opts.cols,
+		maxFrames = if animSheet or vfxSheet then #lines else nil,
 		mp4 = parsed.opts.mp4,
 		fps = fps,
 		width = width,
@@ -871,16 +998,22 @@ function commands.capture(parsed): number
 		noTelemetry = parsed.opts["no-telemetry"] == true,
 	})
 	pcall(fs.removeFile, framesPath)
+	local summary = summarize(sim, parsed)
+	if parsed.opts.json then
+		emitJson({ ok = r.ok, frames = #lines, view = view or Snapshot.defaultView(sim), png = png, sheet = sheet, mp4 = parsed.opts.mp4, errors = summary.errors,
+			simGaps = summary.simGaps, error = if r.ok then nil else r.stderr })
+		return if r.ok then 0 else 1
+	end
+	printGaps(summary.simGaps)
 	if not r.ok then
 		print("render failed (exit " .. tostring(r.code) .. "):\n" .. r.stdout .. r.stderr)
 		return 1
 	end
-	for _, out in { png or "", parsed.opts.sheet or "", parsed.opts.mp4 or "" } do
+	for _, out in { png or "", sheet or "", parsed.opts.mp4 or "" } do
 		if out ~= "" then
 			print("[rbxsim] wrote " .. out)
 		end
 	end
-	local summary = summarize(sim, parsed)
 	print(string.format("[rbxsim] %d frame(s), %d error(s)", #lines, #summary.errors))
 	return 0
 end
@@ -975,7 +1108,18 @@ local function latestMatch(dir: string, pat: string, sub: string?): string?
 		return nil
 	end
 	local entries = fs.readDir(d)
-	table.sort(entries)
+	local function version(name)
+		local major, minor, patch = name:match("(%d+)%.(%d+)%.(%d+)")
+		return tonumber(major) or -1, tonumber(minor) or -1, tonumber(patch) or -1
+	end
+	table.sort(entries, function(a, b)
+		local a1, a2, a3 = version(a)
+		local b1, b2, b3 = version(b)
+		if a1 ~= b1 then return a1 < b1 end
+		if a2 ~= b2 then return a2 < b2 end
+		if a3 ~= b3 then return a3 < b3 end
+		return a < b
+	end)
 	for i = #entries, 1, -1 do
 		if string.match(entries[i], pat) then
 			local candidate = d .. "/" .. entries[i] .. (sub or "")
@@ -1056,7 +1200,8 @@ local function collectProjectRoots(tree: any, projectDir: string): { string }
 		local path = node["$path"]
 		if type(path) == "table" then path = path.optional end
 		if type(path) == "string" then
-			local abs = toAbsolute(prefix .. path)
+			path = normalize(path)
+			local abs = toAbsolute(if path:match("^%a:/") or path:sub(1,1) == "/" then path else prefix .. path)
 			local rel = if pathKey(abs) == pathKey(projectDir) then "." else abs:sub(#prefix + 1)
 			assert(rel == "." or pathKey(abs:sub(1, #prefix)) == pathKey(prefix), "Mapped path escapes project: " .. path)
 			if not seen[pathKey(rel)] then
@@ -1116,7 +1261,7 @@ end
 local function gitTouchedFiles(projDir: string): { string }?
 	local out, seen = {}, {}
 	for _, args in {
-		{ "diff", "--name-only", "--relative", "-z", "HEAD", "--", "." },
+		{ "diff", "--name-only", "--diff-filter=d", "--relative", "-z", "HEAD", "--", "." },
 		{ "ls-files", "--others", "--exclude-standard", "-z", "--", "." },
 	} do
 		local ok, r = pcall(process.exec, "git", args, { cwd = projDir })
@@ -1485,7 +1630,96 @@ end
 -- Boots a clean baseline sim (no overlays), runs the same seconds/scenario/act, audits every
 -- resolution and collects hanging waits. Returns (sim, audits, waits). The sim is left alive so
 -- --diff-overlay can reuse it instead of booting a third sim.
-local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resSpec: string, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
+-- gate --console / --device-matrix: label -> SimWorld device preset, in report order.
+local function device(preset, resolution)
+	return { label = Fingerprint.presetLabel(preset, resolution), preset = preset }
+end
+local CONSOLE_DEVICES = {
+	device("xbox_720", "1280x720"),
+	device("ps5_1080", "1920x1080"),
+}
+local MATRIX_DEVICES = {
+	device("desktop", "1280x720"),
+	device("tablet", "1024x768"),
+	device("phone_notch", "844x390"),
+	device("phone_se", "667x375"),
+	CONSOLE_DEVICES[1],
+	CONSOLE_DEVICES[2],
+}
+local function devicePlan(parsed): { any }
+	if parsed.opts["device-matrix"] == true then
+		return MATRIX_DEVICES
+	elseif parsed.opts.console == true then
+		return CONSOLE_DEVICES
+	end
+	return {}
+end
+
+-- Audits client 1 as each planned device (touch/console rules on); returns audits + matrix rows.
+local function runDeviceAudits(sim: any, plan: { any }): ({ any }, { any })
+	local audits, matrix = Json.array(), Json.array()
+	if #plan == 0 or #(sim.clients or {}) == 0 then
+		return audits, matrix
+	end
+	for _, device in plan do
+		local issues, state = sim:auditDevice(1, device.preset)
+		Fingerprint.tagAuditIssues(device.label, issues)
+		table.insert(audits, { resolution = device.label, device = device.preset, issues = Json.array(issues) })
+		local counts, kinds = {}, Json.array()
+		for _, issue in issues do
+			counts[issue.kind] = (counts[issue.kind] or 0) + 1
+		end
+		for kind, count in counts do
+			table.insert(kinds, { kind = kind, count = count })
+		end
+		table.sort(kinds, function(a, b) return a.kind < b.kind end)
+		table.insert(matrix, {
+			name = device.label,
+			preset = device.preset,
+			viewport = { state.viewport.X, state.viewport.Y },
+			mode = state.mode,
+			controller = state.controllerProfile,
+			console = state.tenFoot == true,
+			safeInsets = state.safeInsets,
+			issueCount = #issues,
+			kinds = kinds,
+			issues = Json.array(issues),
+		})
+	end
+	return audits, matrix
+end
+
+local function runAudits(sim, resolutions, mobileTouch, plan)
+	local audits = Json.array()
+	local total = 0
+	local client = sim.clients[1]
+	if client then
+		for _, r in resolutions do
+			local saved = if mobileTouch and r.w < 900 then client:getDeviceState() else nil
+			local ok, issues = pcall(function()
+				if saved then
+					client:setInputMode("touch")
+					sim.scheduler:flushDeferred()
+				end
+				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h) })
+			end)
+			if saved then client:restoreDeviceState(saved) end
+			sim.scheduler:flushDeferred()
+			if not ok then error(issues, 0) end
+			Fingerprint.tagAuditIssues(r.label, issues)
+			table.insert(audits, { resolution = r.label, issues = Json.array(issues) })
+			total += #issues
+		end
+	end
+	local deviceAudits, matrix = runDeviceAudits(sim, plan)
+	for _, audit in deviceAudits do
+		total += #audit.issues
+		table.insert(audits, audit)
+	end
+	return audits, matrix, total
+end
+
+local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
 	local baseParsed = {
 		opts = parsed.opts,
 		lists = (function()
@@ -1509,29 +1743,8 @@ local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, 
 	if baseAct ~= nil and not baseAct.ok then
 		error("baseline --act failed: " .. tostring(baseAct.error or "unknown error"), 0)
 	end
-	local audits = Json.array()
-	for _, r in parseResolutionList(resSpec) do
-		local issues = {}
-		if #(sim.clients or {}) > 0 then
-			local modes = {}
-			local ok, result = pcall(function()
-				if mobileTouch and r.w < 900 then
-					for _, client in sim.clients do
-						modes[client] = client.inputMode or (client.ctx and client.ctx.inputMode) or "desktop"
-						client:setInputMode("touch")
-					end
-					sim.scheduler:flushDeferred()
-				end
-				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h) })
-			end)
-			for client, mode in modes do client:setInputMode(mode) end
-			if next(modes) then sim.scheduler:flushDeferred() end
-			if not ok then error("baseline UI audit failed: " .. tostring(result), 0) end
-			issues = if type(result) == "table" then result else {}
-		end
-		Fingerprint.tagAuditIssues(r.label, issues)
-		table.insert(audits, { resolution = r.label, issues = Json.array(issues) })
-	end
+	sim:endMeasuredWindow()
+	local audits = runAudits(sim, resolutions, mobileTouch, devicePlan(parsed))
 	local waits = listFrom(sim, "getHangingWaits")
 	Fingerprint.tagWaits(waits)
 	return sim, audits, waits
@@ -1553,6 +1766,7 @@ local function baselineSetFrom(audits: { any }, waits: { any }): any
 end
 
 function commands.gate(parsed): number
+	local gateStarted = os.clock()
 	local projectPath = parsed.positional[2]
 	if not projectPath then
 		error("usage: rbxsim gate <projectPath> [options]")
@@ -1563,7 +1777,14 @@ function commands.gate(parsed): number
 	local players = math.floor(toNumber(parsed.opts.players, 2))
 	local fps = toNumber(parsed.opts.fps, 30)
 	local seconds = toNumber(parsed.opts.seconds, 2)
-	local resSpec = parsed.opts.resolutions or "1280x720,800x450,667x375"
+	local plan = devicePlan(parsed)
+	if players < 1 and (#plan > 0 or parsed.opts["capture-dir"]) then
+		reportError("usage: --console, --device-matrix and --capture-dir require at least one player")
+		return 2
+	end
+	local resSpec = parsed.opts.resolutions or (if parsed.opts["device-matrix"] then "800x450" else "1280x720,800x450,667x375")
+	local maxInstances = tonumber(parsed.opts["max-frame-instances"] or "500")
+	assert(maxInstances and maxInstances >= 0 and maxInstances % 1 == 0, "--max-frame-instances requires a non-negative integer")
 	local maxDesc = toNumber(parsed.opts["max-frame-descendants"], 0)
 	local maxAvgStep = toNumber(parsed.opts["max-avg-step-ms"], 50)
 	local mobileTouch = parsed.opts["mobile-touch"] == true
@@ -1584,11 +1805,11 @@ function commands.gate(parsed): number
 	-- --baseline boot and --diff-overlay both need an overlay to diff against. Fail fast (exit 2)
 	-- before boot/staging rather than running a no-op gate.
 	if parsed.opts["diff-overlay"] == true and not hasOverlay then
-		print("rbxsim: usage: rbxsim gate --diff-overlay requires --overlay")
+		reportError("usage: rbxsim gate --diff-overlay requires --overlay")
 		return 2
 	end
 	if parsed.opts.baseline == "boot" and not hasOverlay then
-		print("rbxsim: usage: rbxsim gate --baseline boot requires --overlay")
+		reportError("usage: rbxsim gate --baseline boot requires --overlay")
 		return 2
 	end
 
@@ -1701,6 +1922,8 @@ function commands.gate(parsed): number
 		pcall(function() psim:destroy() end)
 		probeResult = { ok = probe.ok, error = probe.error, elapsedMs = probe.elapsedMs, modulePath = probe.modulePath }
 		local combinedWithGate = parsed.opts.analyze == true
+			or #plan > 0 or parsed.opts["audit-map"] or parsed.opts["strict-map"] or parsed.opts["audit-vfx"]
+			or parsed.opts["max-frame-instances"] ~= nil
 			or parsed.opts["strict-analyze"] == true
 			or strict or strictUi or strictWaits or strictPerf
 			or parsed.opts["fuzz-remotes"] == true
@@ -1721,6 +1944,12 @@ function commands.gate(parsed): number
 		end
 	end
 
+	if not parsed.opts.scenario and #(parsed.lists.act or {}) == 0 and not parsed.opts["no-smoke"] then
+		local _, root = ProjectLoader.resolveProjectManifest(projectPath)
+		local smoke = root .. "/.rbxsim/smoke.luau"
+		if fs.isFile(smoke) then parsed.opts.scenario = smoke end
+	end
+
 	local runAnalyze = parsed.opts.analyze == true or parsed.opts["strict-analyze"] == true
 	local analyzeResult = { ran = false, ok = true, status = "no_targets", scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = Json.array(), errors = Json.array(), output = "" }
 	if runAnalyze then
@@ -1736,45 +1965,23 @@ function commands.gate(parsed): number
 		bootOpts.breadcrumbPath = breadcrumbPath
 	end
 	local sim = bootWorld(SimWorld, projectPath, bootOpts)
-	sim:markBootComplete()
-	sim:beginMeasuredWindow() -- reset so only the main step window counts toward gameplay perf
+	local bootSeconds = os.clock() - started
+	sim:beginMeasuredWindow()
 	local frames = stepFor(sim, seconds, fps)
-	local measured = sim:endMeasuredWindow()
-	local wall = os.clock() - started
-
 	local scenarioResult = nil
 	if parsed.opts.scenario then
 		local scenarioPath = parsed.opts.scenario
 		local okRun, res = runScenario(scenarioPath, scenarioContext(SimWorld, projectPath, parsed, sim))
-		scenarioResult = { ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
+		scenarioResult = { path = scenarioPath, ok = okRun and res ~= false, error = if not okRun then tostring(res) elseif res == false then "scenario returned false" else nil }
 	end
 	local actResult = applyActions(sim, parsed, fps, { noTelemetry = noTelemetry })
 
-	local audits = Json.array()
-	local totalUiIssues = 0
-	for _, r in resolutions do
-		local issues = {}
-		if #(sim.clients or {}) > 0 then
-			local modes = {}
-			local ok, result = pcall(function()
-				if mobileTouch and r.w < 900 then
-					for _, client in sim.clients do
-						modes[client] = client.inputMode or (client.ctx and client.ctx.inputMode) or "desktop"
-						client:setInputMode("touch")
-					end
-					sim.scheduler:flushDeferred()
-				end
-				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h) })
-			end)
-			for client, mode in modes do client:setInputMode(mode) end
-			if next(modes) then sim.scheduler:flushDeferred() end
-			if not ok then error(result, 0) end
-			issues = result
-		end
-		Fingerprint.tagAuditIssues(r.label, issues)
-		totalUiIssues += #issues
-		table.insert(audits, { resolution = r.label, issues = Json.array(issues) })
-	end
+	local measured = sim:endMeasuredWindow()
+	local mapAudit = if parsed.opts["audit-map"] or parsed.opts["strict-map"] then sim:auditMap() else nil
+	local vfxAudit = if parsed.opts["audit-vfx"] then sim:auditVfx({ maxFrameInstances = maxInstances }) else nil
+	if mapAudit then Json.array(mapAudit.issues) end
+	if vfxAudit then Json.array(vfxAudit.issues) end
+	local audits, deviceMatrix, totalUiIssues = runAudits(sim, resolutions, mobileTouch, plan)
 
 	local summary = summarize(sim, parsed)
 	local waits = listFrom(sim, "getHangingWaits")
@@ -1815,7 +2022,7 @@ function commands.gate(parsed): number
 	local baseSim, baseAudits, baseWaits = nil, nil, nil
 	local function ensureBaselineSim()
 		if baseSim then return end
-		baseSim, baseAudits, baseWaits = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resSpec, mobileTouch, noTelemetry)
+		baseSim, baseAudits, baseWaits = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resolutions, mobileTouch, noTelemetry)
 	end
 	local baselineFile = parsed.opts.baseline
 	if baselineFile == "none" then
@@ -1860,8 +2067,11 @@ function commands.gate(parsed): number
 				table.insert(allCurrentUi, issue)
 			end
 		end
-		uiPartition = Fingerprint.partition(allCurrentUi, baselineSet.ui)
-		waitPartition = Fingerprint.partition(waits, baselineSet.waits)
+		local coverage = { client = #sim.clients > 0, clients = {} }
+		for _, client in sim.clients do coverage.clients[client.id] = true end
+		for _, audit in audits do coverage[audit.resolution] = true end
+		uiPartition = Fingerprint.partition(allCurrentUi, baselineSet.ui, nil, coverage)
+		waitPartition = Fingerprint.partition(waits, baselineSet.waits, nil, coverage)
 	else
 		uiPartition = { new = Json.array(), known = Json.array(), fixed = Json.array() }
 		for _, a in audits do
@@ -1881,7 +2091,7 @@ function commands.gate(parsed): number
 		if parent and parent ~= "" and not fs.isDir(parent) then
 			fs.writeDir(parent)
 		end
-		local meta = { project = projectPath, resolutions = resSpec, seconds = seconds, generatedAt = os.time() }
+		local meta = { project = projectPath, devicePlan = Json.array(plan), resolutions = resSpec, seconds = seconds, generatedAt = os.time() }
 		fs.writeFile(normOut, Fingerprint.serializeBaseline(meta, audits, waits))
 	end
 
@@ -1892,13 +2102,20 @@ function commands.gate(parsed): number
 	local perfBase = prof.measured or prof
 	local perfFlags = Json.array()
 	local perfFlagsStructured = Json.array()
-	if (perfBase.maxFrameGetDescendants or 0) > maxDesc then
-		table.insert(perfFlags, string.format("maxFrameGetDescendants=%d (budget=%d)", perfBase.maxFrameGetDescendants or 0, maxDesc))
-		table.insert(perfFlagsStructured, { metric = "maxFrameGetDescendants", value = perfBase.maxFrameGetDescendants or 0, budget = maxDesc })
+	local function checkBudget(metric, value, limit, cap)
+		if value > limit then
+			table.insert(perfFlags, string.format("%s=%d (budget=%d)", metric, value, limit))
+			table.insert(perfFlagsStructured, { metric = metric, value = value, budget = limit,
+				severity = if cap and value > cap then "error" else "warning" })
+		end
 	end
+	checkBudget("maxFrameInstances", perfBase.maxFrameInstances, maxInstances)
+	-- Each VM renders its own set. Replicas share no draw slots across views.
+	checkBudget("peakHighlightsPerView", perfBase.peakHighlightsPerView, 31, 255)
+	checkBudget("maxFrameGetDescendants", perfBase.maxFrameGetDescendants or 0, maxDesc)
 	if (perfBase.avgStepMs or 0) > maxAvgStep then
 		table.insert(perfFlags, string.format("avgStepMs=%.2f (budget=%.2f)", perfBase.avgStepMs or 0, maxAvgStep))
-		table.insert(perfFlagsStructured, { metric = "avgStepMs", value = perfBase.avgStepMs or 0, budget = maxAvgStep })
+		table.insert(perfFlagsStructured, { metric = "avgStepMs", value = perfBase.avgStepMs or 0, budget = maxAvgStep, severity = "warning" })
 	end
 
 	-- --diff-overlay runs BEFORE captures so capture viewport/input switches never skew GUI rects.
@@ -1908,45 +2125,55 @@ function commands.gate(parsed): number
 			error("usage: rbxsim gate --diff-overlay requires --overlay", 0)
 		end
 		ensureBaselineSim()
-		diffResult = loadAgentTools().diff(baseSim, sim, { resolutions = resSpec }) or {}
+		diffResult = loadAgentTools().diff(baseSim, sim, { resolutions = resolutions, baseAudits = baseAudits, patchedAudits = audits }) or {}
 		diffResult.regressions = diffResult.regressions or Json.array()
 	end
 
 	local captures = Json.array()
 	local captureDir = parsed.opts["capture-dir"]
-	if captureDir and #(sim.clients or {}) > 0 then
+	if captureDir then
 		local outDir = string.gsub(normalize(captureDir), "/+$", "")
-		if not fs.isDir(outDir) then
-			fs.writeDir(outDir)
+		local client = assert(sim.clients[1], "Captures require a client")
+		local saved, camera = client:getDeviceState(), sim._cameraOverride
+		local function capture(name, preset)
+			local path = outDir .. "/" .. name
+			local r = captureOne(sim, path, { view = "client:1", noTelemetry = noTelemetry })
+			table.insert(captures, { name = name, path = path, ok = r.ok, device = preset,
+				stderr = if r.ok then nil else r.stderr, code = r.code })
+			return if r.ok then path else nil
 		end
-		local savedViewports, savedModes = {}, {}
-		for _, client in sim.clients do
-			savedViewports[client] = client.viewport
-			savedModes[client] = client.inputMode or (client.ctx and client.ctx.inputMode) or "desktop"
-		end
+		-- Only client 1 changes. The server and all other clients keep their viewports.
 		local okCap, capErr = pcall(function()
-			sim:setViewport(1280, 720)
+			if not fs.isDir(outDir) then fs.writeDir(outDir) end
+			client:restoreDeviceState({ mode = "desktop", isConsole = false, connectedPads = {} })
+			client:setDevicePreset("desktop")
+			sim:clearCameraOverride()
 			sim:stepFrames(1, fps)
-			local rDesk = captureOne(sim, outDir .. "/desktop_1280x720.png", { view = "client:1", noTelemetry = noTelemetry })
-			table.insert(captures, { name = "desktop_1280x720.png", path = outDir .. "/desktop_1280x720.png", ok = rDesk.ok })
-
+			local desktop = capture("desktop_1280x720.png", "desktop")
 			local eye, target = Snapshot.computeOverviewCamera(sim, "client:1")
 			sim:setCamera(eye, target)
-			local rOver = captureOne(sim, outDir .. "/overview.png", { view = "client:1", noTelemetry = noTelemetry })
+			capture("overview.png")
 			sim:clearCameraOverride()
-			table.insert(captures, { name = "overview.png", path = outDir .. "/overview.png", ok = rOver.ok })
-
-			sim:setViewport(667, 375)
-			if mobileTouch then
-				for _, client in sim.clients do client:setInputMode("touch") end
-			end
+			if mobileTouch then client:setDevicePreset("phone_se") else client:setViewport(Vector2.new(667, 375)) end
 			sim:stepFrames(2, fps)
-			local rMob = captureOne(sim, outDir .. "/mobile_667x375.png", { view = "client:1", noTelemetry = noTelemetry })
-			table.insert(captures, { name = "mobile_667x375.png", path = outDir .. "/mobile_667x375.png", ok = rMob.ok })
+			capture("mobile_667x375.png")
+			for _, row in deviceMatrix do
+				if row.preset == "desktop" then
+					row.capture = desktop
+				else
+					client:restoreDeviceState(saved)
+					client:setDevicePreset(row.preset)
+					sim:stepFrames(2, fps)
+					row.capture = capture(row.name .. ".png", row.preset)
+				end
+			end
 		end)
-		for client, mode in savedModes do pcall(client.setInputMode, client, mode) end
-		for client, vp in savedViewports do pcall(client.setViewport, client, vp) end
-		if not okCap then error(capErr, 0) end
+		sim._cameraOverride = camera
+		client:restoreDeviceState(saved)
+		sim.scheduler:flushDeferred()
+		if not okCap then
+			table.insert(captures, { name = "capture-dir", path = outDir, ok = false, stderr = tostring(capErr) })
+		end
 		-- Refresh runtime errors/logs/warnings after capture frames so capture-frame errors never vanish.
 		local postCap = summarize(sim, parsed)
 		summary.errors = postCap.errors
@@ -1972,7 +2199,29 @@ function commands.gate(parsed): number
 		})
 	end
 
+	local gaps = Json.array(sim:getSimGaps())
 	local failReasons = Json.array()
+	for _, capture in captures do
+		if not capture.ok then table.insert(failReasons, "capture:" .. capture.name .. " " .. tostring(capture.stderr)) end
+	end
+	if mapAudit and parsed.opts["strict-map"] and #mapAudit.issues > 0 then
+		table.insert(failReasons, "strictMap:" .. #mapAudit.issues)
+	end
+	for _, finding in perfFlagsStructured do
+		if finding.severity ~= "error" then continue end
+		if finding.metric == "peakHighlightsPerView" then
+			table.insert(failReasons, "highlights:" .. finding.value .. " exceeds hard cap 255")
+		elseif strict or parsed.opts["audit-vfx"] then
+			table.insert(failReasons, "perf:" .. finding.metric)
+		end
+	end
+	if vfxAudit then
+		local errors = 0
+		for _, finding in vfxAudit.issues do
+			if finding.severity == "error" then errors += 1 end
+		end
+		if errors > 0 then table.insert(failReasons, "vfxAudit:" .. errors) end
+	end
 	if probeResult ~= nil and not probeResult.ok then
 		table.insert(failReasons, "probe:" .. tostring(probeResult.modulePath or parsed.opts["probe-module"] or ""))
 	end
@@ -2014,16 +2263,21 @@ function commands.gate(parsed): number
 		end)
 	end
 
+	local wall = os.clock() - gateStarted
 	if parsed.opts.json then
 		emitJson({
 			ok = not failed,
 			project = projectPath,
 			wallSeconds = wall,
+			bootSeconds = bootSeconds,
 			frames = frames,
 			players = players,
 			probe = probeResult,
 			analyze = analyzeReport(analyzeResult, analyzeMax),
 			scenario = scenarioResult,
+			simGaps = gaps,
+			mapAudit = mapAudit,
+			vfxAudit = vfxAudit,
 			act = actResult,
 			errors = summary.errors,
 			hangingWaits = #waits,
@@ -2039,16 +2293,35 @@ function commands.gate(parsed): number
 			totalUiIssues = totalUiIssues,
 			baseline = {
 				source = baselineSource,
-				ui = { new = #uiPartition.new, known = #uiPartition.known, fixed = #uiPartition.fixed },
-				waits = { new = #waitPartition.new, known = #waitPartition.known, fixed = #waitPartition.fixed },
+				ui = { new = #uiPartition.new, known = #uiPartition.known, fixed = #uiPartition.fixed, unexamined = #(uiPartition.unexamined or {}) },
+				waits = { new = #waitPartition.new, known = #waitPartition.known, fixed = #waitPartition.fixed, unexamined = #(waitPartition.unexamined or {}) },
 			},
 			failReasons = failReasons,
 			fuzz = fuzzResult,
 			diff = diffResult,
 			captures = captures,
+			deviceMatrix = if #plan > 0 then deviceMatrix else nil,
 		})
 	else
-		print(string.format("[rbxsim gate] %s | players=%d | %d frames in %.2fs", projectPath, players, frames, wall))
+		print(string.format("[rbxsim gate] %s | players=%d | %d frames | %.2fs total (%.2fs boot)", projectPath, players, frames, wall, bootSeconds))
+		printGaps(gaps)
+		for name, audit in { map = mapAudit, vfx = vfxAudit } do
+			print("  " .. name .. ": " .. audit.summary)
+			local shown = 0
+			for _, issue in audit.issues do
+				shown += 1
+				if shown > 20 then
+					print(string.format("    ... (+%d more %s issues; use --json for full list)", #audit.issues - 20, name))
+					break
+				end
+				print(string.format("    %s [%s] %s: %s", issue.severity, issue.kind, issue.path, issue.detail))
+			end
+		end
+		if vfxAudit then
+			local m = vfxAudit.metrics
+			print(string.format("    instances=%d BulkMoveTo=%d (%d parts) highlights=%d enabled=%d particles=%d",
+				m.instancesCreated, m.bulkMoveCalls, m.bulkMoveParts, m.residentHighlights, m.enabledHighlights, m.activeParticles))
+		end
 		if probeResult then
 			print(string.format("  probe: %s (%s, %.1fms)",
 				if probeResult.ok then "PASS" else "FAIL: " .. tostring(probeResult.error),
@@ -2141,8 +2414,16 @@ function commands.gate(parsed): number
 		for _, a in audits do
 			table.insert(uiParts, string.format("%s=%d", a.resolution, #a.issues))
 		end
-		print(string.format("  ui-audit: %s (total=%d, new=%d, baseline=%d, fixed=%d)",
-			table.concat(uiParts, " | "), totalUiIssues, #uiPartition.new, #uiPartition.known, #uiPartition.fixed))
+		print(string.format("  ui-audit: %s (total=%d, new=%d, baseline=%d, fixed=%d, unexamined=%d)",
+			table.concat(uiParts, " | "), totalUiIssues, #uiPartition.new, #uiPartition.known, #uiPartition.fixed, #(uiPartition.unexamined or {})))
+		for _, row in deviceMatrix do
+			local kinds = {}
+			for _, k in row.kinds do
+				table.insert(kinds, k.kind .. "=" .. k.count)
+			end
+			print(string.format("  device %s: %s %s%s, issues=%d%s", row.name, row.mode, row.controller,
+				if row.console then " (10ft)" else "", row.issueCount, if #kinds > 0 then " [" .. table.concat(kinds, ", ") .. "]" else ""))
+		end
 		local uiToShow = if baselineSet then uiPartition.new else (function()
 			local t = Json.array()
 			for _, a in audits do
@@ -2275,6 +2556,7 @@ function commands.inspect(parsed): number
 	local actResult = applyActions(sim, parsed, fps)
 
 	local data = AgentTools.inspect(sim, inspectOpts) or {}
+	data.simGaps = Json.array(sim:getSimGaps())
 	data.ok = (actResult == nil or actResult.ok) and (scenarioResult == nil or scenarioResult.ok)
 	if actResult then
 		data.act = actResult
@@ -2295,6 +2577,7 @@ function commands.inspect(parsed): number
 		emitJson(data)
 	else
 		print("[rbxsim inspect] " .. projectPath)
+		printGaps(data.simGaps)
 		local s = data.summary or {}
 		print(string.format(
 			"  runtime: errors=%d | warnings=%d | hangingWaits=%d | assetsFailed=%d | datastoreFailed=%d",
@@ -2412,6 +2695,7 @@ function commands.diff(parsed): number
 	local d = loadAgentTools().diff(baseSim, patchSim, {
 		resolutions = parsed.opts.resolutions,
 	}) or {}
+	d.simGaps = Json.array(patchSim:getSimGaps())
 	d.regressions = d.regressions or Json.array()
 	-- Preserve & report both baseline and patched act/scenario results.
 	d.baseline = d.baseline or {}
@@ -2470,6 +2754,7 @@ function commands.diff(parsed): number
 		emitJson(d)
 	else
 		print(string.format("[rbxsim diff] %s", projectPath))
+		printGaps(d.simGaps)
 		print(string.format("  ok: %s", if d.ok then "true" else "false"))
 		print(string.format("  regressions: %d", #d.regressions))
 		for _, r in d.regressions do
@@ -2584,6 +2869,7 @@ function commands.fuzz(parsed): number
 		emitJson(res)
 	else
 		print(string.format("[rbxsim fuzz] %s", projectPath))
+		printGaps(res.simGaps)
 		print(string.format("  ok: %s", if res.ok then "true" else "false"))
 		print(string.format(
 			"  seed=%s | actionsRun=%s | buttonsClicked=%s | remotesFuzzed=%s",
@@ -2626,11 +2912,12 @@ end
 local function main(): number
 	local ok, parsed = pcall(parseArgs, process.args)
 	if not ok then
-		print("rbxsim: " .. tostring(parsed))
+		reportError(parsed)
 		return 2
 	end
 	if parsed.opts.version == true then
-		print("rbxsim " .. VERSION)
+		local build = buildInfo()
+		print(string.format("rbxsim %s (%s%s)", VERSION, build.sha, if build.dirty then "-dirty" else ""))
 		return 0
 	end
 	local name = parsed.positional[1]
@@ -2644,8 +2931,8 @@ local function main(): number
 	end
 	local command = commands[name]
 	if not command then
-		print("rbxsim: unknown command '" .. tostring(name) .. "'\n")
-		print(USAGE)
+		reportError("unknown command '" .. tostring(name) .. "'")
+		if not parsed.opts.json then print(USAGE) end
 		return 2
 	end
 	local success, code = pcall(command, parsed)
@@ -2654,7 +2941,7 @@ local function main(): number
 		pcall(fs.writeFile, diagDir .. "/done.marker", if success then "ok" else "error")
 	end
 	if not success then
-		print("rbxsim: " .. tostring(code))
+		reportError(code)
 		return 1
 	end
 	return code

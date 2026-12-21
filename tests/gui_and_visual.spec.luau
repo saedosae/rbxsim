@@ -209,7 +209,8 @@ local function request(method: string, url: string, body: any?)
 	return res, decoded
 end
 
-local function luneExecutable(): string
+local lunePath: string? = nil
+local function resolveLune(): string
 	local env = process.env.RBXSIM_LUNE
 	if env and env ~= "" then
 		return env
@@ -219,6 +220,12 @@ local function luneExecutable(): string
 		return "lune"
 	end
 	return normalize(process.env.USERPROFILE or "") .. "/.local/bin/lune.exe"
+end
+
+-- Resolved once per spec file: probing `lune --version` before every CLI call cost ~14s a run.
+local function luneExecutable(): string
+	lunePath = lunePath or resolveLune()
+	return lunePath :: string
 end
 
 local function runCli(args: { string })
@@ -553,7 +560,7 @@ return function(t)
 		end)
 	end)
 
-	t.test("SurfaceGui in Workspace and PlayerGui+Adornee is captured and rendered", function()
+	t.slow("SurfaceGui in Workspace and PlayerGui+Adornee is captured and rendered", function()
 		local sim, cleanup = boot()
 		local dir = tempDir("surface")
 		fs.writeDir(dir)
@@ -630,6 +637,79 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Snapshot
 	-----------------------------------------------------------------------
+	t.test("Highlight slots follow ancestry through reparented folders", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			client:eval([[
+				_G.folder = Instance.new("Folder")
+				Instance.new("Highlight").Parent = _G.folder
+			]])
+			for _, parent in { "nil", "game:GetService('ServerStorage')", "game.ReplicatedStorage" } do
+				client:eval("_G.folder.Parent = " .. parent)
+				t.eq(sim:getHighlightStats().resident, 0)
+				t.eq(sim:auditVfx().metrics.enabledHighlights, 0)
+			end
+			for _, parent in { "workspace", "game.Players.LocalPlayer" } do
+				client:eval("_G.folder.Parent = " .. parent)
+				t.eq(sim:getHighlightStats().resident, 1)
+				t.eq(sim:auditVfx().metrics.enabledHighlights, 1)
+			end
+		end)
+	end)
+
+	t.test("Snapshot isolates client particle bursts and aggregates VFX across views", function()
+		local sim, cleanup = boot(nil, { players = 2 })
+		guard(cleanup, function()
+			sim.clients[1]:eval([[
+				local host = Instance.new("Part")
+				host.Parent = workspace
+				local emitter = Instance.new("ParticleEmitter")
+				emitter.Enabled = false
+				emitter.Parent = host
+				emitter:Emit(11)
+			]])
+			sim:step(1/60)
+			t.eq(sim.particles, sim.server.particles)
+			t.eq(#Snapshot.capture(sim, "server").particles, 0)
+			t.eq(#Snapshot.capture(sim, "client:1").particles, 11)
+			t.eq(#Snapshot.capture(sim, "client:2").particles, 0)
+			t.eq(sim:getParticleStats().totalSpawned, 11)
+			t.eq(sim:auditVfx().metrics.activeParticles, 11)
+		end)
+	end)
+
+	t.test("Client Stop(0) between frames solves the final Motor6D pose once", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			client:eval([[
+				local rig = Instance.new("Model")
+				rig.Name, rig.Parent = "LocalRig", workspace
+				local root, arm = Instance.new("Part"), Instance.new("Part")
+				root.Anchored, root.Parent = true, rig
+				arm.Name, arm.Parent = "Arm", rig
+				local motor = Instance.new("Motor6D")
+				motor.Part0, motor.Part1, motor.Parent = root, arm, rig
+				local controller = Instance.new("AnimationController")
+				controller.Parent = rig
+				local sequence, frame = Instance.new("KeyframeSequence"), Instance.new("Keyframe")
+				frame.Time, frame.Parent = 1, sequence
+				local pose = Instance.new("Pose")
+				pose.Name, pose.CFrame, pose.Parent = "Arm", CFrame.new(0, 4, 0), frame
+				_G.track = controller:LoadAnimation(sequence)
+				_G.track:Play(0)
+			]])
+			sim:step(0.1)
+			local arm = client.workspace.LocalRig.Arm
+			t.ok(arm.Position.Y > 0)
+			client:eval("_G.track:Stop(0)")
+			sim:step(0.1)
+			t.near(arm.Position.Y, 0, 1e-5)
+			t.eq(client.ctx._animDirty, false)
+		end)
+	end)
+
 	t.test("Snapshot.capture matches the Contract B schema", function()
 		local sim, cleanup = boot({ ["src/server/Scene.server.luau"] = SCENE })
 		guard(cleanup, function()
@@ -1074,7 +1154,7 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Renderer + CLI
 	-----------------------------------------------------------------------
-	t.test("renderer/render.py produces a non-empty PNG from a snapshot", function()
+	t.slow("renderer/render.py produces a non-empty PNG from a snapshot", function()
 		local sim, cleanup = boot({ ["src/server/Scene.server.luau"] = SCENE })
 		local dir = tempDir("render")
 		fs.writeDir(dir)
@@ -1106,7 +1186,7 @@ return function(t)
 		end
 	end)
 
-	t.test("CLI: help, boot, eval, test and exit codes", function()
+	t.slow("CLI: help, boot, eval, test and exit codes", function()
 		local help = runCli({ "--help" })
 		t.eq(help.code, 0)
 		t.contains(help.stdout, "Usage")
@@ -1183,7 +1263,7 @@ return function(t)
 		end
 	end)
 
-	t.test("CLI capture writes a PNG and cleans up temporary frames", function()
+	t.slow("CLI capture writes a PNG and cleans up temporary frames", function()
 		local root = tempDir("cap")
 		writeFiles(root, {
 			["default.project.json"] = PROJECT,
@@ -1304,6 +1384,8 @@ return function(t)
 				local b = new("TextButton", { Name = "TouchBtn", Text = "T", Size = UDim2.fromOffset(100, 40), Position = UDim2.fromOffset(40, 40) })
 				b.Activated:Connect(function() _G.n += 1 end)
 			]])
+			-- Disconnected pads ignore input, so plug one in for the touch-mode client.
+			server.state.sim.clients[1]:connectGamepad(1)
 			local inset = server.state.sim.clients[1].guiInset.Y
 			request("POST", server.url .. "/api/input", { view = "client:1", kind = "tap", x = 80, y = 60 + inset })
 			request("POST", server.url .. "/api/input", { view = "client:1", kind = "gamepad", button = "DPadRight" })
@@ -1339,7 +1421,7 @@ return function(t)
 		end
 	end)
 
-	t.test("CLI proto and gate (--analyze --strict-ui --capture-dir) succeed across templates", function()
+	t.slow("CLI proto and gate (--analyze --strict-ui --capture-dir) succeed across templates", function()
 		for _, tpl in { "basic", "arena", "tycoon" } do
 			local root = tempDir("proto_" .. tpl)
 			local ok, err = pcall(function()
@@ -1475,7 +1557,7 @@ return function(t)
 		end
 	end)
 
-	t.test("CLI gate --scenario, --analyze-scope touched, and --no-telemetry work end to end", function()
+	t.slow("CLI gate --scenario, --analyze-scope touched, and --no-telemetry work end to end", function()
 		local root = tempDir("gatescope")
 		local ov = tempDir("gateov")
 		local capDir = root .. "/_preview"
@@ -1550,7 +1632,7 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Audit T1: renderer z-buffer regressions (Python, no Lune VM needed)
 	-----------------------------------------------------------------------
-	t.test("renderer z-buffer regressions pass (tests/render_zbuffer.py)", function()
+	t.slow("renderer z-buffer regressions pass (tests/render_zbuffer.py)", function()
 		local python
 		for _, exe in { "python", "py", "python3" } do
 			local launched, res = pcall(process.exec, exe, { "--version" })
@@ -1567,7 +1649,7 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Audit T2: CLI argument-parsing contract
 	-----------------------------------------------------------------------
-	t.test("CLI rejects bad arguments with documented exit codes and messages", function()
+	t.slow("CLI rejects bad arguments with documented exit codes and messages", function()
 		local root = tempDir("cliargs")
 		writeFiles(root, {
 			["default.project.json"] = PROJECT,
@@ -1599,7 +1681,7 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Audit T3: gate policy (what reports vs. what fails) and --fail-assets
 	-----------------------------------------------------------------------
-	t.test("gate reports perf budgets without failing, fails on --strict-ui, and surfaces --fail-assets", function()
+	t.slow("gate reports perf budgets without failing, fails on --strict-ui, and surfaces --fail-assets", function()
 		local root = tempDir("gatepolicy")
 		local project = [[{
   "name": "GatePolicy",
@@ -1728,7 +1810,7 @@ return function(t)
 		end
 	end)
 
-	t.test("scenario loader invokes returned functions and strips UTF-8 BOM", function()
+	t.slow("scenario loader invokes returned functions and strips UTF-8 BOM", function()
 		local root = tempDir("scenwrap")
 		writeFiles(root, {
 			["default.project.json"] = PROJECT,
@@ -1753,5 +1835,769 @@ return function(t)
 		if not ok then
 			error(err, 0)
 		end
+	end)
+
+	-----------------------------------------------------------------------
+	-- Console controllers and mobile touch fidelity
+	-----------------------------------------------------------------------
+	local Enum = roblox.Enum
+	t.test("Console profiles: PlayStation vs Xbox glyphs, images, ten-foot and PreferredInput signals", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			local input = c.services.UserInputService
+			local K = Enum.KeyCode
+			t.eq(#input:GetNavigationGamepads(), 0, "desktop has no navigation gamepad")
+			t.eq(#input:GetConnectedGamepads(), 0)
+			t.eq(input:GetGamepadConnected(), false)
+			c:eval([[
+				local UIS = game:GetService("UserInputService")
+				_G.pad = { preferred = 0, connected = {}, disconnected = {} }
+				UIS:GetPropertyChangedSignal("PreferredInput"):Connect(function() _G.pad.preferred += 1 end)
+				UIS.GamepadConnected:Connect(function(p) table.insert(_G.pad.connected, p.Name) end)
+				UIS.GamepadDisconnected:Connect(function(p) table.insert(_G.pad.disconnected, p.Name) end)
+			]])
+
+			c:setControllerProfile("ps5")
+			local ps = { ButtonA = "ButtonCross", ButtonB = "ButtonCircle", ButtonX = "ButtonSquare", ButtonY = "ButtonTriangle",
+				ButtonStart = "ButtonOptions", ButtonSelect = "ButtonTouchpad", ButtonL1 = "ButtonL1", ButtonR2 = "ButtonR2", ButtonR3 = "ButtonR3" }
+			for key, expected in ps do
+				t.eq(input:GetStringForKeyCode(K[key]), expected, key)
+			end
+			t.eq(c:eval("return game:GetService('UserInputService'):GetStringForKeyCode(Enum.KeyCode.ButtonA)"), "ButtonCross")
+			t.eq(input:GetImageForKeyCode(K.ButtonA), "rbxasset://textures/ui/Controls/ps5/ButtonA.png")
+			t.eq(input:GetImageForKeyCode(K.Q), "", "keyboard keys have no controller glyph")
+			c:setControllerProfile("ps4")
+			t.eq(input:GetStringForKeyCode(K.ButtonY), "ButtonTriangle")
+			for _, profile in { "xbox", "switch", "generic" } do
+				c:setControllerProfile(profile)
+				for _, key in { "ButtonA", "ButtonB", "ButtonX", "ButtonY", "ButtonStart", "ButtonSelect", "ButtonL1", "ButtonR3" } do
+					t.eq(input:GetStringForKeyCode(K[key]), key, profile .. " " .. key)
+				end
+			end
+			t.eq(input:GetImageForKeyCode(K.ButtonA), "", "generic pads fall back to drawn caps")
+			c:setControllerProfile("switch")
+			t.eq(input:GetImageForKeyCode(K.DPadUp), "rbxasset://textures/ui/Controls/switch/DPadUp.png")
+			t.eq(pcall(c.setControllerProfile, c, "n64"), false, "unknown profiles are rejected")
+
+			c:setControllerProfile("xbox")
+			c:setInputMode("gamepad")
+			t.eq(c.services.GuiService:IsTenFootInterface(), true)
+			local nav = input:GetNavigationGamepads()
+			t.eq(#nav, 1)
+			t.eq(nav[1], Enum.UserInputType.Gamepad1)
+			t.eq(input:GetGamepadConnected(Enum.UserInputType.Gamepad1), true)
+			c:setConsole(false)
+			t.eq(c.services.GuiService:IsTenFootInterface(), false, "explicit non-console gamepad (PC with a pad)")
+			c:setConsole(nil)
+			t.eq(c.services.GuiService:IsTenFootInterface(), true)
+			c:setControllerProfile("ps5")
+			c:setInputMode("touch")
+			t.eq(c.services.GuiService:IsTenFootInterface(), false)
+			c:setConsole(true)
+			t.eq(c.services.GuiService:IsTenFootInterface(), true)
+			t.eq(c:eval("return _G.pad.preferred"), 2, "PreferredInput changed twice (gamepad, touch)")
+			t.eq(c:eval("return table.concat(_G.pad.connected, ',')"), "Gamepad1,Gamepad1", "connect + profile-swap reconnect")
+			t.eq(c:eval("return table.concat(_G.pad.disconnected, ',')"), "Gamepad1,Gamepad1", "profile-swap + leaving gamepad mode")
+			t.eq(#input:GetNavigationGamepads(), 0, "touch mode has no navigation gamepad")
+		end)
+	end)
+
+	t.test("Multi-pad isolation: Gamepad2 buttons, sticks and triggers never bleed into Gamepad1", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			local input = c.services.UserInputService
+			local G1, G2 = Enum.UserInputType.Gamepad1, Enum.UserInputType.Gamepad2
+			c:setInputMode("gamepad")
+			ui(c, [[
+				local UIS = game:GetService("UserInputService")
+				local CAS = game:GetService("ContextActionService")
+				_G.mp = { began = {}, ended = {}, changed = 0, stick = nil, cas = 0, disc = nil }
+				UIS.InputBegan:Connect(function(i) table.insert(_G.mp.began, i.UserInputType.Name .. ":" .. i.KeyCode.Name) end)
+				UIS.InputEnded:Connect(function(i) table.insert(_G.mp.ended, i.UserInputType.Name .. ":" .. i.KeyCode.Name) end)
+				UIS.InputChanged:Connect(function(i) if i.KeyCode == Enum.KeyCode.ButtonR2 then _G.mp.changed += 1 end end)
+				UIS.GamepadDisconnected:Connect(function(p) _G.mp.disc = p.Name end)
+				CAS:BindAction("Move", function(_, state, i)
+					_G.mp.cas += 1
+					_G.mp.stick = { i.UserInputType.Name, i.Position.X, i.Position.Y, state.Name }
+				end, false, Enum.KeyCode.Thumbstick1)
+				new("TextButton", { Name = "Only", Text = "Only", Size = UDim2.fromOffset(120, 40), Position = UDim2.fromOffset(40, 40) })
+			]])
+			t.eq(c:connectGamepad(2), true)
+			t.eq(c:connectGamepad(2), false, "already connected")
+			local connected = input:GetConnectedGamepads()
+			t.eq(#connected, 2)
+			t.eq(connected[1], G1)
+			t.eq(connected[2], G2)
+			t.eq(input:GetGamepadConnected(G2), true)
+			t.eq(input:GetGamepadConnected(Enum.UserInputType.Gamepad3), false)
+			t.eq(input:GetNavigationGamepads()[1], G1, "Gamepad1 stays the navigation gamepad")
+
+			c:pressGamepad("DPadRight", nil, 2)
+			t.eq(c.services.GuiService.SelectedObject, nil, "Gamepad2 never drives engine GUI navigation")
+			c:pressGamepad("ButtonX", 0.5, 2)
+			t.eq(c:eval("return game:GetService('UserInputService'):IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonX)"), true)
+			t.eq(input:IsGamepadButtonDown(G1, Enum.KeyCode.ButtonX), false, "Gamepad2 hold does not bleed into Gamepad1")
+			t.eq(c:eval("return _G.mp.began[#_G.mp.began]"), "Gamepad2:ButtonX")
+			sim:advance(0.6)
+			t.eq(input:IsGamepadButtonDown(G2, Enum.KeyCode.ButtonX), false, "released after hold")
+			t.eq(c:eval("return _G.mp.ended[#_G.mp.ended]"), "Gamepad2:ButtonX")
+
+			c:setGamepadStick("L", 0.5, -0.25, 2)
+			local function stateOf(pad, key)
+				for _, obj in input:GetGamepadState(pad) do
+					if obj.KeyCode.Name == key then return obj end
+				end
+			end
+			t.vec(stateOf(G2, "Thumbstick1").Position, 0.5, -0.25, 0)
+			t.vec(stateOf(G1, "Thumbstick1").Position, 0, 0, 0)
+			t.eq(c:eval("return table.concat({ _G.mp.stick[1], _G.mp.stick[2], _G.mp.stick[3], _G.mp.stick[4] }, ',')"), "Gamepad2,0.5,-0.25,Change")
+			c:setGamepadStick("Thumbstick2", 1, 0)
+			t.vec(stateOf(G1, "Thumbstick2").Position, 1, 0, 0)
+
+			c:setGamepadTrigger("R2", 0.3, 2)
+			t.eq(input:IsGamepadButtonDown(G2, Enum.KeyCode.ButtonR2), false, "below threshold is not a press")
+			c:setGamepadTrigger("ButtonR2", 0.8, 2)
+			t.vec(stateOf(G2, "ButtonR2").Position, 0, 0, 0.8)
+			t.eq(input:IsGamepadButtonDown(G2, Enum.KeyCode.ButtonR2), true)
+			t.eq(input:IsGamepadButtonDown(G1, Enum.KeyCode.ButtonR2), false)
+			t.eq(c:eval("return _G.mp.began[#_G.mp.began]"), "Gamepad2:ButtonR2")
+			c:setGamepadTrigger("R2", 0.1, 2)
+			t.eq(input:IsGamepadButtonDown(G2, Enum.KeyCode.ButtonR2), false)
+			t.eq(c:eval("return _G.mp.ended[#_G.mp.ended]"), "Gamepad2:ButtonR2")
+			t.eq(c:eval("return _G.mp.changed"), 3, "every trigger move fires InputChanged")
+			t.eq(pcall(c.setGamepadTrigger, c, "R9", 1), false)
+			t.eq(pcall(c.pressGamepad, c, "ButtonA", nil, 9), false, "pad numbers are 1-8")
+
+			t.eq(c:disconnectGamepad(2), true)
+			t.eq(c:eval("return _G.mp.disc"), "Gamepad2")
+			t.eq(#input:GetConnectedGamepads(), 1)
+			t.eq(c.ctx.padState[2], nil, "pad state cleared on unplug")
+			t.eq(input:GetGamepadConnected(), true)
+		end)
+	end)
+
+	t.test("GuiService navigation follows NextSelection, honors SelectionGroup Stop and sinks ButtonA", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			local guiSvc = c.services.GuiService
+			c:setInputMode("gamepad")
+			ui(c, [[
+				local UIS = game:GetService("UserInputService")
+				local CAS = game:GetService("ContextActionService")
+				local GuiService = game:GetService("GuiService")
+				_G.nav = { cas = 0, act = {}, processed = {} }
+				CAS:BindAction("PadNav", function(_, state)
+					if state == Enum.UserInputState.Begin then _G.nav.cas += 1 end
+				end, false, Enum.KeyCode.DPadRight, Enum.KeyCode.ButtonA)
+				UIS.InputBegan:Connect(function(i, processed) table.insert(_G.nav.processed, i.KeyCode.Name .. "=" .. tostring(processed)) end)
+				local function button(name, x, parent)
+					local b = new("TextButton", { Name = name, Text = name, Size = UDim2.fromOffset(80, 40), Position = UDim2.fromOffset(x, 40) }, parent)
+					b.Activated:Connect(function() table.insert(_G.nav.act, name) end)
+					return b
+				end
+				local a, b, cc = button("A", 20), button("B", 120), button("C", 220)
+				a.NextSelectionRight = cc
+				local group = new("Frame", { Name = "Group", Size = UDim2.fromOffset(300, 60), Position = UDim2.fromOffset(20, 200), BackgroundTransparency = 1 })
+				group.SelectionGroup = true
+				group.SelectionBehaviorRight = Enum.SelectionBehavior.Stop
+				button("G1", 0, group)
+				button("G2", 100, group)
+				local hidden = button("Hidden", 320)
+				hidden.Selectable = false
+				GuiService.AutoSelectGuiEnabled = false
+			]])
+			c:pressGamepad("DPadRight")
+			c:pressGamepad("ButtonA")
+			t.eq(guiSvc.SelectedObject, nil, "custom focus: no engine selection without AutoSelectGuiEnabled")
+			t.eq(c:eval("return _G.nav.cas"), 2, "CAS owns D-pad and ButtonA")
+			t.eq(c:eval("return #_G.nav.act"), 0)
+
+			c:eval("game:GetService('GuiService').SelectedObject = game.Players.LocalPlayer.PlayerGui.T.A")
+			c:pressGamepad("DPadRight")
+			t.eq(guiSvc.SelectedObject.Name, "C", "NextSelectionRight wins over list order")
+			c:pressGamepad("ButtonA")
+			t.eq(c:eval("return table.concat(_G.nav.act, ',')"), "C")
+			t.eq(c:eval("return _G.nav.cas"), 2, "engine navigation sank D-pad and ButtonA")
+			t.eq(c:eval("return _G.nav.processed[#_G.nav.processed]"), "ButtonA=true")
+
+			c:eval("game:GetService('GuiService').SelectedObject = game.Players.LocalPlayer.PlayerGui.T.Group.G2")
+			c:pressGamepad("DPadRight")
+			t.eq(guiSvc.SelectedObject.Name, "G2", "SelectionBehaviorRight=Stop keeps selection inside the group")
+			c:pressGamepad("DPadLeft")
+			t.eq(guiSvc.SelectedObject.Name, "G1")
+			for _ = 1, 6 do
+				c:pressGamepad("DPadDown")
+				t.ok(guiSvc.SelectedObject.Name ~= "Hidden", "Selectable=false buttons are skipped")
+			end
+
+			guiSvc.GuiNavigationEnabled = false
+			local before = guiSvc.SelectedObject
+			c:pressGamepad("DPadRight")
+			t.eq(guiSvc.SelectedObject, before, "GuiNavigationEnabled=false disables engine navigation")
+		end)
+	end)
+
+	t.test("HapticService, GamepadService and GuiService selection helpers", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			c:setInputMode("gamepad")
+			ui(c, [[
+				local frame = new("Frame", { Name = "Menu", Size = UDim2.fromOffset(300, 200) })
+				new("TextButton", { Name = "First", Text = "First", Size = UDim2.fromOffset(100, 40) }, frame)
+			]])
+			local result = c:eval([[
+				local H = game:GetService("HapticService")
+				local GS = game:GetService("GamepadService")
+				local GuiService = game:GetService("GuiService")
+				local G1 = Enum.UserInputType.Gamepad1
+				local out = {}
+				out.supported = H:IsVibrationSupported(G1)
+				out.large = H:IsMotorSupported(G1, Enum.VibrationMotor.Large)
+				out.trigger = H:IsMotorSupported(G1, Enum.VibrationMotor.RightTrigger)
+				out.pad3 = H:IsVibrationSupported(Enum.UserInputType.Gamepad3)
+				H:SetMotor(G1, Enum.VibrationMotor.Large, 0.7)
+				out.motor = H:GetMotor(G1, Enum.VibrationMotor.Large)
+				out.cursor0 = GS.GamepadCursorEnabled
+				GS:EnableGamepadCursor(nil)
+				out.cursor1 = GS.GamepadCursorEnabled
+				GS:DisableGamepadCursor()
+				out.cursor2 = GS.GamepadCursorEnabled
+				local menu = game.Players.LocalPlayer.PlayerGui.T.Menu
+				GuiService:AddSelectionParent("menu", menu)
+				GuiService:RemoveSelectionGroup("menu")
+				GuiService:Select(menu)
+				out.selected = GuiService.SelectedObject and GuiService.SelectedObject.Name
+				return out
+			]])
+			t.eq(result.supported, true)
+			t.eq(result.large, true)
+			t.eq(result.trigger, true)
+			t.eq(result.pad3, false, "unconnected pads cannot vibrate")
+			t.eq(result.motor, 0.7)
+			t.eq(result.cursor0, false)
+			t.eq(result.cursor1, true)
+			t.eq(result.cursor2, false)
+			t.eq(result.selected, "First", "GuiService:Select picks the first selectable descendant")
+			local haptics = c:getHaptics()
+			t.eq(#haptics.log, 1)
+			t.eq(haptics.log[1].pad, "Gamepad1")
+			t.eq(haptics.log[1].motor, "Enum.VibrationMotor.Large")
+			t.eq(haptics.log[1].value, 0.7)
+			t.eq(haptics.motors.Gamepad1.Large, 0.7)
+			local log = sim:getHapticLog()
+			t.eq(#log, 1)
+			t.eq(log[1].player, c.Name)
+			c:setControllerProfile("generic")
+			t.eq(c.services.HapticService:IsVibrationSupported(Enum.UserInputType.Gamepad1), false, "generic pads report no rumble")
+		end)
+	end)
+
+	t.test("Touch gestures keep one persistent InputObject per contact: tap, drag, pinch and hold", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			c:setInputMode("touch")
+			ui(c, [[
+				local UIS = game:GetService("UserInputService")
+				local RunService = game:GetService("RunService")
+				_G.touch = { contacts = {}, order = {}, pinchScale = 0, longPress = 0, held = 0, holding = false, act = 0, guiLong = 0 }
+				UIS.InputBegan:Connect(function(i)
+					if i.UserInputType ~= Enum.UserInputType.Touch then return end
+					_G.touch.contacts[i] = { began = i.UserInputState.Name, changes = 0 }
+					table.insert(_G.touch.order, i)
+				end)
+				UIS.InputChanged:Connect(function(i)
+					local rec = _G.touch.contacts[i]
+					if rec then rec.changes += 1 end
+				end)
+				UIS.InputEnded:Connect(function(i)
+					local rec = _G.touch.contacts[i]
+					if rec then rec.ended = i.UserInputState.Name rec.x = i.Position.X rec.y = i.Position.Y end
+				end)
+				UIS.TouchPinch:Connect(function(_, scale) _G.touch.pinchScale = scale end)
+				UIS.TouchLongPress:Connect(function(_, state) if state == Enum.UserInputState.Begin then _G.touch.longPress += 1 end end)
+				local hold = new("TextButton", { Name = "Hold", Text = "Hold", Size = UDim2.fromOffset(120, 60), Position = UDim2.fromOffset(500, 40) })
+				hold.InputBegan:Connect(function() _G.touch.holding = true end)
+				hold.InputEnded:Connect(function() _G.touch.holding = false end)
+				hold.Activated:Connect(function() _G.touch.act += 1 end)
+				hold.TouchLongPress:Connect(function() _G.touch.guiLong += 1 end)
+				RunService.RenderStepped:Connect(function(dt) if _G.touch.holding then _G.touch.held += dt end end)
+				_G.summary = function()
+					local out = {}
+					for idx, i in _G.touch.order do
+						local rec = _G.touch.contacts[i]
+						out[idx] = string.format("%s>%s:%d@%d,%d", rec.began, tostring(rec.ended), rec.changes, rec.x or -1, rec.y or -1)
+					end
+					return table.concat(out, " ")
+				end
+			]])
+			c:tapScreen(300, 300)
+			t.eq(c:eval("return _G.summary()"), "Begin>End:0@300,300", "tap reuses its InputObject from Begin to End")
+
+			local t0 = sim.scheduler.now
+			local drag = c:touchDrag(100, 300, 300, 260, 0.2, 4)
+			t.ok(math.abs(sim.scheduler.now - t0 - 0.2) < 1e-6, "drag advanced simulated time")
+			t.eq(drag.UserInputState, Enum.UserInputState.End)
+			t.vec(drag.Position, 300, 260, 0)
+			t.eq(c:eval("return _G.summary()"), "Begin>End:0@300,300 Begin>End:4@300,260")
+
+			c:touchPinch(640, 400, 100, 300, 0.2, 4)
+			t.eq(c:eval("return _G.summary()"), "Begin>End:0@300,300 Begin>End:4@300,260 Begin>End:4@490,400 Begin>End:4@790,400",
+				"pinch moves two distinct persistent contacts symmetrically")
+			t.eq(c:eval("return _G.touch.pinchScale"), 3)
+
+			local inset = c.guiInset.Y
+			c:touchHold(560, 70 + inset, 0.6)
+			t.ok(c:eval("return _G.touch.held") >= 0.55, "RenderStepped hold timers ran during the hold")
+			t.eq(c:eval("return _G.touch.longPress"), 1)
+			t.eq(c:eval("return _G.touch.guiLong"), 1)
+			t.eq(c:eval("return _G.touch.act"), 1, "releasing a held button activates it")
+			t.eq(c:eval("return _G.touch.holding"), false)
+		end)
+	end)
+
+	t.test("TouchGui, PlayerModule move vector, safe insets and device presets", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			c:setInputMode("touch")
+			local touchGui = c.playerGui:FindFirstChild("TouchGui")
+			t.ok(touchGui, "touch mode creates PlayerGui.TouchGui")
+			t.eq(touchGui.Enabled, true)
+			local frame = touchGui:FindFirstChild("TouchControlFrame")
+			t.ok(frame and frame:FindFirstChild("DynamicThumbstickFrame") and frame:FindFirstChild("JumpButton"))
+			t.eq(frame.JumpButton.AbsoluteSize, Vector2.new(70, 70))
+			c:eval("game:GetService('GuiService').TouchControlsEnabled = false")
+			t.eq(touchGui.Enabled, false, "game scripts hiding touch controls hide TouchGui")
+			c:eval("game:GetService('GuiService').TouchControlsEnabled = true")
+			t.eq(touchGui.Enabled, true)
+			for _, issue in sim:auditUI(1) do
+				t.ok(not string.find(issue.path, "TouchGui", 1, true), "TouchGui is not audited as game UI: " .. issue.path)
+			end
+
+			c:setTouchMoveVector(0, -1)
+			local mv = c:eval([[
+				local PlayerModule = require(game.Players.LocalPlayer.PlayerScripts.PlayerModule)
+				return PlayerModule:GetControls():GetMoveVector()
+			]])
+			t.vec(mv, 0, 0, -1)
+			local p0 = c.serverPlayer.Character:GetPivot().Position
+			sim:advance(0.5, 30)
+			local p1 = c.serverPlayer.Character:GetPivot().Position
+			t.ok((p1 - p0).Magnitude > 4, "thumbstick move vector walks the default avatar")
+			c:setTouchMoveVector(0, 0)
+
+			c:eval([[
+				local pg = game.Players.LocalPlayer.PlayerGui
+				local function screen(name, props)
+					local sg = Instance.new("ScreenGui")
+					sg.Name = name
+					for k, v in props do sg[k] = v end
+					local safe = Instance.new("Frame")
+					safe.Name = "Safe"
+					safe.Size = UDim2.fromScale(1, 1)
+					safe.Parent = sg
+					sg.Parent = pg
+				end
+				screen("DeviceSafe", {})
+				screen("NoInsets", { ScreenInsets = Enum.ScreenInsets.None })
+				screen("Ignore", { IgnoreGuiInset = true })
+				screen("IgnoreDevice", { IgnoreGuiInset = true, ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets })
+			]])
+			t.eq(c:setDevicePreset("phone_notch"), "phone_notch")
+			t.eq(c.viewport, Vector2.new(844, 390))
+			t.eq(c.guiInset, Vector2.new(0, 36))
+			local pg = c.playerGui
+			t.eq(pg.DeviceSafe.Safe.AbsoluteSize, Vector2.new(756, 333), "notch + home-indicator safe area")
+			t.eq(pg.DeviceSafe.Safe.AbsolutePosition, Vector2.new(44, 0))
+			t.eq(pg.NoInsets.Safe.AbsoluteSize, Vector2.new(844, 390), "ScreenInsets.None applies no insets")
+			t.eq(pg.Ignore.Safe.AbsoluteSize, Vector2.new(756, 369), "IgnoreGuiInset keeps device safe insets")
+			t.eq(pg.IgnoreDevice.Safe.AbsoluteSize, Vector2.new(756, 369))
+			t.eq(c:eval("return game:GetService('UserInputService').TouchEnabled"), true)
+
+			c:setDevicePreset("ps5_1080")
+			t.eq(c.viewport, Vector2.new(1920, 1080))
+			t.eq(c.guiInset, Vector2.new(0, 0))
+			t.eq(c.services.GuiService:IsTenFootInterface(), true)
+			t.eq(c.services.UserInputService:GetStringForKeyCode(Enum.KeyCode.ButtonA), "ButtonCross")
+			t.eq(touchGui.Enabled, false, "TouchGui hides outside touch mode")
+			t.eq(pg.DeviceSafe.Safe.AbsoluteSize, Vector2.new(1920, 1080))
+			c:setDevicePreset("desktop")
+			t.eq(c.services.GuiService:IsTenFootInterface(), false)
+			t.eq(c.guiInset, Vector2.new(0, 36))
+			t.eq(pcall(c.setDevicePreset, c, "fridge"), false)
+		end)
+	end)
+
+	t.test("auditDevice flags notch_unsafe, thumbstick_overlap, tv_overscan and console_small_text", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			ui(c, [[
+				new("TextButton", { Name = "StickZone", Text = "Use", Size = UDim2.fromOffset(80, 60), Position = UDim2.new(0, 30, 1, -100) })
+				new("TextButton", { Name = "Corner", Text = "Menu", Size = UDim2.fromOffset(90, 44), Position = UDim2.fromOffset(5, 5) })
+				new("TextLabel", { Name = "Tiny", Text = "tiny words", TextSize = 10, Size = UDim2.fromOffset(200, 30), Position = UDim2.fromOffset(400, 300) })
+				local edge = Instance.new("ScreenGui")
+				edge.Name = "Edge"
+				edge.ScreenInsets = Enum.ScreenInsets.None
+				edge.Parent = game.Players.LocalPlayer.PlayerGui
+				new("TextButton", { Name = "EdgeBtn", Text = "Edge", Size = UDim2.fromOffset(60, 44), Position = UDim2.fromOffset(0, 120) }, edge)
+			]])
+			local function kinds(issues)
+				local out = {}
+				for _, issue in issues do
+					out[issue.kind] = (out[issue.kind] or "") .. issue.path .. ";"
+				end
+				return out
+			end
+			local plain = kinds(sim:auditUI(1))
+			for _, kind in { "notch_unsafe", "thumbstick_overlap", "tv_overscan", "console_small_text" } do
+				t.eq(plain[kind], nil, "auditUI without device rules stays unchanged: " .. kind)
+			end
+
+			local phone, state = sim:auditDevice(1, "phone_notch")
+			local pk = kinds(phone)
+			t.eq(state.devicePreset, "phone_notch")
+			t.contains(pk.notch_unsafe or "", "EdgeBtn")
+			t.ok(not string.find(pk.notch_unsafe or "", "Corner", 1, true), "safe-inset ScreenGuis are shifted clear of the notch")
+			t.contains(pk.thumbstick_overlap or "", "StickZone")
+			t.eq(pk.tv_overscan, nil)
+			t.eq(c.viewport, Vector2.new(1280, 720), "auditDevice restores the viewport")
+			t.eq(c.inputMode, "desktop", "auditDevice restores the input mode")
+			t.eq(c.playerGui.TouchGui.Enabled, false)
+
+			local tv = kinds(sim:auditDevice(1, "ps5_1080"))
+			t.contains(tv.tv_overscan or "", "Corner")
+			t.contains(tv.console_small_text or "", "Tiny")
+			t.eq(tv.notch_unsafe, nil)
+			t.eq(tv.thumbstick_overlap, nil)
+			t.eq(c.ctx.controllerProfile, "xbox", "controller profile restored")
+			t.eq(c.services.GuiService:IsTenFootInterface(), false)
+		end)
+	end)
+	t.test("Server device presets, controller profile, sticks, triggers, pads and touch gestures", function()
+		local sim, cleanup = boot()
+		local server = Server.start(sim, { port = 0, fps = 30 })
+		local ok, err = pcall(function()
+			local c = sim.clients[1]
+			local _, preset = request("POST", server.url .. "/api/control", { action = "setDevicePreset", preset = "ps5_1080" })
+			t.eq(preset.devicePreset, "ps5_1080")
+			t.eq(preset.viewport, { 1920, 1080 })
+			t.eq(preset.inputMode, "gamepad")
+			t.eq(preset.controllerProfile, "ps5")
+			t.eq(c.viewport, Vector2.new(1920, 1080))
+			t.eq(c.services.GuiService:IsTenFootInterface(), true)
+			local bad = request("POST", server.url .. "/api/control", { action = "setDevicePreset", preset = "toaster" })
+			t.eq(bad.statusCode, 400)
+			local _, prof = request("POST", server.url .. "/api/control", { action = "setControllerProfile", profile = "switch" })
+			t.eq(prof.controllerProfile, "switch")
+			t.eq(c.ctx.controllerProfile, "switch")
+			t.eq(request("POST", server.url .. "/api/control", { action = "setControllerProfile", profile = "atari" }).statusCode, 400)
+			local _, st = request("GET", server.url .. "/api/state")
+			t.eq(st.controllerProfile, "switch")
+			t.eq(st.devicePreset, "ps5_1080")
+
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "padConnect", pad = 2 })
+			t.eq(#c.services.UserInputService:GetConnectedGamepads(), 2)
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "stick", stick = "L", x = 0.5, y = 1, pad = 2 })
+			t.eq(c.ctx.padState[2].sticks.Thumbstick1, Vector2.new(0.5, 1))
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "trigger", trigger = "R2", z = 1 })
+			t.eq(c.services.UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2), true)
+			local _, pressed = request("POST", server.url .. "/api/input", { view = "client:1", kind = "gamepad", button = "ButtonY", pad = 2 })
+			t.eq(pressed.result, "ButtonY")
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "padDisconnect", pad = 2 })
+			t.eq(#c.services.UserInputService:GetConnectedGamepads(), 1)
+
+			request("POST", server.url .. "/api/control", { action = "setDevicePreset", preset = "phone_notch" })
+			c:eval([[
+				local UIS = game:GetService("UserInputService")
+				_G.srvTouch = { began = 0, ended = 0 }
+				UIS.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.Touch then _G.srvTouch.began += 1 end end)
+				UIS.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.Touch then _G.srvTouch.ended += 1 end end)
+			]])
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "touchDrag", x1 = 400, y1 = 200, x2 = 500, y2 = 200, duration = 0.1 })
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "touchPinch", x = 420, y = 200, span1 = 80, span2 = 160, duration = 0.1 })
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "touchHold", x = 420, y = 200, duration = 0.1 })
+			request("POST", server.url .. "/api/input", { view = "client:1", kind = "touchMove", x = 1, z = 0 })
+			t.eq(c:eval("return _G.srvTouch.began"), 4)
+			t.eq(c:eval("return _G.srvTouch.ended"), 4)
+			t.vec(c.ctx.touchMoveVector, 1, 0, 0)
+			request("POST", server.url .. "/api/control", { action = "setViewport", width = 800, height = 450 })
+			local _, st2 = request("GET", server.url .. "/api/state")
+			t.eq(st2.devicePreset, nil, "a manual viewport clears the device preset")
+		end)
+		server.stop()
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("SizeConstraint follows one axis, including inside the TopbarSafeInsets strip", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local bar = Instance.new("ScreenGui")
+				bar.Name = "Bar"
+				bar.ScreenInsets = Enum.ScreenInsets.TopbarSafeInsets
+				bar.Parent = game.Players.LocalPlayer.PlayerGui
+				new("Frame", { Name = "Square", Size = UDim2.fromScale(1, 1), SizeConstraint = Enum.SizeConstraint.RelativeYY }, bar)
+				local root = new("Frame", { Name = "Root", Size = UDim2.fromOffset(400, 300) })
+				new("Frame", { Name = "Wide", Size = UDim2.fromScale(0.5, 0.5), SizeConstraint = Enum.SizeConstraint.RelativeXX }, root)
+			]])
+			t.eq(get(client, "Bar.Square").AbsoluteSize, Vector2.new(36, 36))
+			t.eq(get(client, "T.Root.Wide").AbsoluteSize, Vector2.new(200, 200))
+		end)
+	end)
+
+	t.test("TextBounds scales with length and TextSize; TextFits reports overflow", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				new("TextLabel", { Name = "Short", Text = "Hi", TextSize = 14, Size = UDim2.fromOffset(200, 40) })
+				new("TextLabel", { Name = "Long", Text = "Hi there, traveller", TextSize = 14, Size = UDim2.fromOffset(200, 40) })
+				new("TextLabel", { Name = "Big", Text = "Hi", TextSize = 28, Size = UDim2.fromOffset(200, 40) })
+				new("TextLabel", { Name = "Crammed", Text = "Hi there, traveller", TextSize = 28, Size = UDim2.fromOffset(40, 20) })
+			]])
+			local short, long, big = get(client, "T.Short"), get(client, "T.Long"), get(client, "T.Big")
+			t.ok(short.TextBounds.X > 0 and short.TextBounds.Y > 0)
+			t.ok(long.TextBounds.X > short.TextBounds.X * 3)
+			t.ok(big.TextBounds.X > short.TextBounds.X * 1.5 and big.TextBounds.Y > short.TextBounds.Y)
+			t.eq(short.TextFits, true)
+			t.eq(get(client, "T.Crammed").TextFits, false)
+		end)
+	end)
+
+	t.test("PlayerGui:GetGuiObjectsAtPosition returns paint order, non-Active included, clipped excluded", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local under = new("Frame", { Name = "Under", Size = UDim2.fromOffset(200, 200) })
+				new("TextLabel", { Name = "Over", Text = "x", Size = UDim2.fromOffset(100, 100), ZIndex = 2 })
+				local clip = new("Frame", { Name = "Clip", ClipsDescendants = true, Position = UDim2.fromOffset(300, 0), Size = UDim2.fromOffset(20, 20) })
+				new("Frame", { Name = "Spill", Size = UDim2.fromOffset(200, 200) }, clip)
+			]])
+			local function at(x, y)
+				return client:eval(string.format([[
+					local names = {}
+					for _, o in game.Players.LocalPlayer.PlayerGui:GetGuiObjectsAtPosition(%d, %d) do
+						table.insert(names, o.Name)
+					end
+					return table.concat(names, ",")
+				]], x, y))
+			end
+			t.eq(at(10, 10), "Over,Under")
+			t.eq(at(310, 10), "Spill,Clip")
+			t.eq(at(350, 100), "", "ClipsDescendants removes the spilled child")
+		end)
+	end)
+
+	t.test("Snapshot exports UIGradient and CanvasGroup.GroupTransparency on draw items", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			ui(sim.clients[1], [[
+				local group = new("CanvasGroup", { Name = "Group", GroupTransparency = 0.25, Size = UDim2.fromOffset(100, 100) })
+				local fill = new("Frame", { Name = "Fill", Size = UDim2.fromScale(1, 1) }, group)
+				new("UIGradient", {
+					Rotation = 90,
+					Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+					Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.new(1, 0, 0)), ColorSequenceKeypoint.new(1, Color3.new(0, 0, 1)) }),
+				}, fill)
+			]])
+			local fill
+			for _, item in Snapshot.capture(sim, "client:1").gui do
+				if item.name == "Fill" then
+					fill = item
+				end
+			end
+			t.ok(fill, "Fill exported")
+			t.near(fill.groupAlpha, 0.75)
+			t.eq(fill.gradient.rotation, 90)
+			t.eq(fill.gradient.transparency, { { 0, 0 }, { 1, 1 } })
+			t.eq(fill.gradient.color[2], { 1, { 0, 0, 1 } })
+		end)
+	end)
+
+	t.test("AutomaticSize measures a UIGridLayout's wrapped rows", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local root = new("Frame", { Name = "Root", Size = UDim2.fromOffset(120, 0), AutomaticSize = Enum.AutomaticSize.Y })
+				new("UIGridLayout", { CellSize = UDim2.fromOffset(50, 50), CellPadding = UDim2.fromOffset(10, 10) }, root)
+				for i = 1, 5 do
+					new("Frame", { Name = "C" .. i }, root)
+				end
+			]])
+			t.near(get(client, "T.Root").AbsoluteSize.Y, 170, 1e-3, "three rows of 50 plus two gaps")
+		end)
+	end)
+
+	t.test("device state round-trips pads, move vector and hidden touch controls; unplug ends a held button once", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			c:setDevicePreset("phone_notch")
+			c:connectGamepad(1)
+			c:connectGamepad(2)
+			c:setTouchMoveVector(0, -1)
+			c.services.GuiService.TouchControlsEnabled = false
+			local saved = c:getDeviceState()
+			c:setDevicePreset("ps5_1080")
+			c:restoreDeviceState(saved)
+			local state = c:getDeviceState()
+			t.eq(state.connectedPads, { 1, 2 })
+			t.vec(state.touchMoveVector, 0, 0, -1)
+			t.eq(state.touchControlsEnabled, false)
+			t.eq(state.devicePreset, "phone_notch")
+
+			c:eval([[
+				_G.ends = 0
+				game:GetService("UserInputService").InputEnded:Connect(function(i)
+					if i.KeyCode == Enum.KeyCode.ButtonX then _G.ends += 1 end
+				end)
+			]])
+			c:pressGamepad("ButtonX", 0.5)
+			c:disconnectGamepad(1)
+			sim:advance(1, 30)
+			t.eq(c:eval("return _G.ends"), 1)
+		end)
+	end)
+
+	t.test("Thumbstick1 and WASD both feed ControlModule:GetMoveVector and walk the avatar", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			local function moveVector()
+				return c:eval([[
+					local PlayerModule = require(game.Players.LocalPlayer.PlayerScripts.PlayerModule)
+					return PlayerModule:GetControls():GetMoveVector()
+				]])
+			end
+			local function walked(): number
+				local start = c.serverPlayer.Character:GetPivot().Position
+				sim:advance(0.3, 30)
+				return (c.serverPlayer.Character:GetPivot().Position - start).Magnitude
+			end
+			c:connectGamepad(1)
+			c:setGamepadStick("L", 0, 1)
+			t.vec(moveVector(), 0, 0, -1)
+			t.ok(walked() > 2, "stick walks")
+			c:setGamepadStick("L", 0, 0)
+			c:keyDown("D")
+			t.vec(moveVector(), 1, 0, 0)
+			t.ok(walked() > 2, "D key walks")
+			c:keyUp("D")
+			t.vec(moveVector(), 0, 0, 0)
+		end)
+	end)
+
+	t.test("GuiService:Select skips hidden-ancestor buttons and honours SelectionOrder", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local root = new("Frame", { Name = "Menu", Size = UDim2.fromOffset(300, 300) })
+				local hidden = new("Frame", { Visible = false, Size = UDim2.fromOffset(100, 40) }, root)
+				new("TextButton", { Name = "Buried", SelectionOrder = -1, Size = UDim2.fromOffset(100, 40) }, hidden)
+				new("TextButton", { Name = "Second", SelectionOrder = 2, Size = UDim2.fromOffset(100, 40) }, root)
+				new("TextButton", { Name = "First", SelectionOrder = 1, Position = UDim2.fromOffset(0, 50), Size = UDim2.fromOffset(100, 40) }, root)
+			]])
+			t.eq(client:eval([[
+				local gs = game:GetService("GuiService")
+				gs:Select(game.Players.LocalPlayer.PlayerGui.T.Menu)
+				return gs.SelectedObject and gs.SelectedObject.Name
+			]]), "First")
+		end)
+	end)
+
+	t.test("Server keeps a manual controller profile and a manual viewport drops console and notch state", function()
+		local sim, cleanup = boot()
+		local server = Server.start(sim, { port = 0, fps = 30 })
+		local ok, err = pcall(function()
+			local c = sim.clients[1]
+			local function control(body)
+				local res = request("POST", server.url .. "/api/control", body)
+				t.eq(res.statusCode, 200, body.action)
+			end
+			control({ action = "setDevicePreset", preset = "phone_notch" })
+			control({ action = "setControllerProfile", profile = "switch" })
+			control({ action = "setDevicePreset", preset = "tablet" })
+			t.eq(c.ctx.controllerProfile, "switch", "a preset without its own controller keeps the override")
+			control({ action = "setDevicePreset", preset = "ps5_1080" })
+			control({ action = "setControllerProfile", profile = "switch" })
+			local added = sim:getClients()
+			control({ action = "addPlayer", name = "Late" })
+			added = sim:getClients()
+			t.eq(added[#added].ctx.controllerProfile, "switch", "override survives preset re-application")
+
+			control({ action = "setViewport", width = 800, height = 450 })
+			t.eq(c.ctx.isConsole, false)
+			t.eq(c.ctx.safeInsets, { 36, 0, 0, 0 })
+			t.eq(c.viewport, Vector2.new(800, 450))
+			t.eq(c.ctx.controllerProfile, "switch")
+		end)
+		server.stop()
+		cleanup()
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
+	t.test("auditDevice catches top inset, JumpButton, leaks, overscan text, crushed TextScaled and tablet targets", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local c = sim.clients[1]
+			ui(c, [[
+				local edge = Instance.new("ScreenGui")
+				edge.Name = "Edge"
+				edge.ScreenInsets = Enum.ScreenInsets.None
+				edge.Parent = game.Players.LocalPlayer.PlayerGui
+				new("TextButton", { Name = "UnderTopbar", Text = "a", Size = UDim2.fromOffset(60, 44), Position = UDim2.fromOffset(300, 4) }, edge)
+				new("TextButton", { Name = "OnJump", Text = "b", Size = UDim2.fromOffset(60, 60), Position = UDim2.new(1, -110, 1, -110) })
+				new("TextButton", { Name = "Leak", Text = "c", Size = UDim2.fromOffset(80, 44), Position = UDim2.fromOffset(-30, 100) })
+				new("TextLabel", { Name = "CornerText", Text = "score", Size = UDim2.fromOffset(100, 30), Position = UDim2.fromOffset(2, 2) })
+				new("TextLabel", { Name = "Crushed", Text = "a very long objective line", TextScaled = true, Size = UDim2.fromOffset(60, 80), Position = UDim2.fromOffset(400, 300) })
+				new("TextButton", { Name = "Tiny", Text = "d", Size = UDim2.fromOffset(24, 24), Position = UDim2.fromOffset(400, 200) })
+			]])
+			local function audit(preset)
+				local out = {}
+				for _, issue in sim:auditDevice(1, preset) do
+					out[issue.kind] = (out[issue.kind] or "") .. issue.path .. ";"
+				end
+				return out
+			end
+			local notch = audit("phone_notch")
+			t.contains(notch.notch_unsafe or "", "UnderTopbar")
+			t.contains(notch.notch_unsafe or "", "Leak")
+			t.contains(notch.thumbstick_overlap or "", "OnJump")
+			local tv = audit("xbox_720")
+			t.contains(tv.tv_overscan or "", "CornerText")
+			t.contains(tv.console_small_text or "", "Crushed")
+			t.contains(audit("tablet").small_touch_target or "", "Tiny")
+		end)
+	end)
+
+	t.test("auditDevice steps a frame, so a Heartbeat-driven responsive UI error is recorded", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			sim.clients[1]:eval([[
+				game:GetService("RunService").Heartbeat:Connect(function()
+					if workspace.CurrentCamera.ViewportSize.X < 700 then error("compact layout broke") end
+				end)
+			]])
+			sim:advance(0.1, 30)
+			t.eq(#sim:getErrors(), 0)
+			sim:auditDevice(1, "phone_se")
+			t.ok(#sim:getErrors() >= 1)
+			t.contains(sim:getErrors()[1].message, "compact layout broke")
+		end)
 	end)
 end

@@ -68,6 +68,17 @@ local function assertContained(base, target)
 	return t
 end
 
+local function mappedPath(root, sub, overlayManifest)
+	if type(sub) == "table" then sub = sub.optional end
+	if not sub then return nil end
+	sub = sub:gsub("\\", "/")
+	if sub:match("^%a:/") or sub:sub(1,1) == "/" then
+		-- An overlay manifest must never redirect a mapping outside the project.
+		return if overlayManifest then assertContained(root, sub) else Loader.normalize(sub)
+	end
+	return assertContained(root, root.."/"..sub)
+end
+
 function Loader.resolveProjectManifest(projectPath)
 	local path=toAbsolute(projectPath)
 	if fs.isDir(path) then path=Loader.normalize(path.."/default.project.json") end
@@ -90,9 +101,8 @@ function Loader.resolveOverlays(projectPath,overlays)
 	if #dirs==0 then return result end
 	local roots={}
 	local function collect(node)
-		local sub=node["$path"]
-		if type(sub)=="table" then sub=sub.optional end
-		if sub then table.insert(roots,assertContained(root,Loader.normalize(root.."/"..sub))) end
+		local sub=mappedPath(root,node["$path"],result.manifest~=manifest)
+		if sub then table.insert(roots,sub) end
 		for key,child in node do
 			if key:sub(1,1)~="$" and type(child)=="table" then collect(child) end
 		end
@@ -415,9 +425,7 @@ function Loader.load(projectPath, game, ctx, opts)
 		for _,key in sorted(node) do
 			if key:sub(1,1)=="$" then continue end
 			local child=node[key]
-			local sub=child["$path"]
-			if type(sub)=="table" then sub=sub.optional end
-			if sub then sub=assertContained(root, Loader.normalize(root.."/"..sub)) end
+			local sub=mappedPath(root,child["$path"],resolution.manifest~=path)
 			if type(child["$path"])=="table" and not file(sub) and not list(sub) then continue end
 			walk(obj,key,child,sub)
 		end
@@ -430,7 +438,7 @@ function Loader.load(projectPath, game, ctx, opts)
 	else
 		local project=json(actual)
 		result.projectName=opts.projectName or project.name or result.projectName
-		walk(nil,"game",project.tree,project.tree["$path"] and assertContained(root, Loader.normalize(root.."/"..project.tree["$path"])))
+		walk(nil,"game",project.tree,mappedPath(root,project.tree["$path"],resolution.manifest~=path))
 		game.PlaceId=opts.placeId or project.placeId or (project.placeIds or {})[1] or game.PlaceId
 	end
 	result.placeId=game.PlaceId

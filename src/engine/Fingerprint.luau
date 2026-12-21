@@ -2,7 +2,7 @@
 -- Stable, pixel-free keys for UI audit issues and hanging waits, so diffs and baselines do not
 -- report a 1px layout drift as a new issue. Keys:
 --   ui|<WxH>|<kind>|<path>[#n]     (#2, #3 for repeats of the same key in one audit pass)
---   wait|<parent>|<name>[#n]
+--   wait|<vm>|<parent>|<name>[#n]
 local Json = require("../core/Json")
 
 local Fingerprint = {}
@@ -28,6 +28,11 @@ function Fingerprint.resolution(resolution): string
 	return tostring(resolution)
 end
 
+function Fingerprint.presetLabel(preset, resolution)
+	local controller = preset:match("^(.-)_%d+$")
+	return (if controller then "console_" .. controller else preset) .. "_" .. Fingerprint.resolution(resolution)
+end
+
 function Fingerprint.ui(resolution, issue): string
 	return string.format("ui|%s|%s|%s", Fingerprint.resolution(resolution), tostring(issue.kind or "?"), tostring(issue.path or "?"))
 end
@@ -42,7 +47,8 @@ local function waitParent(entry): string
 end
 
 function Fingerprint.wait(entry): string
-	return string.format("wait|%s|%s", waitParent(entry), tostring(entry.childName or entry.name or ""))
+	local vm = tostring(entry.vmId or entry.vm or "server")
+	return string.format("wait|%s|%s|%s", vm, waitParent(entry), tostring(entry.childName or entry.name or ""))
 end
 
 -- Stamps `.fingerprint` on each entry; repeats of a key get "#2", "#3" suffixes. Returns entries.
@@ -95,7 +101,8 @@ end
 
 -- Splits current entries against a baseline set: new (not in baseline), known (in baseline),
 -- fixed (baseline fingerprints no longer present, sorted strings).
-function Fingerprint.partition(currentEntries, baselineSet, getFp)
+function Fingerprint.partition(currentEntries, baselineSet, getFp, coverage)
+	local unexamined = Json.array()
 	getFp = getFp or defaultFp
 	local baseline = Fingerprint.index(baselineSet)
 	local new, known, fixed, present = Json.array(), Json.array(), Json.array(), {}
@@ -107,10 +114,18 @@ function Fingerprint.partition(currentEntries, baselineSet, getFp)
 		table.insert(if fp ~= nil and baseline[fp] ~= nil then known else new, entry)
 	end
 	for fp in baseline do
-		if not present[fp] then table.insert(fixed, fp) end
+		if not present[fp] then
+			local label = fp:match("^ui|([^|]+)|")
+			local client = fp:match("^wait|(client:[^|]+)|")
+			local outside = coverage and ((label and not coverage[label])
+				or (client and coverage.clients and not coverage.clients[client])
+				or ((client or fp:match("^wait|client|")) and coverage.client == false))
+			table.insert(if outside then unexamined else fixed, fp)
+		end
 	end
 	table.sort(fixed)
-	return { new = new, known = known, fixed = fixed }
+	table.sort(unexamined)
+	return { new = new, known = known, fixed = fixed, unexamined = unexamined }
 end
 
 local function byFingerprint(a, b) return a.fingerprint < b.fingerprint end
@@ -147,7 +162,7 @@ function Fingerprint.serializeBaseline(meta, audits, waits): string
 			table.insert(waitRows, {
 				fingerprint = entry.fingerprint or baseFp,
 				_baseFp = baseFp,
-				parent = waitParent(entry), name = tostring(entry.childName or entry.name or ""),
+				vm = baseFp:match("^wait|([^|]+)|"), parent = waitParent(entry), name = tostring(entry.childName or entry.name or ""),
 			})
 		end
 	end

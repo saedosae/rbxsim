@@ -558,4 +558,159 @@ return function(t)
 		Instance.new("Part", ctx)
 		t.eq(ctx.profiler.instancesCreated, 6)
 	end)
+
+	local function simEnv()
+		local scheduler = Scheduler.new({ epoch = 1000000 })
+		return Datatypes.buildEnvDatatypes(scheduler, {}), scheduler
+	end
+
+	t.test("env.vector: variadic min/max, zero-safe signed angle, lerp and Vector3 interop", function()
+		local env = simEnv()
+		local vector = env.vector
+		local a, b, c = vector.create(1, 5, -2), vector.create(4, 2, 0), vector.create(-1, 9, 3)
+		t.vec(vector.min(a), 1, 5, -2)
+		t.vec(vector.min(a, b), 1, 2, -2)
+		t.vec(vector.min(a, b, c), -1, 2, -2)
+		t.vec(vector.max(a), 1, 5, -2)
+		t.vec(vector.max(a, b, c), 4, 9, 3)
+		t.eq(vector.angle(vector.zero, a), 0, "zero vector must not produce NaN")
+		t.near(vector.angle(Vector3.xAxis, Vector3.yAxis), math.pi / 2)
+		t.near(vector.angle(Vector3.xAxis, Vector3.yAxis, Vector3.zAxis), math.pi / 2)
+		t.near(vector.angle(Vector3.xAxis, Vector3.yAxis, -Vector3.zAxis), -math.pi / 2)
+		t.vec(vector.lerp(Vector3.zero, vector.create(2, 4, 6), 0.5), 1, 2, 3)
+		t.vec(vector.create(1, 1, 1) + Vector3.new(1, 2, 3), 2, 3, 4)
+		t.near(vector.dot(Vector3.new(1, 2, 3), vector.create(4, 5, 6)), 32)
+	end)
+
+	t.test("virtual epoch: os.time and DateTime.now advance with scheduler:step", function()
+		local env, scheduler = simEnv()
+		t.eq(env.os.time(), 1000000)
+		local before = env.DateTime.now().UnixTimestampMillis
+		scheduler:step(5.5)
+		t.eq(env.os.time(), 1000005)
+		t.eq(env.DateTime.now().UnixTimestampMillis - before, 5500)
+	end)
+
+	t.test("SignalBehavior Deferred queues listeners until flushDeferred", function()
+		local scheduler = Scheduler.new()
+		local signal = Signal.new("Deferred", scheduler, "Deferred")
+		local got = {}
+		signal:Connect(function(value)
+			table.insert(got, value)
+		end)
+		signal:Fire(1)
+		t.eq(#got, 0, "listener must not run inside Fire")
+		scheduler:flushDeferred()
+		t.eq(got, { 1 })
+	end)
+
+	t.test("unimplemented real members raise [rbxsim-gap] into simGaps; typos do not", function()
+		local ctx = makeCtx()
+		local part = newPart(ctx, nil, "P")
+		t.throws(function()
+			return part.SubtractAsync
+		end, "[rbxsim-gap]")
+		pcall(function()
+			return part.SubtractAsync
+		end)
+		local gap = ctx.simGaps["Part:SubtractAsync"]
+		t.ok(gap, "gap recorded")
+		t.eq(gap.count, 2)
+		t.eq(gap.member, "SubtractAsync")
+		t.throws(function()
+			return part.DefinitelyNotAMember
+		end, "not a valid member")
+		t.eq(ctx.simGaps["Part:DefinitelyNotAMember"], nil)
+	end)
+
+	t.test("NumberSequence and ColorSequence preserve both endpoints and native overloads", function()
+		local env = Datatypes.buildEnvDatatypes(Scheduler.new())
+		for _, spec in { { env.NumberSequence, 0, 1 }, { env.ColorSequence, Color3.new(1,0,0), Color3.new(0,0,1) } } do
+			local sequence, a, b = table.unpack(spec)
+			local points = sequence.new(a, b).Keypoints
+			t.eq(#points, 2)
+			t.eq({points[1].Time, points[1].Value, points[2].Time, points[2].Value}, {0, a, 1, b})
+			t.eq(sequence.new(a).Keypoints[2].Value, a)
+			t.eq(sequence.new(points).Keypoints[2].Value, b)
+		end
+	end)
+
+	t.test("AnimationTrack blends poses by priority, fires markers, loops and ends after its stop fade", function()
+		local ctx = makeCtx()
+		local rig = Instance.new("Model", ctx)
+		local root = newPart(ctx, rig, "Root")
+		local arm = newPart(ctx, rig, "Arm")
+		local motor = Instance.new("Motor6D", ctx)
+		motor.Part0, motor.Part1, motor.Parent = root, arm, rig
+		local function clip(priority, loop, endY)
+			local sequence = Instance.new("KeyframeSequence", ctx)
+			sequence.Priority, sequence.Loop = priority, loop
+			for _, spec in { { 0, "Keyframe", 0 }, { 1, "Hit", endY } } do
+				local frame = Instance.new("Keyframe", ctx)
+				frame.Time, frame.Name, frame.Parent = spec[1], spec[2], sequence
+				local pose = Instance.new("Pose", ctx)
+				pose.Name, pose.CFrame, pose.Parent = "Arm", CFrame.new(0, spec[3], 0), frame
+			end
+			local marker = Instance.new("KeyframeMarker", ctx)
+			marker.Name, marker.Value, marker.Parent = "Swing", "go", sequence:FindFirstChild("Hit")
+			return sequence
+		end
+		local controller = Instance.new("AnimationController", ctx)
+		controller.Parent = rig
+		local function load(sequence)
+			return controller:LoadAnimation(sequence)
+		end
+		local track = load(clip(Enum.AnimationPriority.Movement, true, 4))
+		local markers, reached, loops = {}, {}, 0
+		track:GetMarkerReachedSignal("Swing"):Connect(function(v)
+			table.insert(markers, v)
+		end)
+		track.KeyframeReached:Connect(function(name)
+			table.insert(reached, name)
+		end)
+		track.DidLoop:Connect(function()
+			loops += 1
+		end)
+		local function step(seconds)
+			Instance.stepAnimations(ctx, seconds)
+		end
+		track:Play(0)
+		step(0.5)
+		t.near(motor.Transform.Position.Y, 2, 1e-4, "linear pose interpolation")
+		step(0.75)
+		t.eq(loops, 1)
+		t.eq(markers, { "go" })
+		t.eq(reached, { "Hit" })
+
+		local action = load(clip(Enum.AnimationPriority.Action, true, 10))
+		action:Play(0)
+		step(0.25)
+		t.near(motor.Transform.Position.Y, 2.5, 1e-4, "higher priority wins the joint")
+		action:AdjustWeight(0.5, 0)
+		step(0)
+		t.near(motor.Transform.Position.Y, 1.25, 1e-4, "weight scales toward identity")
+
+		action:Stop(0)
+		t.near(motor.Transform.Position.Y, 2, 1e-4, "remaining movement track resumes immediately")
+		local ended = 0
+		track.Ended:Connect(function()
+			ended += 1
+		end)
+		track:Stop(0.2)
+		t.eq(ended, 0, "Ended waits for the fade")
+		ctx.scheduler:step(0.25)
+		t.eq(ended, 1)
+		t.eq(motor.Transform, CFrame.identity)
+		track.TimePosition = 0
+		track:Play(0, 1, 32)
+		step(0.1)
+		t.near(track.TimePosition, 0.2, 1e-5)
+		t.eq({ loops, #markers, #reached }, { 4, 4, 4 }, "three more cycles in one step")
+		t.ok(motor.Transform.Position.Y > 0)
+		track:Stop(0)
+		t.eq(motor.Transform, CFrame.identity, "last track resets immediately")
+		motor.Transform = CFrame.new(0, 3, 0)
+		step(0)
+		t.eq(motor.Transform.Position.Y, 3, "manual pose is no longer owned by animation")
+	end)
 end

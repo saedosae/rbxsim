@@ -196,12 +196,25 @@
       <option value="800x450">Compact (800x450)</option>
       <option value="667x375">Phone (667x375)</option>
       <option value="844x390">Mobile (844x390)</option>
+      <option value="device:ps5_1080">Console TV (1920x1080)</option>
+      <option value="device:xbox_720">Console 720p (1280x720)</option>
+      <option value="device:switch_720">Switch 720p (1280x720)</option>
+      <option value="device:tablet">Tablet iPad (1024x768)</option>
+      <option value="device:phone_notch">Phone Notch (844x390)</option>
+      <option value="device:phone_se">Phone SE (667x375)</option>
     </select>
     <span class="stat">Input</span>
     <select id="inputModeSel" title="Input device mode">
       <option value="desktop" selected>Mouse/Keys</option>
       <option value="touch">Touch</option>
       <option value="gamepad">Gamepad</option>
+    </select>
+    <select id="controllerSel" title="Controller profile (button glyphs, GetStringForKeyCode)">
+      <option value="xbox" selected>Xbox</option>
+      <option value="ps5">PS5</option>
+      <option value="ps4">PS4</option>
+      <option value="switch">Switch</option>
+      <option value="generic">Generic</option>
     </select>
     <button id="btnAddPlayer" title="Add player">+ Add Player</button>
     <button id="btnRemovePlayer" title="Remove player">− Player</button>
@@ -213,6 +226,7 @@
     <button id="btnSnap" title="Save a PNG of the current view (Alt+S): browser download + <project>/_preview/snap_N.png">Snap</button>
     <span class="sep"></span>
     <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
+    <span class="stat" id="statFx" hidden></span>
     <span class="stat">players=<b id="statPlayers">0</b></span>
     <span class="stat"><span id="errorBadge" class="zero">errs 0</span></span>
     <span class="stat"><span id="reloadBadge" style="display:none; padding:1px 7px; border-radius:10px; font-weight:600;"></span></span>
@@ -221,7 +235,7 @@
   <div id="main">
     <div id="viewportWrap">
       <canvas id="view" tabindex="0"></canvas>
-      <div id="gamepadBar" style="display:none; position:absolute; top:10px; right:10px; z-index:20; background:rgba(27,30,35,0.92); border:1px solid var(--border); border-radius:6px; padding:6px; gap:4px; align-items:center;">
+      <div id="gamepadBar" style="display:none; flex-wrap:wrap; max-width:560px; position:absolute; top:10px; right:10px; z-index:20; background:rgba(27,30,35,0.92); border:1px solid var(--border); border-radius:6px; padding:6px; gap:4px; align-items:center;">
         <span class="dim" style="font-size:11px; margin-right:4px;">Gamepad</span>
         <button data-gp="DPadLeft" title="D-Pad Left">◀</button>
         <button data-gp="DPadUp" title="D-Pad Up">▲</button>
@@ -229,6 +243,20 @@
         <button data-gp="DPadRight" title="D-Pad Right">▶</button>
         <button data-gp="ButtonA" style="background:#166534;color:#fff;" title="ButtonA (Activate)">A</button>
         <button data-gp="ButtonB" style="background:#991b1b;color:#fff;" title="ButtonB (Back)">B</button>
+        <button data-gp="ButtonX" style="background:#1e40af;color:#fff;" title="ButtonX">X</button>
+        <button data-gp="ButtonY" style="background:#a16207;color:#fff;" title="ButtonY">Y</button>
+        <button data-gp="ButtonL1" title="ButtonL1">LB</button>
+        <button data-gp="ButtonR1" title="ButtonR1">RB</button>
+        <button data-trigger="ButtonL2" title="ButtonL2 (analog trigger pull)">LT</button>
+        <button data-trigger="ButtonR2" title="ButtonR2 (analog trigger pull)">RT</button>
+        <button data-gp="ButtonL3" title="ButtonL3 (left stick click)">L3</button>
+        <button data-gp="ButtonR3" title="ButtonR3 (right stick click)">R3</button>
+        <span class="dim" style="font-size:11px; margin:0 2px 0 4px;">Stick</span>
+        <button data-stick="L" data-x="-1" data-y="0" title="Nudge left stick left">L◀</button>
+        <button data-stick="L" data-x="0" data-y="1" title="Nudge left stick up">L▲</button>
+        <button data-stick="L" data-x="0" data-y="-1" title="Nudge left stick down">L▼</button>
+        <button data-stick="L" data-x="1" data-y="0" title="Nudge left stick right">L▶</button>
+        <button id="btnPadPlug" title="Unplug / plug Gamepad1 (GamepadDisconnected / GamepadConnected)">Unplug</button>
       </div>
     </div>
     <aside id="rightDock">
@@ -461,13 +489,15 @@ function shapeLocalFaces(shape, size) {
       [c(1, 1, -1), c(-1, 1, -1), c(-1, -1, -1), c(1, -1, -1)]
     ];
   }
-  if (s === "cylinder") {
+  if (s === "cylinder" || s === "meshcylinder") {
     const r = Math.min(hy, hz), n = 12;
     const verts = [];
     for (const sx of [-1, 1])
       for (let i = 0; i < n; i++) {
         const a = 2 * Math.PI * i / n;
-        verts.push([sx * hx, r * Math.cos(a), r * Math.sin(a)]);
+        verts.push(s === "meshcylinder"
+          ? [hx * Math.cos(a), sx * hy, hz * Math.sin(a)]
+          : [sx * hx, r * Math.cos(a), r * Math.sin(a)]);
       }
     const faces = [];
     faces.push(verts.slice(0, n));
@@ -479,16 +509,46 @@ function shapeLocalFaces(shape, size) {
     return faces;
   }
   if (s === "wedge") {
-    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, -hz], [hx, hy, -hz], [-hx, hy, hz]];
+    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]];
     return [
-      [v[0], v[1], v[2]], [v[3], v[5], v[4]], [v[0], v[3], v[4], v[1]], [v[0], v[2], v[5], v[3]], [v[1], v[4], v[5], v[2]]
+      [v[0], v[1], v[3], v[2]], [v[2], v[3], v[4], v[5]], [v[0], v[2], v[5]],
+      [v[1], v[4], v[3]], [v[0], v[5], v[4], v[1]]
     ];
+  }
+  if (s === "meshsphere" || s === "meshhead") {
+    const rings = [];
+    for (let i = 1; i < 6; i++) {
+      const a = (i / 6 - 0.5) * Math.PI;
+      rings.push(Array.from({ length: 12 }, (_, j) => {
+        const b = j * Math.PI / 6;
+        return [hx * Math.cos(a) * Math.cos(b), hy * Math.sin(a), hz * Math.cos(a) * Math.sin(b)];
+      }));
+    }
+    const faces = [];
+    for (let j = 0; j < 12; j++) {
+      const k = (j + 1) % 12;
+      for (let i = 1; i < rings.length; i++) {
+        const [a, b] = [rings[i - 1], rings[i]];
+        faces.push([a[j], a[k], b[k], b[j]]);
+      }
+      faces.push([[0, -hy, 0], rings[0][j], rings[0][k]]);
+      faces.push([[0, hy, 0], rings[4][j], rings[4][k]]);
+    }
+    return faces;
   }
   if (s === "cornerwedge" || s === "corner_wedge") {
     const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, hy, -hz], [-hx, -hy, hz]];
     return [[v[0], v[1], v[2]], [v[0], v[3], v[1]], [v[0], v[2], v[3]], [v[1], v[3], v[2]]];
   }
   return null; // ball/sphere
+}
+const MESH_SHAPES = { Sphere: "MeshSphere", Head: "MeshHead", Cylinder: "MeshCylinder", Wedge: "Wedge", Brick: "Block" };
+const DECAL_NORMALS = { Right: [1, 0, 0], Left: [-1, 0, 0], Top: [0, 1, 0], Bottom: [0, -1, 0], Front: [0, 0, -1], Back: [0, 0, 1] };
+const MATTE_MATERIALS = new Set(["Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"]);
+const SHINY_MATERIALS = new Set(["Metal", "DiamondPlate", "Glass", "Ice", "ForceField"]);
+function isEmissive(material) { return material === "Neon" || material === "Glow"; }
+function isEmitterProxy(p) {
+  return p.count != null || (p.size == null && p.shape == null && p.alpha == null);
 }
 function faceNormal(world, center) {
   const a = world[0], b = world[1], c = world[2];
@@ -524,19 +584,58 @@ function render(canvas, snap, cam, w, h) {
   const fogStart = light.fogStart != null ? light.fogStart : 0;
   const fogEnd = light.fogEnd != null ? light.fogEnd : 100000;
   const sun = sunDirection(clock), sunC = sunColor(clock);
+  // Night lift, matching renderer/render.py.
+  const night = clamp(-sun[1] / 0.3, 0, 1);
+  const baseAmbient = ambient.map((c) => c * brightness);
+  const luminance = baseAmbient[0] * 0.2126 + baseAmbient[1] * 0.7152 + baseAmbient[2] * 0.0722;
+  // An exposure of 0.28 maps to about 0.24 after tone mapping a white surface.
+  const lift = night * Math.max(0, 0.28 - luminance);
+  const litAmbient = baseAmbient.map((c) => c + lift);
+  const fx = snap.fx || {};
+  const lights = arr(snap.lights ?? fx.lights).slice(0, 64).map((source) => {
+    const boost = ["PointLight", "SpotLight"].includes(source.kind ?? "PointLight") ? night : 0;
+    return {
+      ...source,
+      color: source.color ?? [1, 1, 1],
+      range: Math.max(0.01, source.range ?? 8) * (1 + 0.15 * boost),
+      brightness: (source.brightness ?? 1) * (1 + 0.2 * boost),
+      cone: source.dir ? Math.cos(clamp(source.angle ?? 90, 1, 180) * Math.PI / 360) : -1,
+    };
+  });
+  const parts = arr(snap.parts);
   const tanHalfV = Math.tan(cam.fov * Math.PI / 180 / 2);
   const scale = h / (2 * tanHalfV);
 
   function fogFactor(depth) {
-    if (fogEnd <= fogStart) return 0;
+    if (fogEnd >= 2000 || fogEnd <= fogStart) return 0;
     return clamp((depth - fogStart) / (fogEnd - fogStart), 0, 1);
   }
-  function litColor(base, n, material) {
-    const diffuse = Math.max(0, dot3(n, sun));
-    let light;
-    if ((material || "").includes("Neon") || (material || "").includes("Glow")) light = [1, 1, 1];
-    else light = [ambient[0] + sunC[0] * diffuse, ambient[1] + sunC[1] * diffuse, ambient[2] + sunC[2] * diffuse];
-    return base.map((b, i) => 1 - Math.exp(-b * light[i] * brightness));
+  function litColor(base, n, material, pos, nearby) {
+    if (isEmissive(material)) return base;
+    let diffuse = Math.max(0, dot3(n, sun));
+    if (MATTE_MATERIALS.has(material)) diffuse *= 0.88 + 0.24 * diffuse;
+    const spec = SHINY_MATERIALS.has(material) && diffuse > 0
+      ? 0.28 * Math.max(0, dot3(n, norm3(add3(sun, norm3(sub(cam.pos, pos)))))) ** 18 : 0;
+    const strengths = [];
+    for (const source of nearby) {
+      const delta = sub(source.pos, pos);
+      const dist = Math.hypot(...delta);
+      if (dist >= source.range) continue;
+      const unit = mul3(delta, 1 / Math.max(1e-6, dist));
+      const spread = source.dir
+        ? clamp((-dot3(unit, source.dir) - source.cone) / Math.max(0.05, 0.25 * (1 - source.cone)), 0, 1)
+        : 1;
+      const weight = (1 - dist / source.range) ** 2 * source.brightness * spread * clamp(dot3(unit, n), 0.12, 1);
+      if (weight > 0) strengths.push([weight, source.color]);
+    }
+    strengths.sort((a, b) => b[0] - a[0]);
+    const local = [0, 0, 0];
+    for (const [weight, color] of strengths.slice(0, 4)) {
+      for (let i = 0; i < 3; i++) local[i] += weight * color[i];
+    }
+    // Lift dark material values in the ambient fill so detail survives between lamps.
+    return base.map((b, i) => 1 - Math.exp(-(lerp(b, Math.sqrt(clamp(b, 0, 1)), night) * litAmbient[i]
+      + b * (sunC[i] * diffuse * brightness + local[i]) + spec)));
   }
 
   // sky
@@ -569,12 +668,13 @@ function render(canvas, snap, cam, w, h) {
   const horY = horizonRow(cam, h);
   if (horY < h) {
     const top = Math.max(0, horY);
-    ctx.fillStyle = css01([0.32, 0.34, 0.37]);
+    const ground = mix3([0.32, 0.34, 0.37], hor, 0.75 * night);
+    ctx.fillStyle = css01(ground);
     ctx.fillRect(0, top, w, h - top);
     // blend band
     for (let i = 0; i < 26; i++) {
       const y = top + i; if (y >= h) break;
-      ctx.fillStyle = css01(mix3([0.32, 0.34, 0.37], hor, 1 - i / 26));
+      ctx.fillStyle = css01(mix3(ground, hor, 1 - i / 26));
       ctx.fillRect(0, y, w, 1);
     }
     // ground grid
@@ -608,6 +708,9 @@ function render(canvas, snap, cam, w, h) {
   App.pickIds = [null];
   const img = ctx.getImageData(0, 0, w, h);
   const data = img.data;
+  const blasts = arr(snap.blasts ?? fx.blasts);
+  const emission = blasts.length || parts.some((p) => p && isEmissive(p.mat || p.material))
+    ? ctx.createImageData(w, h) : null;
   const opaqueEdges = [];
   const transFaces = [];
   const fxItems = [];
@@ -625,10 +728,16 @@ function render(canvas, snap, cam, w, h) {
   }
 
   function pickPixel(idx, invz, pickIdx) {
-    if (invz > pickZ[idx]) {
+    if (pickIdx && invz > pickZ[idx]) {
       pickZ[idx] = invz;
       pickBuf[idx] = pickIdx;
     }
+  }
+
+  function markEmission(o, rgb, alpha) {
+    const pixels = emission.data;
+    pixels[o] = rgb[0]; pixels[o + 1] = rgb[1]; pixels[o + 2] = rgb[2];
+    pixels[o + 3] = 255 * alpha;
   }
 
   function clipLine2D(x0, y0, w0, x1, y1, w1) {
@@ -657,7 +766,7 @@ function render(canvas, snap, cam, w, h) {
     ];
   }
 
-  function rasterTriOpaque(v0, v1, v2, rgb, pickIdx) {
+  function rasterTriOpaque(v0, v1, v2, rgb, pickIdx, emissive) {
     const x0 = v0[0], y0 = v0[1], w0 = v0[2];
     let x1 = v1[0], y1 = v1[1], w1 = v1[2];
     let x2 = v2[0], y2 = v2[1], w2 = v2[2];
@@ -694,6 +803,10 @@ function render(canvas, snap, cam, w, h) {
             zbuf[idx] = invz;
             const o = idx * 4;
             data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
+            if (emission) {
+              if (emissive) markEmission(o, rgb, 1);
+              else emission.data[o + 3] = 0;
+            }
             pickZ[idx] = invz;
             pickBuf[idx] = pickIdx;
           }
@@ -750,7 +863,7 @@ function render(canvas, snap, cam, w, h) {
     }
   }
 
-  function rasterPolyAlpha(verts, rgb, alpha, outRgb, slope, pickIdx) {
+  function rasterPolyAlpha(verts, rgb, alpha, outRgb, slope, pickIdx, emissive) {
     if (verts.length < 3 || alpha <= 0) return;
     if (!slope) slope = faceSlope(verts);
     let fminx = w, fmaxx = -1, fminy = h, fmaxy = -1;
@@ -813,6 +926,7 @@ function render(canvas, snap, cam, w, h) {
               if (invz > zbuf[idx]) {
                 seen[sidx] = 1;
                 blendRgb(idx, rim.delete(idx) ? outRgb : rgb, alpha);
+                if (emissive) markEmission(idx * 4, rgb, alpha);
                 pickPixel(idx, invz, pickIdx);
               }
             }
@@ -827,7 +941,7 @@ function render(canvas, snap, cam, w, h) {
     }
   }
 
-  function rasterBall(px, py, rad, depth, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, isOpaque) {
+  function rasterBall(px, py, rad, depth, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, isOpaque, emissive) {
     const minx = Math.max(0, Math.floor(px - rad - 1));
     const maxx = Math.min(w - 1, Math.ceil(px + rad + 1));
     const miny = Math.max(0, Math.floor(py - rad - 1));
@@ -835,7 +949,7 @@ function render(canvas, snap, cam, w, h) {
     if (minx > maxx || miny > maxy) return;
     const rr = rad * rad;
     const sr = rad * 0.5, sr2 = sr * sr;
-    const rimMin2 = rad >= 2.2 ? Math.pow(Math.max(0, rad - 1), 2) : Infinity;
+    const rimMin2 = outRgb && rad >= 2.2 ? Math.pow(Math.max(0, rad - 1), 2) : Infinity;
     const invRr = 1 / Math.max(rr, 1e-6);
     for (let pyy = miny; pyy <= maxy; pyy++) {
       const dy = (pyy + 0.5) - py;
@@ -854,6 +968,8 @@ function render(canvas, snap, cam, w, h) {
         if (r2 >= rimMin2) crgb = outRgb;
         else if ((dx - ox) * (dx - ox) + sdy2 <= sr2) crgb = specRgb;
         const o = idx * 4;
+        if (emissive) markEmission(o, colRgb, alpha);
+        else if (isOpaque && emission) emission.data[o + 3] = 0;
         if (isOpaque) {
           zbuf[idx] = invz;
           data[o] = crgb[0]; data[o + 1] = crgb[1]; data[o + 2] = crgb[2]; data[o + 3] = 255;
@@ -906,12 +1022,51 @@ function render(canvas, snap, cam, w, h) {
     for (const idx of visible) blendRgb(idx, rgb, alpha);
   }
 
+  function queueQuad(points, color, alpha, bias = 0, sortDepth) {
+    if (alpha <= 0) return;
+    const poly = clipNear(points.map((p) => camspace(p, cam)));
+    if (poly.length < 3) return;
+    const depth = poly.reduce((sum, p) => sum + p[2], 0) / poly.length;
+    const verts = poly.map((p) => {
+      const screen = projectCS(p, cam, w, h);
+      return [screen.x, screen.y, (1 + bias) / p[2]];
+    });
+    transFaces.push({ kind: "poly", depth: sortDepth ?? depth, verts, alpha,
+      rgb: to255(mix3(color, fogColor, fogFactor(depth))) });
+  }
+
+  function rasterSprite(pr, radius, rgb, alpha, shape, angle, additive) {
+    const c = Math.cos(angle), s = Math.sin(angle), invz = 1 / pr.depth;
+    const extent = shape === "square" ? radius * (Math.abs(c) + Math.abs(s)) : radius;
+    const minx = Math.max(0, Math.floor(pr.x - extent)), maxx = Math.min(w, Math.ceil(pr.x + extent));
+    const miny = Math.max(0, Math.floor(pr.y - extent)), maxy = Math.min(h, Math.ceil(pr.y + extent));
+    for (let py = miny; py < maxy; py++) {
+      const dy = (py + 0.5 - pr.y) / radius;
+      for (let px = minx; px < maxx; px++) {
+        const idx = py * w + px;
+        if (invz <= zbuf[idx]) continue;
+        const dx = (px + 0.5 - pr.x) / radius;
+        const u = dx * c + dy * s, v = dy * c - dx * s;
+        const dist = shape === "square" ? Math.max(Math.abs(u), Math.abs(v))
+          : Math.sqrt(u * u + (shape === "spark" ? 12.25 : 1) * v * v);
+        const a = clamp((1 - dist) * (shape === "square" ? 4 : 1.8), 0, 1) * alpha;
+        if (a <= 0) continue;
+        if (additive) {
+          const o = idx * 4;
+          data[o] += rgb[0] * a; data[o + 1] += rgb[1] * a; data[o + 2] += rgb[2] * a;
+        } else blendRgb(idx, rgb, a);
+      }
+    }
+  }
+
   const tanHalfH = tanHalfV * w / h;
   const secH = Math.hypot(1, tanHalfH), secV = Math.hypot(1, tanHalfV);
-  for (const part of arr(snap.parts)) {
+  for (const part of parts) {
     if (!part || !part.pos) continue;
     const pos = part.pos;
-    const size = part.size || [1, 1, 1];
+    const meshShape = part.mesh && MESH_SHAPES[part.mesh.kind];
+    let size = part.size || [1, 1, 1];
+    if (meshShape) size = (part.visualSize || size.map((v, i) => v * (part.mesh.scale?.[i] ?? 1))).map(Math.abs);
     const center = camspace(pos, cam);
     const [cx, cy, cz] = center;
     const boundRad = 0.5 * Math.hypot(size[0], size[1], size[2]);
@@ -928,9 +1083,11 @@ function render(canvas, snap, cam, w, h) {
       App.pickIds.push(part.id);
       pickIdx = App.pickIds.length - 1;
     }
-    const material = part.material || "";
+    const material = part.mat || part.material || "";
+    const emissive = isEmissive(material);
+    const nearby = lights.filter((source) => Math.hypot(...sub(source.pos, pos)) < source.range + boundRad);
     const hl = part.highlight != null ? highlightRgb(part.highlight) : (part.id != null && String(part.id) === String(App.highlightId) ? [1, 0.9, 0.2] : null);
-    const shape = part.shape || "Block";
+    const shape = meshShape || part.shape || "Block";
     const localFaces = shapeLocalFaces(shape, size);
 
     if (localFaces === null) {
@@ -940,20 +1097,20 @@ function render(canvas, snap, cam, w, h) {
       const rad = worldRad * scale / pc.depth;
       if (rad < 0.6) continue;
       const nc = norm3(sub(cam.pos, pos));
-      let lit = litColor(color, nc, material);
+      let lit = litColor(color, nc, material, pos, nearby);
       if (hl) lit = mix3(lit, hl, 0.45);
       lit = mix3(lit, fogColor, fogFactor(pc.depth));
       const colRgb = to255(lit);
-      const outRgb = to255(hl ? hl : [lit[0] * 0.35, lit[1] * 0.35, lit[2] * 0.35]);
-      const specRgb = to255(mix3(lit, [1, 1, 1], 0.55));
-      const sxl = dot3(sun, right), syl = dot3(sun, up);
+      const outRgb = emissive && !hl ? null : to255(hl || mul3(lit, 0.35));
+      const specRgb = emissive ? colRgb : to255(mix3(lit, [1, 1, 1], 0.55));
+      const sxl = dot3(sun, cam.right), syl = dot3(sun, cam.up);
       const sl = Math.hypot(sxl, syl);
       let ox = 0, oy = 0;
       if (sl > 1e-6) { ox = sxl / sl * rad * 0.35; oy = -syl / sl * rad * 0.35; }
       if (isOpaque) {
-        rasterBall(pc.x, pc.y, rad, pc.depth, worldRad, colRgb, 1, outRgb, specRgb, ox, oy, pickIdx, true);
+        rasterBall(pc.x, pc.y, rad, pc.depth, worldRad, colRgb, 1, outRgb, specRgb, ox, oy, pickIdx, true, emissive);
       } else {
-        transFaces.push({ depth: pc.depth, kind: "ball", px: pc.x, py: pc.y, rad, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx });
+        transFaces.push({ depth: pc.depth, kind: "ball", px: pc.x, py: pc.y, rad, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, emissive });
       }
       continue;
     }
@@ -980,22 +1137,32 @@ function render(canvas, snap, cam, w, h) {
       }
       // Include the full screen footprint of the last pixel on each axis.
       if (maxx < 0 || minx >= w || maxy < 0 || miny >= h) continue;
-      let baseLit = litColor(color, n, material);
+      const faceCenter = mul3(world.reduce(add3, [0, 0, 0]), 1 / world.length);
+      let baseLit = litColor(color, n, material, faceCenter, nearby);
       if (hl) baseLit = mix3(baseLit, hl, 0.45);
       const depth = depthSum / clipped.length;
       const tlit = mix3(baseLit, fogColor, fogFactor(depth));
       const rgb = to255(tlit);
-      const outRgb = to255(hl ? hl : [tlit[0] * 0.35, tlit[1] * 0.35, tlit[2] * 0.35]);
+      const smooth = shape === "MeshSphere" || shape === "MeshHead";
+      const outRgb = smooth || (emissive && !hl) ? null : to255(hl || mul3(tlit, 0.35));
       const slope = faceSlope(verts);
       if (isOpaque) {
         for (let i = 1; i < verts.length - 1; i++) {
-          rasterTriOpaque(verts[0], verts[i], verts[i + 1], rgb, pickIdx);
+          rasterTriOpaque(verts[0], verts[i], verts[i + 1], rgb, pickIdx, emissive);
         }
-        for (let k = 0; k < verts.length; k++) {
-          opaqueEdges.push([verts[k], verts[(k + 1) % verts.length], outRgb, slope]);
+        if (outRgb) {
+          for (let k = 0; k < verts.length; k++) {
+            opaqueEdges.push([verts[k], verts[(k + 1) % verts.length], outRgb, slope]);
+          }
         }
       } else {
-        transFaces.push({ depth, kind: "poly", verts, rgb, alpha, outRgb, slope, pickIdx });
+        transFaces.push({ depth, kind: "poly", verts, rgb, alpha, outRgb, slope, pickIdx, emissive });
+      }
+      for (const decal of arr(part.decals)) {
+        const local = DECAL_NORMALS[decal.face];
+        if (!local || dot3(n, localToWorld([0, 0, 0], right, up, look, local)) < 0.96) continue;
+        const patch = world.map((p) => mix3(faceCenter, p, 0.84));
+        queueQuad(patch, decal.color || [1, 1, 1], 0.38 * alpha * clamp(decal.alpha ?? 1, 0, 1), 0.0002, depth - 1e-4);
       }
     }
   }
@@ -1005,7 +1172,6 @@ function render(canvas, snap, cam, w, h) {
     rasterEdge(a, b, slope, (idx) => blendRgb(idx, rgb, 1));
   }
 
-  const fx = snap.fx || {};
   for (const beam of arr(fx.beams)) {
     const alpha = clamp(1 - (beam.transparency != null ? beam.transparency : 0), 0, 1);
     if (alpha <= 0) continue;
@@ -1020,7 +1186,9 @@ function render(canvas, snap, cam, w, h) {
       width: Math.max(1, width * scale / depth), rgb: to255(col), core: to255(mix3(col, [1, 1, 1], 0.5))
     });
   }
-  for (const pc of arr(fx.particles)) {
+  const legacy = arr(fx.particles);
+  const emitters = snap.particleStats?.simulated ? [] : arr(fx.emitters ?? legacy.filter(isEmitterProxy));
+  for (const pc of emitters) {
     const alpha = clamp(1 - (pc.transparency != null ? pc.transparency : 0), 0, 1);
     const count = pc.count != null ? pc.count : 12;
     if (alpha <= 0 || count <= 0) continue;
@@ -1039,44 +1207,93 @@ function render(canvas, snap, cam, w, h) {
     transFaces.push({ depth: pr.depth, kind: "particles", dots, rgb: to255(col), alpha });
   }
 
+  for (const p of arr(snap.particles ?? legacy.filter((p) => !isEmitterProxy(p)))) {
+    if (!p.pos) continue;
+    const pr = project(p.pos, cam, w, h);
+    const alpha = clamp(p.alpha ?? (1 - (p.transparency ?? 0)), 0, 1);
+    const size = p.radius ?? ((p.size ?? 0.25) / 2);
+    if (!pr || alpha <= 0 || size <= 0) continue;
+    const shape = String(p.shape ?? p.kind ?? "circle").toLowerCase();
+    const angle = (p.rot ?? p.rotation ?? 0) * Math.PI / 180;
+    const additive = shape === "spark" || p.additive || p.lightEmission > 0.5;
+    const rgb = to255(mix3(p.color || [1, 1, 1], fogColor, fogFactor(pr.depth)));
+    transFaces.push({ depth: pr.depth, kind: "sprite", pr, radius: Math.max(0.8, size * scale / pr.depth),
+      rgb, alpha, shape, angle, additive });
+  }
+  for (const trail of arr(snap.trails ?? fx.trails)) {
+    const points = arr(trail.points ?? trail.segments ?? trail);
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (!a.p0 || !a.p1 || !b.p0 || !b.p1) continue;
+      const color = mix3(a.color || [1, 1, 1], b.color || [1, 1, 1], 0.5);
+      const alpha = ((a.alpha ?? (1 - (a.transparency ?? 0))) + (b.alpha ?? (1 - (b.transparency ?? 0)))) * 0.5;
+      queueQuad([a.p0, a.p1, b.p1, b.p0], color, clamp(alpha, 0, 1));
+    }
+  }
+  for (const blast of blasts) {
+    if (!blast.pos || !(blast.radius > 0)) continue;
+    const pr = project(blast.pos, cam, w, h);
+    const alpha = clamp(blast.alpha ?? (1 - (blast.transparency ?? 0.72)), 0, 0.75);
+    if (!pr || alpha <= 0) continue;
+    const rad = blast.radius * scale / pr.depth;
+    if (rad < 0.6) continue;
+    const rgb = to255(mix3(blast.color || [1, 0.57, 0.21], fogColor, fogFactor(pr.depth)));
+    transFaces.push({ depth: pr.depth, kind: "ball", px: pr.x, py: pr.y, rad, worldRad: blast.radius,
+      colRgb: rgb, alpha, outRgb: null, specRgb: rgb, ox: 0, oy: 0, pickIdx: 0, emissive: true });
+  }
+
   transFaces.sort((a, b) => b.depth - a.depth);
   for (const f of transFaces) {
-    if (f.kind === "poly") rasterPolyAlpha(f.verts, f.rgb, f.alpha, f.outRgb, f.slope, f.pickIdx);
-    else if (f.kind === "ball") rasterBall(f.px, f.py, f.rad, f.depth, f.worldRad, f.colRgb, f.alpha, f.outRgb, f.specRgb, f.ox, f.oy, f.pickIdx, false);
+    if (f.kind === "poly") rasterPolyAlpha(f.verts, f.rgb, f.alpha, f.outRgb, f.slope, f.pickIdx, f.emissive);
+    else if (f.kind === "ball") rasterBall(f.px, f.py, f.rad, f.depth, f.worldRad, f.colRgb, f.alpha, f.outRgb, f.specRgb, f.ox, f.oy, f.pickIdx, false, f.emissive);
     else if (f.kind === "beam") rasterBeam(f.p1, f.p2, f.width, f.rgb, f.core, f.alpha);
     else if (f.kind === "particles") rasterParticles(f.dots, f.depth, f.rgb, f.alpha);
+    else if (f.kind === "sprite") rasterSprite(f.pr, f.radius, f.rgb, f.alpha, f.shape, f.angle, f.additive);
   }
   ctx.putImageData(img, 0, 0);
+  if (emission) {
+    const source = App.glowCanvas ||= document.createElement("canvas");
+    if (source.width !== w || source.height !== h) { source.width = w; source.height = h; }
+    source.getContext("2d").putImageData(emission, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.48;
+    ctx.filter = "blur(8px)";
+    ctx.drawImage(source, 0, 0);
+    ctx.restore();
+  }
 
   for (const bb of arr(fx.billboards)) {
-    const pr = project(bb.pos, cam, w, h);
-    if (!pr) continue;
-    const bgAlpha = 1 - (bb.bgTransparency != null ? bb.bgTransparency : 0.35);
-    const fs = Math.max(10, Math.min(42, 620 / Math.max(1, pr.depth)));
-    const txt = String(bb.text != null ? bb.text : "");
-    const col = bb.color || [1, 1, 1], bg = bb.bgColor || [0.1, 0.1, 0.12];
+    const [ox, oy, oz] = bb.studsOffset || [0, 0, 0];
+    const pos = add3(bb.pos, add3(mul3(cam.right, ox), add3(mul3(cam.up, oy), mul3(cam.look, -oz))));
+    if (bb.maxDistance && Math.hypot(...sub(pos, cam.pos)) > bb.maxDistance) continue;
+    const pr = project(pos, cam, w, h);
+    if (!pr || pr.x < 0 || pr.x >= w || pr.y < 0 || pr.y >= h) continue;
+    if (!bb.alwaysOnTop && 1.001 / pr.depth < zbuf[Math.floor(pr.y) * w + Math.floor(pr.x)]) continue;
+    const bgAlpha = bb.bgAlpha ?? (1 - (bb.bgTransparency ?? 0.35));
+    const txt = String(bb.text ?? "");
+    if (!txt && bgAlpha <= 0) continue;
+    const col = bb.textColor || bb.color || [1, 1, 1], bg = bb.bg || bb.bgColor || [0.1, 0.1, 0.12];
+    const [sx, sy] = bb.sizePx || [0, 0];
+    const [sw, sh] = bb.sizeStuds || [0, 0];
+    const bw = sx + sw * scale / pr.depth, bh = sy + sh * scale / pr.depth;
+    const fs = clamp(bh > 0 ? bh * 0.52 : 620 / Math.max(1, pr.depth), 8, 42);
     fxItems.push({
-      depth: pr.depth,
+      depth: bb.alwaysOnTop ? 0 : pr.depth,
       draw: function (c) {
+        c.save();
         c.font = fs + "px Segoe UI, Arial, sans-serif";
-        const tw = c.measureText(txt).width;
-        const pad = fs * 0.5, th = fs * 1.2;
+        const pw = bw > 0 ? bw : c.measureText(txt).width + fs;
+        const ph = bh > 0 ? bh : fs * 2.2;
+        roundRectPath(c, pr.x - pw / 2, pr.y - ph / 2, pw, ph, 4);
         c.fillStyle = css01a(bg, bgAlpha);
-        const x0 = pr.x - tw / 2 - pad, y0 = pr.y - th / 2 - pad;
-        const r2 = 4;
-        c.beginPath(); c.moveTo(x0 + r2, y0); c.lineTo(x0 + tw + pad * 2 - r2, y0);
-        c.quadraticCurveTo(x0 + tw + pad * 2, y0, x0 + tw + pad * 2, y0 + r2);
-        c.lineTo(x0 + tw + pad * 2, y0 + th + pad * 2 - r2);
-        c.quadraticCurveTo(x0 + tw + pad * 2, y0 + th + pad * 2, x0 + tw + pad * 2 - r2, y0 + th + pad * 2);
-        c.lineTo(x0 + r2, y0 + th + pad * 2);
-        c.quadraticCurveTo(x0, y0 + th + pad * 2, x0, y0 + th + pad * 2 - r2);
-        c.lineTo(x0, y0 + r2);
-        c.quadraticCurveTo(x0, y0, x0 + r2, y0);
-        c.closePath(); c.fill();
+        c.fill();
+        c.clip();
         c.fillStyle = css01(col);
+        c.textAlign = "center";
         c.textBaseline = "middle";
-        c.fillText(txt, pr.x - tw / 2, pr.y);
-        c.textBaseline = "alphabetic";
+        c.fillText(txt, pr.x, pr.y);
+        c.restore();
       }
     });
   }
@@ -1154,9 +1371,50 @@ function mulberry(seed) {
   };
 }
 
+function gradientFill(ctx, gradient, x, y, w, h, color, alpha) {
+  const radians = (gradient.rotation || 0) * Math.PI / 180;
+  const dx = Math.cos(radians), dy = Math.sin(radians);
+  const [ox, oy] = gradient.offset || [0, 0];
+  const cx = x + w * (0.5 + ox), cy = y + h * (0.5 + oy);
+  const reach = (Math.abs(dx) * w + Math.abs(dy) * h) / 2;
+  const fill = ctx.createLinearGradient(cx - dx * reach, cy - dy * reach, cx + dx * reach, cy + dy * reach);
+  const colors = arr(gradient.color).slice().sort((a, b) => a[0] - b[0]);
+  const fades = arr(gradient.transparency).slice().sort((a, b) => a[0] - b[0]);
+  function sample(stops, t, fallback, interpolate) {
+    if (!stops.length) return fallback;
+    for (let i = 0; i < stops.length; i++) {
+      if (t <= stops[i][0]) {
+        if (i === 0) return stops[i][1];
+        const [from, to] = [stops[i - 1], stops[i]];
+        return interpolate(from[1], to[1], (t - from[0]) / (to[0] - from[0]));
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+  const positions = new Set([0, 1, ...colors.map((s) => s[0]), ...fades.map((s) => s[0])]);
+  for (const t of Array.from(positions).sort((a, b) => a - b)) {
+    const tint = sample(colors, t, [1, 1, 1], mix3);
+    const fade = sample(fades, t, 0, lerp);
+    // UIGradient.Color tints BackgroundColor3. White preserves the base color.
+    fill.addColorStop(clamp(t, 0, 1), css01a(color.map((v, i) => v * tint[i]), alpha * (1 - fade)));
+  }
+  return fill;
+}
+
+function controllerGlyph(image) {
+  const match = /(?:^|\/)Controls\/([^/]+)\/([^/]+)\.png$/i.exec(image || "");
+  if (!match) return null;
+  const [, profile, key] = match;
+  const labels = PAD_LABELS[profile.toLowerCase()] || PAD_LABELS.generic;
+  return labels[key] || (key.startsWith("DPad") ? "D-Pad" : ({
+    ButtonL3: "L3", ButtonR3: "R3", Thumbstick1: "L", Thumbstick2: "R", ButtonStart: "Menu", ButtonSelect: "View",
+  })[key]);
+}
+
 function drawGui(ctx, g, w, h) {
   const [x0, y0, bw, bh] = g.rect;
   const x1 = x0 + bw, y1 = y0 + bh;
+  if (bw <= 0 || bh <= 0 || x1 < 0 || y1 < 0 || x0 >= w || y0 >= h) return;
   const clip = g.clip;
   const bg = g.bgColor || [1, 1, 1];
   const bgA = 1 - (g.bgTransparency != null ? g.bgTransparency : 0);
@@ -1166,17 +1424,44 @@ function drawGui(ctx, g, w, h) {
   const stW = g.strokeThickness != null ? g.strokeThickness : 0;
 
   ctx.save();
+  ctx.globalAlpha *= clamp(g.groupAlpha ?? 1, 0, 1);
   if (clip) {
     ctx.beginPath();
     ctx.rect(clip[0], clip[1], clip[2], clip[3]);
     ctx.clip();
   }
   roundRectPath(ctx, x0, y0, bw, bh, radius);
-  if (bgA > 0) { ctx.fillStyle = css01a(bg, bgA); ctx.fill(); }
+  if (bgA > 0) {
+    ctx.fillStyle = g.gradient ? gradientFill(ctx, g.gradient, x0, y0, bw, bh, bg, bgA) : css01a(bg, bgA);
+    ctx.fill();
+  }
   if (stW > 0 && stA > 0) { ctx.strokeStyle = css01a(stroke, stA); ctx.lineWidth = stW; ctx.stroke(); }
 
   let text = g.text != null ? String(g.text) : "";
   if (text && g.richText) text = stripRichText(text);
+  const glyph = controllerGlyph(g.image);
+  const imageAlpha = clamp(1 - (g.imageTransparency ?? 0), 0, 1);
+  if (glyph && imageAlpha > 0) {
+    ctx.save();
+    ctx.globalAlpha *= imageAlpha;
+    const ph = Math.min(30, bh);
+    const fs = Math.max(6, Math.min(22, ph * 0.65, (bw - 2) / Math.max(0.65, 0.58 * glyph.length)));
+    ctx.font = fs + "px Segoe UI, Arial, sans-serif";
+    const pw = Math.min(bw, Math.max(ph, ctx.measureText(glyph).width + 10));
+    const cx = x0 + bw / 2, cy = y0 + bh / 2;
+    roundRectPath(ctx, cx - pw / 2, cy - ph / 2, pw, ph, ph / 2);
+    ctx.fillStyle = "rgba(19,24,35,0.88)"; ctx.fill();
+    ctx.strokeStyle = "rgba(155,175,199,0.69)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#f5f8ff";
+    ctx.fillText(glyph, cx, cy);
+    ctx.restore();
+  } else if (g.image && !text && bgA <= 0.05 && imageAlpha > 0 && (g.interactive || g.active) && bw >= 8 && bh >= 8) {
+    roundRectPath(ctx, x0, y0, bw, bh, Math.max(2, radius));
+    ctx.strokeStyle = css01a([0.67, 0.75, 0.84], 0.14 * imageAlpha);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
   if (text && (1 - (g.textTransparency != null ? g.textTransparency : 0)) > 0) {
     const tA = 1 - (g.textTransparency != null ? g.textTransparency : 0);
     let fs = g.textSize != null ? g.textSize : 14;
@@ -1422,10 +1707,12 @@ function flashReloaded() {
 }
 
 /* --------------------------- polling (serialized, no overlaps) --------------------------- */
-let stateInFlight = false, snapInFlight = false, logsInFlight = false;
-async function pollState() {
-  if (stateInFlight) return;
-  stateInFlight = true;
+let stateInFlight = null, snapInFlight = false, logsInFlight = false;
+function pollState() {
+  stateInFlight ||= refreshState().finally(() => { stateInFlight = null; });
+  return stateInFlight;
+}
+async function refreshState() {
   try {
     App.state = await api("/api/state");
     const nextViews = arr(App.state.views);
@@ -1447,7 +1734,15 @@ async function pollState() {
     eb.textContent = "errs " + ec;
     eb.className = ec === 0 ? "zero" : "";
     $("btnPlay").textContent = App.state.running ? "⏸" : "▶";
-    if (Array.isArray(App.state.viewport) && App.state.viewport.length === 2) {
+    if (App.state.controllerProfile && App.state.controllerProfile !== App.controllerProfile) {
+      App.controllerProfile = App.state.controllerProfile;
+      if ($("controllerSel")) $("controllerSel").value = App.controllerProfile;
+      relabelPad(App.controllerProfile);
+    }
+    if (App.state.devicePreset && $("viewportSel") && $("viewportSel").value !== "device:" + App.state.devicePreset) {
+      const devOpt = "device:" + App.state.devicePreset;
+      if (Array.from($("viewportSel").options || []).some((o) => o.value === devOpt)) $("viewportSel").value = devOpt;
+    } else if (!App.state.devicePreset && Array.isArray(App.state.viewport) && App.state.viewport.length === 2) {
       const vpStr = App.state.viewport[0] + "x" + App.state.viewport[1];
       if ($("viewportSel") && $("viewportSel").value !== vpStr) {
         const hasOpt = Array.from($("viewportSel").options || []).some((o) => o.value === vpStr);
@@ -1459,6 +1754,7 @@ async function pollState() {
       if ($("inputModeSel")) $("inputModeSel").value = App.inputMode;
       if ($("gamepadBar")) $("gamepadBar").style.display = App.inputMode === "gamepad" ? "flex" : "none";
     }
+    updatePadButton();
     const rc = App.state.reloadCount != null ? App.state.reloadCount : 0;
     const rb = $("reloadBadge");
     if (App.state.lastReloadError) {
@@ -1487,8 +1783,6 @@ async function pollState() {
     App.lastReloadCount = rc;
   } catch (e) {
     if (!App.snap) { App.statusMsg = "Waiting for rbxsim (" + e.message + ")…"; App.dirty = true; }
-  } finally {
-    stateInFlight = false;
   }
 }
 async function pollSnapshot(force) {
@@ -1497,7 +1791,9 @@ async function pollSnapshot(force) {
   if (snapInFlight) return;
   snapInFlight = true;
   try {
-    const snap = await api("/api/snapshot?view=" + encodeURIComponent(App.activeView));
+    const targetView = App.activeView;
+    const snap = await api("/api/snapshot?view=" + encodeURIComponent(targetView));
+    if (App.activeView !== targetView) return;
     const prev = App.snap && App.snap.meta;
     const nextM = snap && snap.meta;
     const changed = !prev || !nextM ||
@@ -1507,6 +1803,13 @@ async function pollSnapshot(force) {
       arr(App.snap && App.snap.parts).length !== arr(snap && snap.parts).length ||
       arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length;
     App.snap = snap;
+    const stats = snap.particleStats;
+    const fx = $("statFx");
+    fx.hidden = !stats;
+    if (stats) {
+      fx.textContent = "Particles " + stats.particles + " · Highlights " + stats.highlights;
+      fx.title = "Emitters " + stats.emitters + " · Trails " + stats.trails + " · Blasts " + stats.blasts;
+    }
     if (changed || force) App.dirty = true;
   } catch (e) {
     if (!App.snap) { App.statusMsg = "Snapshot error: " + e.message; App.dirty = true; }
@@ -1654,12 +1957,19 @@ function rebuildViewSel() {
 $("viewSel").onchange = async (e) => {
   App.activeView = e.target.value;
   App.freeCam = null;
+  updatePadButton();
   await post("/api/control", { action: "setView", view: App.activeView });
   await pollSnapshot(true);
   loadTree();
 };
 $("viewportSel").onchange = async (e) => {
-  const parts = String(e.target.value || "1280x720").split("x");
+  const value = String(e.target.value || "1280x720");
+  if (value.startsWith("device:")) {
+    await post("/api/control", { action: "setDevicePreset", preset: value.slice(7) });
+    await pollSnapshot(true);
+    return;
+  }
+  const parts = value.split("x");
   const w = parseInt(parts[0], 10) || 1280, h = parseInt(parts[1], 10) || 720;
   await post("/api/control", { action: "setViewport", width: w, height: h });
   await pollSnapshot(true);
@@ -1677,6 +1987,85 @@ for (const gpBtn of document.querySelectorAll("#gamepadBar button[data-gp]")) {
     pollSnapshot(true);
   };
 }
+/* Controller glyph labels per profile (mirrors UserInputService:GetStringForKeyCode). */
+const PAD_LABELS = {
+  xbox: { ButtonA: "A", ButtonB: "B", ButtonX: "X", ButtonY: "Y", ButtonL1: "LB", ButtonR1: "RB", ButtonL2: "LT", ButtonR2: "RT" },
+  ps5: {
+    ButtonA: "X", ButtonB: "O", ButtonX: "SQ", ButtonY: "TRI",
+    ButtonCross: "X", ButtonCircle: "O", ButtonSquare: "SQ", ButtonTriangle: "TRI",
+    ButtonL1: "L1", ButtonR1: "R1", ButtonL2: "L2", ButtonR2: "R2",
+  },
+  switch: { ButtonA: "A", ButtonB: "B", ButtonX: "X", ButtonY: "Y", ButtonL1: "L", ButtonR1: "R", ButtonL2: "ZL", ButtonR2: "ZR" },
+  generic: { ButtonA: "A", ButtonB: "B", ButtonX: "X", ButtonY: "Y", ButtonL1: "L1", ButtonR1: "R1", ButtonL2: "L2", ButtonR2: "R2" },
+};
+PAD_LABELS.ps4 = PAD_LABELS.ps5;
+function relabelPad(profile) {
+  const labels = PAD_LABELS[profile] || PAD_LABELS.xbox;
+  for (const b of document.querySelectorAll("#gamepadBar button[data-gp], #gamepadBar button[data-trigger]")) {
+    const key = b.dataset.gp || b.dataset.trigger;
+    if (labels[key]) b.textContent = labels[key];
+  }
+}
+$("controllerSel").onchange = async (e) => {
+  App.controllerProfile = String(e.target.value || "xbox");
+  relabelPad(App.controllerProfile);
+  await post("/api/control", { action: "setControllerProfile", profile: App.controllerProfile });
+  await pollSnapshot(true);
+};
+for (const tBtn of document.querySelectorAll("#gamepadBar button[data-trigger]")) {
+  tBtn.onclick = async () => {
+    const targetView = App.activeView;
+    if (!targetView?.startsWith("client:")) return;
+    const input = { view: targetView, kind: "trigger", trigger: tBtn.dataset.trigger };
+    try {
+      await post("/api/input", { ...input, z: 1 });
+    } finally {
+      await post("/api/input", { ...input, z: 0 });
+      pollSnapshot(true);
+    }
+  };
+}
+for (const sBtn of document.querySelectorAll("#gamepadBar button[data-stick]")) {
+  sBtn.onclick = async () => {
+    const targetView = App.activeView;
+    if (!targetView?.startsWith("client:")) return;
+    const input = { view: targetView, kind: "stick", stick: sBtn.dataset.stick };
+    const x = parseFloat(sBtn.dataset.x) || 0, y = parseFloat(sBtn.dataset.y) || 0;
+    try {
+      await post("/api/input", { ...input, x, y });
+      await post("/api/control", { action: "step", frames: 6 });
+    } finally {
+      await post("/api/input", { ...input, x: 0, y: 0 });
+      pollSnapshot(true);
+    }
+  };
+}
+let padRequestPending = false;
+function connectedPads(view) {
+  return App.state?.connectedPads?.[view];
+}
+function updatePadButton() {
+  const pads = connectedPads(App.activeView);
+  const button = $("btnPadPlug");
+  button.disabled = padRequestPending || !Array.isArray(pads);
+  button.textContent = arr(pads).includes(1) ? "Unplug" : "Plug";
+}
+$("btnPadPlug").onclick = async () => {
+  const targetView = App.activeView;
+  const pads = connectedPads(targetView);
+  if (!Array.isArray(pads) || padRequestPending) return;
+  padRequestPending = true;
+  updatePadButton();
+  try {
+    await post("/api/input", { view: targetView, kind: pads.includes(1) ? "padDisconnect" : "padConnect", pad: 1 });
+    if (stateInFlight) await stateInFlight;
+    await pollState();
+    pollSnapshot(true);
+  } finally {
+    padRequestPending = false;
+    updatePadButton();
+  }
+};
 
 /* --------------------------- eval --------------------------- */
 $("btnEval").onclick = runEval;
@@ -1751,12 +2140,14 @@ canvas.addEventListener("mouseup", () => { canvas.style.cursor = App.orbit ? "gr
 
 function handleClick(x, y) {
   const isTouch = App.inputMode === "touch";
-  // 1) interactive GUI hit test (topmost)
+  // 1) interactive GUI hit test (topmost, same order and clipping as render())
   const gui = arr(App.snap && App.snap.gui).slice().sort((a, b) =>
-    ((a.zIndex || 0) - (b.zIndex || 0)) || ((a.displayOrder || 0) - (b.displayOrder || 0)));
+    ((a.displayOrder || 0) - (b.displayOrder || 0)) || ((a.zIndex || 0) - (b.zIndex || 0)));
   for (let i = gui.length - 1; i >= 0; i--) {
     const g = gui[i];
     const [x0, y0, w, h] = g.rect;
+    const clip = g.clip;
+    if (clip && !(x >= clip[0] && y >= clip[1] && x <= clip[0] + clip[2] && y <= clip[1] + clip[3])) continue;
     if (g.interactive && x >= x0 && x <= x0 + w && y >= y0 && y <= y0 + h) {
       const payload = isTouch
         ? { view: App.activeView, kind: "tap", x, y }

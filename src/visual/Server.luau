@@ -13,6 +13,7 @@ local process = require("@lune/process")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
 
+local Json = require("../core/Json")
 local Snapshot = require("./Snapshot")
 
 local Server = {}
@@ -164,17 +165,34 @@ function Server.start(sim: any, opts: any?)
 		watching = false,
 		viewport = { 1280, 720 },
 		inputMode = "desktop",
+		controllerProfile = "xbox",
+		devicePreset = nil,
 	}
 	local generation = 0
+	local function applyManualDevice(c: any)
+		c.devicePreset = nil
+		c:setConsole(false)
+		c:setSafeInsets(36, 0, 0, 0)
+		c:setInputMode(state.inputMode)
+	end
+
+	local function applyClientDevice(c: any)
+		pcall(function()
+			if state.devicePreset then
+				c:setDevicePreset(state.devicePreset)
+			else
+				applyManualDevice(c)
+			end
+			c:setControllerProfile(state.controllerProfile)
+		end)
+	end
 	local function applyViewportAndMode(targetSim: any)
+		for _, c in (targetSim.clients or {}) do
+			applyClientDevice(c)
+		end
 		pcall(function()
 			targetSim:setViewport(state.viewport[1], state.viewport[2])
 		end)
-		for _, c in (targetSim.clients or {}) do
-			pcall(function()
-				c:setInputMode(state.inputMode)
-			end)
-		end
 	end
 
 	local function viewFromQuery(query: any): string
@@ -217,7 +235,11 @@ function Server.start(sim: any, opts: any?)
 	local function routeState()
 		local s = state.sim
 		local scheduler = field(s, "scheduler")
-		return json(200, {
+		local connectedPads = {}
+		for i, client in (s.clients or {}) do
+			connectedPads["client:" .. i] = Json.array(client:getDeviceState().connectedPads)
+		end
+		local response = {
 			running = state.running,
 			speed = state.speed,
 			view = state.view,
@@ -235,7 +257,12 @@ function Server.start(sim: any, opts: any?)
 			watching = state.watching,
 			viewport = state.viewport,
 			inputMode = state.inputMode,
-		})
+			controllerProfile = state.controllerProfile,
+			devicePreset = state.devicePreset,
+			connectedPads = connectedPads,
+			particleStats = Snapshot.particleStats(s, state.view),
+		}
+		return { status = 200, headers = JSON_HEADERS, body = Json.encode(response) }
 	end
 
 	local function routeLogs(query: any)
@@ -305,10 +332,8 @@ function Server.start(sim: any, opts: any?)
 			end
 		elseif action == "addPlayer" then
 			local client = s:addPlayer(body.name, body.userId)
-			if client and state.inputMode ~= "desktop" then
-				pcall(function()
-					client:setInputMode(state.inputMode)
-				end)
+			if client then
+				applyClientDevice(client)
 			end
 		elseif action == "removePlayer" then
 			local idx = tonumber(body.index) or #(s.clients or {})
@@ -319,22 +344,52 @@ function Server.start(sim: any, opts: any?)
 			local w = math.clamp(math.floor(tonumber(body.width) or 1280), 240, 3840)
 			local h = math.clamp(math.floor(tonumber(body.height) or 720), 200, 2160)
 			state.viewport = { w, h }
-			s:setViewport(w, h)
+			state.devicePreset = nil
+			applyViewportAndMode(s)
+		elseif action == "setDevicePreset" then
+			local presets = field(s, "DEVICE_PRESETS") or {}
+			local name = type(body.preset) == "string" and string.lower(body.preset) or ""
+			local preset = presets[name]
+			if not preset then
+				return json(400, { ok = false, error = "unknown device preset: " .. tostring(body.preset) })
+			end
+			state.devicePreset = name
+			state.viewport = { preset.viewport[1], preset.viewport[2] }
+			state.inputMode = preset.mode
+			if preset.controller then
+				state.controllerProfile = preset.controller
+			end
+			for _, c in (s.clients or {}) do
+				applyClientDevice(c)
+			end
+		elseif action == "setControllerProfile" then
+			local profile = type(body.profile) == "string" and string.lower(body.profile) or ""
+			if not ({ xbox = true, ps5 = true, ps4 = true, switch = true, generic = true })[profile] then
+				return json(400, { ok = false, error = "invalid controller profile" })
+			end
+			state.controllerProfile = profile
+			for _, c in (s.clients or {}) do
+				pcall(function()
+					c:setControllerProfile(profile)
+				end)
+			end
 		elseif action == "setInputMode" then
 			local mode = body.mode
 			if type(mode) ~= "string" or not ({desktop=true,touch=true,gamepad=true})[mode] then
 				return json(400, {ok=false,error="invalid input mode"})
 			end
 			state.inputMode = mode
+			state.devicePreset = nil
 			for _, c in (s.clients or {}) do
 				pcall(function()
-					c:setInputMode(mode)
+					applyManualDevice(c)
 				end)
 			end
 		else
 			return json(400, { error = "unknown control action: " .. tostring(action) })
 		end
-		return json(200, { ok = true, running = state.running, speed = state.speed, view = state.view, viewport = state.viewport, inputMode = state.inputMode })
+		return json(200, { ok = true, running = state.running, speed = state.speed, view = state.view, viewport = state.viewport,
+			inputMode = state.inputMode, controllerProfile = state.controllerProfile, devicePreset = state.devicePreset })
 	end
 
 	local function routeInput(body: any)
@@ -351,7 +406,31 @@ function Server.start(sim: any, opts: any?)
 		elseif kind == "tap" then
 			result = clientCall(s, idx, "tapScreen", tonumber(body.x) or 0, tonumber(body.y) or 0)
 		elseif kind == "gamepad" then
-			result = clientCall(s, idx, "pressGamepad", tostring(body.button or "ButtonA"), tonumber(body.hold))
+			result = clientCall(s, idx, "pressGamepad", tostring(body.button or "ButtonA"), tonumber(body.hold), tonumber(body.pad))
+			if type(result) == "table" and result.KeyCode then
+				result = result.KeyCode.Name
+			end
+		elseif kind == "stick" then
+			clientCall(s, idx, "setGamepadStick", tostring(body.stick or "L"), tonumber(body.x) or 0, tonumber(body.y) or 0, tonumber(body.pad))
+			result = { x = tonumber(body.x) or 0, y = tonumber(body.y) or 0 }
+		elseif kind == "trigger" then
+			clientCall(s, idx, "setGamepadTrigger", tostring(body.trigger or "R2"), tonumber(body.z) or 0, tonumber(body.pad))
+			result = { z = tonumber(body.z) or 0 }
+		elseif kind == "padConnect" then
+			result = clientCall(s, idx, "connectGamepad", tonumber(body.pad))
+		elseif kind == "padDisconnect" then
+			result = clientCall(s, idx, "disconnectGamepad", tonumber(body.pad))
+		elseif kind == "touchDrag" then
+			clientCall(s, idx, "touchDrag", tonumber(body.x1) or 0, tonumber(body.y1) or 0, tonumber(body.x2) or 0, tonumber(body.y2) or 0, tonumber(body.duration))
+			result = "touchDrag"
+		elseif kind == "touchPinch" then
+			clientCall(s, idx, "touchPinch", tonumber(body.x) or 0, tonumber(body.y) or 0, tonumber(body.span1) or 100, tonumber(body.span2) or 200, tonumber(body.duration))
+			result = "touchPinch"
+		elseif kind == "touchHold" then
+			clientCall(s, idx, "touchHold", tonumber(body.x) or 0, tonumber(body.y) or 0, tonumber(body.duration))
+			result = "touchHold"
+		elseif kind == "touchMove" then
+			result = clientCall(s, idx, "setTouchMoveVector", tonumber(body.x) or 0, tonumber(body.z) or 0)
 		elseif kind == "keyDown" then
 			result = clientCall(s, idx, "keyDown", tostring(body.key))
 		elseif kind == "keyUp" then

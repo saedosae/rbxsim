@@ -6,7 +6,7 @@
 	- Spatial queries: exact OBB slab raycast, analytic sphere/cylinder raycast,
 	  SAT OBB-vs-OBB overlap, closest-point OBB-vs-sphere overlap.
 	- step(): rigid joints (Weld / Motor6D / WeldConstraint), AlignPosition /
-	  AlignOrientation, gravity integration and simple anchored-floor support.
+	  AlignOrientation, movers, angular integration and swept anchored contacts.
 
 	Instances are duck-typed SimInstances (IsA / GetDescendants / Parent / props).
 ]]
@@ -417,7 +417,7 @@ local function isInclude(params: any): boolean
 end
 
 function Physics:_passesFilter(part: any, params: any, forQuery: boolean): boolean
-	if forQuery and get(part, "CanQuery", true) == false then
+	if forQuery and get(part, "CanQuery", true) == false and not (type(params) == "table" and rawget(params, "__auditGeometry")) then
 		return false
 	end
 	if params == nil then
@@ -524,7 +524,7 @@ local function cells(lo,hi,pad,limit,visit)
 	return true
 end
 
-local function candidates(index,lo,hi)
+local function candidates(index,lo,hi,anchoredOnly)
 	local found,seen = {},{}
 	local function add(list)
 		for _,p in list do
@@ -539,7 +539,7 @@ local function candidates(index,lo,hi)
 		local list = index.grid[key]
 		if list then add(list) end
 	end) then return index.parts end
-	add(index.moving)
+	add(if anchoredOnly then index.anchoredMoving else index.moving)
 	-- Restore workspace traversal order before applying MaxParts.
 	table.sort(found,function(a,b) return index.order[a] < index.order[b] end)
 	return found
@@ -721,47 +721,59 @@ local function attachmentWorldCFrame(att: any): any?
 	return local_ -- e.g. Terrain/world attachment
 end
 
--- Collect joints, build union-find assemblies, and solve rigid joint chains.
-function Physics:_collect(workspace: any)
-	local parts = {}
-	local joints = {} -- { kind, inst, p0, p1 }
-	local aligns = {}
-	local constraints = {}
-	local desc = {}
-	pcall(function()
-		if type(workspace._rawDescendants) == "function" then
-			desc = workspace:_rawDescendants()
-		else
-			desc = workspace:GetDescendants()
-		end
-	end)
+local movers = {
+	LinearVelocity=true, VectorForce=true, BodyVelocity=true,
+	BodyPosition=true, BodyGyro=true, BodyForce=true,
+}
+
+-- Cache classification by class, never by instance. Parenting a sound or effect
+-- invalidates __queryParts too, but cannot change the physics traversal.
+local kinds = {}
+local function physicsMembers(ws)
+	local desc = if type(ws) == "table" and ws._rawDescendants then ws:_rawDescendants() else ws:GetDescendants()
+	local members = {}
 	for _, d in desc do
-		if isA(d, "BasePart") then
+		local class = d.ClassName
+		local kind = kinds[class]
+		if kind == nil then
+			kind = if isA(d, "BasePart") then "Part"
+				elseif movers[class] then "Mover"
+				elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
+				elseif class == "WeldConstraint" then class
+				elseif isRigidJoint(d) then "Rigid" else false
+			kinds[class] = kind
+		end
+		if kind then table.insert(members, d) end
+	end
+	return members
+end
+
+function Physics:_collect(workspace, members)
+	local parts, joints, aligns, constraints, forces = {}, {}, {}, {}, {}
+	local present = {}
+	for _, d in members or physicsMembers(workspace) do
+		local kind = kinds[d.ClassName]
+		if kind == "Part" then
 			table.insert(parts, d)
-		elseif isA(d, "WeldConstraint") then
+			present[d] = true
+		elseif kind == "Mover" then
+			table.insert(forces, d)
+		elseif kind == "Align" then
+			table.insert(aligns, d)
+		else
 			constraints[d] = true
-			if get(d, "Enabled", true) ~= false then
-				local p0, p1 = get(d, "Part0"), get(d, "Part1")
-				if p0 and p1 and p0 ~= p1 then
-					table.insert(joints, { kind = "WeldConstraint", inst = d, p0 = p0, p1 = p1 })
-				end
-			end
-		elseif isRigidJoint(d) then
-			constraints[d] = true
-			if get(d, "Enabled", true) ~= false then
-				local p0, p1 = get(d, "Part0"), get(d, "Part1")
-				if p0 and p1 and p0 ~= p1 then
-					table.insert(joints, { kind = "Rigid", inst = d, p0 = p0, p1 = p1 })
-				end
-			end
-		elseif isA(d, "AlignPosition") or isA(d, "AlignOrientation") then
-			constraints[d] = true
-			if get(d, "Enabled", true) ~= false then
-				table.insert(aligns, d)
+			local p0, p1 = get(d, "Part0"), get(d, "Part1")
+			if get(d, "Enabled", true) and p0 and p1 and p0 ~= p1 then
+				table.insert(joints, { kind = kind, inst = d, p0 = p0, p1 = p1 })
 			end
 		end
 	end
-	return parts, joints, aligns, constraints
+	-- Ignore dangling endpoints, including parts stored outside this workspace.
+	local active = {}
+	for _, j in joints do
+		if present[j.p0] and present[j.p1] then table.insert(active, j) end
+	end
+	return parts, active, aligns, constraints, forces
 end
 
 function Physics:_buildAssemblies(parts: { any }, joints: { any })
@@ -830,53 +842,52 @@ function Physics:_jointGraph(joints: { any })
 	return adj
 end
 
--- Cache connectivity, but evaluate animated transforms on every solve.
-function Physics:_solveJoints(index)
-	local adj,assemblies = index.adj,index.assemblies
-	local function relative(j): any?
-		if j.kind == "WeldConstraint" then
-			local rec = self._weldConstraintOffsets[j.inst]
-			return rec and rec.offset
-		end
-		local c0 = get(j.inst, "C0", CFrame.new())
-		local c1 = get(j.inst, "C1", CFrame.new())
-		local tr = get(j.inst, "Transform", CFrame.new())
-		return c0 * tr * c1:Inverse()
-	end
-
-	local visited = {}
-	local function bfs(root)
-		local queue = { root }
+-- Compile a deterministic root-to-leaf spanning tree once per topology.
+-- Mark on enqueue so a cycle or redundant weld cannot drive a part twice.
+function Physics:_jointOrder(index)
+	local adj = self:_jointGraph(index.joints)
+	local visited, order = {}, {}
+	for _, root in index.parts do
+		local asm = index.partToAsm[root]
+		if not asm or root ~= asm.root or not adj[root] then continue end
+		local queue = {root}
 		visited[root] = true
 		local head = 1
 		while head <= #queue do
-			local p = queue[head]
+			local part = queue[head]
 			head += 1
-			for _, j in adj[p] or {} do
-				local rel = relative(j)
-				if rel then
-					local other, cf
-					if j.p0 == p and not visited[j.p1] then
-						other = j.p1
-						cf = get(p, "CFrame") * rel
-					elseif j.p1 == p and not visited[j.p0] then
-						other = j.p0
-						cf = get(p, "CFrame") * rel:Inverse()
-					end
-					if other then
-						visited[other] = true
-						set(other, "CFrame", cf)
-						table.insert(queue, other)
-					end
-				end
+			for _, joint in adj[part] do
+				local reverse = joint.p1 == part
+				local child = if reverse then joint.p0 else joint.p1
+				if visited[child] then continue end
+				visited[child] = true
+				table.insert(queue, child)
+				table.insert(order, {joint=joint, parent=part, child=child, reverse=reverse})
 			end
 		end
 	end
+	return order
+end
 
-	for _, asm in assemblies do
-		if #asm.parts > 1 then
-			bfs(asm.root)
+function Physics:_solveJoints(index)
+	for _, edge in index.jointOrder do
+		local j = edge.joint
+		local rel
+		if j.kind == "WeldConstraint" then
+			local rec = self._weldConstraintOffsets[j.inst]
+			if not rec then continue end
+			rel = rec.offset
+		else
+			local props = type(j.inst) == "table" and rawget(j.inst,"__props")
+			if props then
+				rel = (props.C0 or CFrame.identity) * (props.Transform or CFrame.identity)
+					* (props.C1 or CFrame.identity):Inverse()
+			else
+				rel = get(j.inst,"C0",CFrame.identity) * get(j.inst,"Transform",CFrame.identity)
+					* get(j.inst,"C1",CFrame.identity):Inverse()
+			end
 		end
+		set(edge.child, "CFrame", get(edge.parent, "CFrame") * (if edge.reverse then rel:Inverse() else rel))
 	end
 end
 
@@ -913,6 +924,7 @@ end
 
 function Physics:_applyAligns(aligns: { any }, partToAsm: any, dt: number, alignedAsm: any)
 	for _, a in aligns do
+		if not get(a, "Enabled", true) then continue end
 		local att0 = get(a, "Attachment0")
 		if att0 == nil then
 			continue
@@ -1012,6 +1024,7 @@ local function moved(index,obj)
 		if not index.movingSet[obj] then
 			index.movingSet[obj] = true
 			table.insert(index.moving,obj)
+			table.insert(index.anchoredMoving,obj)
 		end
 	end
 end
@@ -1023,8 +1036,14 @@ local function observe(ws)
 		local previous = ctx.onMutate
 		ctx.onMutate = function(kind,obj,key,...)
 			if kind == "prop" and (spatialKeys[key] or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
-				local root = ctx.workspace
-				local index = root and rawget(root,"__physicsIndex")
+				local root = ctx.workspace or ws
+				local index = rawget(root,"__physicsIndex")
+				-- Contexts can be shared by multiple test workspaces.
+				if not index or (not index.order[obj] and not index.constraints[obj]) then
+					root = rawget(obj,"__parent")
+					while root and not rawget(root,"__physicsIndex") do root = rawget(root,"__parent") end
+					index = root and rawget(root,"__physicsIndex")
+				end
 				if index then
 					if spatialKeys[key] then
 						moved(index,obj)
@@ -1051,14 +1070,23 @@ end
 
 function Physics:_index(ws)
 	local cacheable = type(ws)=="table" and rawget(ws,"__ctx") ~= nil
-	if cacheable then
-		local cached = rawget(ws,"__physicsIndex")
-		if cached and rawget(ws,"__queryParts")==cached.parts then return cached end
-		observe(ws)
+	local cached = cacheable and rawget(ws, "__physicsIndex")
+	if cached and cached.owner == self and rawget(ws, "__queryParts") == cached.parts then return cached end
+	if cacheable then observe(ws) end
+	local members = physicsMembers(ws)
+	if cached and cached.owner == self and #members == #cached.members then
+		local same = true
+		for i, d in members do
+			if cached.members[i] ~= d then same = false break end
+		end
+		if same then
+			rawset(ws, "__queryParts", cached.parts)
+			return cached
+		end
 	end
-	local parts,joints,aligns,constraints = self:_collect(ws)
-	local index = {parts=parts,joints=joints,aligns=aligns,constraints=constraints,
-		grid={},moving={},movingSet={},static={},order={},anchored={},partCells={}}
+	local parts,joints,aligns,constraints,forces = self:_collect(ws, members)
+	local index = {owner=self,members=members,parts=parts,joints=joints,aligns=aligns,constraints=constraints,forces=forces,
+		grid={},moving={},anchoredMoving={},movingSet={},static={},order={},anchored={},partCells={}}
 	local active = {}
 	for _,j in joints do active[j.p0],active[j.p1] = true,true end
 	local assemblyParts = {}
@@ -1087,8 +1115,12 @@ function Physics:_index(ws)
 	end
 	index.assemblies,index.partToAsm = self:_buildAssemblies(assemblyParts,joints)
 	chooseRoots(index.assemblies,joints)
+	index.jointOrder = self:_jointOrder(index)
 	for part,asm in index.partToAsm do
 		if asm.anchored then index.anchored[part] = true end
+	end
+	for _, part in index.moving do
+		if index.anchored[part] then table.insert(index.anchoredMoving,part) end
 	end
 	if cacheable then
 		rawset(ws,"__queryParts",parts)
@@ -1097,104 +1129,186 @@ function Physics:_index(ws)
 	return index
 end
 
-function Physics:_floorSupport(asm: any, index: any, oldMinY: number, dt: number)
-	local mn, mx = Vector3.new(INF, INF, INF), Vector3.new(-INF, -INF, -INF)
-	local anyCollide = false
+function Physics:getAssemblyRoot(workspace: any, part: any)
+	local assembly = self:_index(workspace).partToAsm[part]
+	return if assembly then assembly.root else part
+end
+
+local function limited(v, cap)
+	if type(cap) == "number" then
+		local speed = v.Magnitude
+		if speed > cap and speed > EPS then return v * (math.max(cap, 0) / speed) end
+	elseif cap then
+		local bound = cap:Abs()
+		return v:Max(-bound):Min(bound)
+	end
+	return v
+end
+
+local function worldVector(m, v)
+	local space = enumName(m.RelativeTo)
+	local att = if space == "Attachment0" then m.Attachment0 elseif space == "Attachment1" then m.Attachment1 else nil
+	local cf = att and attachmentWorldCFrame(att)
+	return if cf then cf:VectorToWorldSpace(v) else v
+end
+
+-- Implicit spring update stays bounded for the legacy movers' high P and D.
+local function spring(errorVector, velocity, m, mass, dt, limit)
+	local k, damping = m.P or 0, m.D or 0
+	local force = (errorVector * k - velocity * (damping + k * dt)) / (1 + dt * (damping + k * dt) / mass)
+	return velocity + limited(force, limit) * (dt / mass)
+end
+
+local function applyMovers(asm, controls, v, w, dt)
+	if not controls then return v, w end
+	local mass = 0
+	for _, part in asm.parts do
+		if part == asm.root or not get(part, "Massless", false) then
+			mass += get(part, "Mass", 1)
+		end
+	end
+	mass = math.max(1e-6, mass)
+	for _, mover in controls do
+		local m = mover.__props or mover
+		local class = mover.ClassName
+		if class == "VectorForce" or class == "BodyForce" then
+			local force = if class == "VectorForce" then worldVector(m, m.Force) else m.Force
+			v += force * (dt / mass)
+		elseif class == "LinearVelocity" then
+			local target = worldVector(m, m.VectorVelocity)
+			local cap = if m.ForceLimitsEnabled == false then INF
+				elseif enumName(m.ForceLimitMode) == "PerAxis" then m.MaxAxesForce else m.MaxForce
+			v += limited(target - v, cap * (dt / mass))
+		elseif class == "BodyVelocity" then
+			local gain = math.clamp((m.P or INF) * dt / mass, 0, 1)
+			v += limited((m.Velocity - v) * gain, m.MaxForce * (dt / mass))
+		elseif class == "BodyPosition" then
+			v = spring(m.Position - mover.Parent.Position, v, m, mass, dt, m.MaxForce)
+		elseif class == "BodyGyro" then
+			local delta = m.CFrame.Rotation * mover.Parent.CFrame.Rotation:Inverse()
+			local axis, angle = delta:ToAxisAngle()
+			if angle > math.pi then angle -= 2 * math.pi end
+			w = spring(if math.abs(angle) > EPS then axis * angle else Vector3.zero, w, m, mass, dt, m.MaxTorque)
+		end
+	end
+	return v, w
+end
+
+local function combine(a, b, key, fallback)
+	if not a and not b then return fallback end
+	if not a or not b then return (a or b)[key] or fallback end
+	local wa, wb = a[key .. "Weight"] or 1, b[key .. "Weight"] or 1
+	if wa + wb <= 0 then wa, wb = 1, 1 end
+	return ((a[key] or fallback) * wa + (b[key] or fallback) * wb) / (wa + wb)
+end
+
+-- Sweep each moving box against the anchored box expanded by its projected
+-- extents in obstacle space. This is conservative at rotated box corners.
+function Physics:_sweep(asm, index, motion)
+	local first, normal, moving, obstacle, correction = INF, nil, nil, nil, 0
 	for _, p in asm.parts do
-		local cf, size = get(p, "CFrame"), get(p, "Size")
-		if cf and size and get(p, "CanCollide", true) ~= false then
-			anyCollide = true
-			local a, b = obbAabb(cf, size)
-			mn = mn:Min(a)
-			mx = mx:Max(b)
+		if not get(p, "CanCollide", true) then continue end
+		local cf, size = get(p,"CFrame"), get(p,"Size")
+		local a,b = obbAabb(cf, size)
+		local lo,hi = a:Min(a + motion), b:Max(b + motion)
+		for _, other in candidates(index, lo, hi, true) do
+			if not index.anchored[other] or not self:_near(other,lo,hi) or not get(other,"CanCollide",true) then continue end
+			if not self:collisionGroupsAreCollidable(get(p,"CollisionGroup"),get(other,"CollisionGroup")) then continue end
+			local frame = get(other, "CFrame")
+			local rel = frame:ToObjectSpace(cf)
+			local _, extents = obbAabb(rel.Rotation, size)
+			local half = get(other, "Size") / 2 + extents
+			local origin, direction = rel.Position, frame:VectorToObjectSpace(motion)
+			local t, n = rayBoxLocal(origin, direction, half)
+			local depth = 0
+			if not t then
+				-- Recover shallow penetration caused by rotation or float rounding.
+				local gap = half - origin:Abs()
+				local distance = math.min(gap.X, gap.Y, gap.Z)
+				if distance < 0 or distance > math.max(0.05, size.Magnitude * 0.1) then continue end
+				n = if distance == gap.Y then Vector3.yAxis * math.sign(origin.Y)
+					elseif distance == gap.X then Vector3.xAxis * math.sign(origin.X)
+					else Vector3.zAxis * math.sign(origin.Z)
+				if direction:Dot(n) >= -EPS then continue end
+				t, depth = 0, distance
+			end
+			if t < first then
+				first, normal = t, frame:VectorToWorldSpace(n).Unit
+				moving, obstacle, correction = p, other, depth
+			end
 		end
 	end
-	if not anyCollide then
-		return
-	end
-	local rootGroup = get(asm.root, "CollisionGroup", DEFAULT_GROUP)
-	local bestTop = -INF
-	local tolerance = 0.05
-	local lo = Vector3.new(mn.X,mn.Y-tolerance,mn.Z)
-	local hi = Vector3.new(mx.X,oldMinY+tolerance,mx.Z)
-	if hi.Y < lo.Y then return end
-	for _, part in candidates(index,lo,hi) do
-		if not index.anchored[part] or get(part,"CanCollide",true)==false then continue end
-		local s = self:_partBounds(part,get(part,"CFrame"),get(part,"Size"))
-		local a, b = s.min, s.max
-		local overlapXZ = mx.X > a.X and mn.X < b.X and mx.Z > a.Z and mn.Z < b.Z
-		if overlapXZ and b.Y <= oldMinY + tolerance and b.Y > mn.Y - tolerance and b.Y > bestTop
-			and self:collisionGroupsAreCollidable(rootGroup, get(part, "CollisionGroup", DEFAULT_GROUP)) then
-			bestTop = b.Y
+	return first, normal, moving, obstacle, correction
+end
+
+function Physics:_advance(asm, index, v, dt)
+	local remaining = dt
+	-- Use residual time for sliding along the floor and a second wall hit.
+	for _ = 1, 4 do
+		if remaining <= EPS or v.Magnitude < EPS then break end
+		local displacement = v * remaining
+		local t, n, p, wall, depth = self:_sweep(asm, index, displacement)
+		if not n then
+			translateAssembly(asm, displacement)
+			break
 		end
+		translateAssembly(asm, displacement * t + n * depth)
+		local a,b = get(p,"CustomPhysicalProperties"), get(wall,"CustomPhysicalProperties")
+		local bounce = math.clamp(combine(a,b,"Elasticity",0),0,1)
+		local friction = math.max(0,combine(a,b,"Friction",0))
+		local speed = math.max(0,-v:Dot(n))
+		local tangent = v + n * speed
+		local damp = if a or b then math.max(0, 1 - friction * (1 + bounce) * speed / math.max(tangent.Magnitude, EPS))
+			else math.max(0, 1 - 8 * dt)
+		v = tangent * damp + n * (speed * bounce)
+		remaining *= 1 - t
 	end
-	if bestTop > -INF and mn.Y < bestTop then
-		translateAssembly(asm, Vector3.new(0, bestTop - mn.Y, 0))
-	end
-	if bestTop > -INF then
-		local v = get(asm.root, "AssemblyLinearVelocity", Vector3.new(0, 0, 0))
-		local damp = math.max(0, 1 - 8 * dt) -- simple ground friction
-		local vy = math.max(v.Y, 0)
-		local nv = Vector3.new(v.X * damp, vy, v.Z * damp)
-		for _, p in asm.parts do
-			set(p, "AssemblyLinearVelocity", nv)
-		end
-	end
+	return v
 end
 
 function Physics:step(workspace: any, dt: number)
-	if dt <= 0 then
-		return
-	end
+	if dt <= 0 then return end
 	local index = self:_index(workspace)
-	local assemblies,partToAsm = index.assemblies,index.partToAsm
-	local aligns = index.aligns
-	if not index.adj then index.adj = self:_jointGraph(index.joints) end
-	if not next(assemblies) and #aligns==0 then return end
-
-	-- 1) rigid joints (Motor6D Transform may have changed since last frame)
+	if not next(index.assemblies) then return end
 	self:_solveJoints(index)
-
-	-- 2) constraints
 	local aligned = {}
-	self:_applyAligns(aligns, partToAsm, dt, aligned)
-	if #aligns > 0 then
-		self:_solveJoints(index)
-	end
+	self:_applyAligns(index.aligns, index.partToAsm, dt, aligned)
+	if #index.aligns > 0 then self:_solveJoints(index) end
 
-	-- 3) gravity + integration for free assemblies
-	local freeAssemblies = {}
-	for _, asm in assemblies do
-		if not asm.anchored and not aligned[asm] then
-			table.insert(freeAssemblies, asm)
+	-- Resolve attachments every step so retargeting a mover needs no rebuild.
+	local controls = {}
+	for _, mover in index.forces do
+		local props = mover.__props or mover
+		if props.Enabled == false then continue end
+		local part = mover.Parent
+		if mover.ClassName == "LinearVelocity" or mover.ClassName == "VectorForce" then
+			part = props.Attachment0 and props.Attachment0.Parent
+		end
+		local asm = index.partToAsm[part]
+		if asm then
+			controls[asm] = controls[asm] or {}
+			table.insert(controls[asm], mover)
 		end
 	end
-	if #freeAssemblies == 0 then
-		return
-	end
-
 	local gravity = get(workspace, "Gravity", DEFAULT_GRAVITY)
-	if type(gravity) ~= "number" then
-		gravity = DEFAULT_GRAVITY
-	end
-	for _, asm in freeAssemblies do
+	local dv = Vector3.new(0, -(tonumber(gravity) or DEFAULT_GRAVITY) * dt, 0)
+	for _, asm in index.assemblies do
+		if asm.anchored or aligned[asm] then continue end
 		local root = asm.root
-		local oldMinY = INF
-		for _, p in asm.parts do
-			local cf, size = get(p, "CFrame"), get(p, "Size")
-			if cf and size and get(p, "CanCollide", true) ~= false then
-				local a = obbAabb(cf, size)
-				oldMinY = math.min(oldMinY, a.Y)
-			end
+		local v = get(root, "AssemblyLinearVelocity", Vector3.zero) + dv
+		local w = get(root, "AssemblyAngularVelocity", Vector3.zero)
+		v, w = applyMovers(asm, controls[asm], v, w, dt)
+		local speed = w.Magnitude
+		if speed > 1e-5 then
+			local pivot = root.CFrame.Position
+			local delta = CFrame.new(pivot) * CFrame.fromAxisAngle(w / speed, speed * dt) * CFrame.new(-pivot)
+			for _, p in asm.parts do set(p, "CFrame", delta * p.CFrame) end
+			w *= math.exp(-0.15 * dt)
 		end
-		local v = get(root, "AssemblyLinearVelocity", Vector3.new(0, 0, 0))
-		v = v + Vector3.new(0, -gravity * dt, 0)
+		v = self:_advance(asm, index, v, dt)
 		for _, p in asm.parts do
 			set(p, "AssemblyLinearVelocity", v)
-		end
-		translateAssembly(asm, v * dt)
-		if oldMinY < INF then
-			self:_floorSupport(asm, index, oldMinY, dt)
+			set(p, "AssemblyAngularVelocity", w)
 		end
 	end
 end

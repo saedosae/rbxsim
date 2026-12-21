@@ -8,15 +8,18 @@ local Physics=require("./Physics")
 local TweenEngine=require("./TweenEngine")
 local GuiLayout=require("./GuiLayout")
 local Services=require("./Services")
+local ParticleEngine=require("./ParticleEngine")
+local SceneAudits=require("./SceneAudits")
 local Loader=require("./ProjectLoader")
 local Replication=require("./Replication")
 local V,V2,E=D.Vector3,D.Vector2,r.Enum
 local World,Client={},{}
 local defaultPlayerModule=[[
+local UserInputService = game:GetService("UserInputService")
 local controls = {
 	Enable = function() end,
 	Disable = function() end,
-	GetMoveVector = function() return Vector3.zero end,
+	GetMoveVector = function() return UserInputService:_rbxsimMoveVector() end,
 }
 local cameras = {
 	GetActiveCameraController = function() return nil end,
@@ -33,10 +36,11 @@ return {
 }
 ]]
 local defaultControlModule=[[
+local UserInputService = game:GetService("UserInputService")
 return {
 	Enable = function() end,
 	Disable = function() end,
-	GetMoveVector = function() return Vector3.zero end,
+	GetMoveVector = function() return UserInputService:_rbxsimMoveVector() end,
 }
 ]]
 World.__index,Client.__index=World,Client
@@ -78,13 +82,31 @@ local function tagMutation(ctx,kind,obj,key,value)
 	end
 end
 
+local samplePeaks
+local function sampleParticlePeak(world)
+	local total=world.server.particles.count
+	for _,client in world.clients do total+=client.particles.count end
+	world.peakParticles=math.max(world.peakParticles or 0,total)
+	if world.measuring then
+		local w=world.profiler.measured
+		w.peakParticles=math.max(w.peakParticles,total)
+	end
+end
+local effectClass={ParticleEmitter=true,Smoke=true,Fire=true,Sparkles=true,Trail=true,Explosion=true}
 local function newVM(world,role,id)
 	local vm=setmetatable({world=world,id=id,role=role,inputMode="desktop",globals={},shared={},cache={},loading={},started={},
 		tweens=TweenEngine.new(world.scheduler),layout=GuiLayout.new()},Client)
+	vm.particles=ParticleEngine.new({seed=world.opts.seed or 1})
+	function vm.particles.emit(engine,emitter,count)
+		ParticleEngine.emit(engine,emitter,count)
+		sampleParticlePeak(world)
+	end
 	local ctx={vmRole=role,vmId=id,vm=vm,world=world,profiler=world.profiler,scheduler=world.scheduler,
+		particleEngine=vm.particles,hasEffects=false,signalBehavior=world.opts.signalBehavior or "Immediate",
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
-		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop"}
-	vm.ctx=ctx
+		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
+		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={}}
+	vm.ctx,vm.physics=ctx,world.physics
 	vm.guiLayout=vm.layout
 	vm.random=D.Random.new(world.opts.seed or 1)
 	vm.math=table.clone(math)
@@ -96,16 +118,21 @@ local function newVM(world,role,id)
 	end
 	-- Signals share a single clock and timer queue, but callback failures belong to the receiving VM.
 	vm.sources={}
+	local function callbackThread(fn)
+		local source=if type(fn)=="function" then debug.info(fn,"s") else nil
+		return world.scheduler:_thread(fn,{vm=vm,script=source and vm.sources[source]})
+	end
 	ctx.scheduler=setmetatable({
-		spawn=function(_,fn,...)
-			local source=if type(fn)=="function" then debug.info(fn,"s") else nil
-			local label={vm=vm,script=source and vm.sources[source]}
-			return world.scheduler:spawn(world.scheduler:_thread(fn,label),...)
-		end,
+		spawn=function(_,fn,...) return world.scheduler:spawn(callbackThread(fn),...) end,
+		defer=function(_,fn,...) return world.scheduler:defer(callbackThread(fn),...) end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
 	ctx.onMutate=function(kind,obj,key,value)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
+		if kind=="create" and effectClass[obj.__className] then ctx.hasEffects=true end
+		if world.measuring and obj.__className=="Highlight" and (kind=="parent" or key=="Enabled") then
+			samplePeaks(world)
+		end
 		if role=="server" and #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
 		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and not ctx.receiving then
 			local ok,err=pcall(Services.asset,ctx,obj.ClassName.."."..key,value)
@@ -115,6 +142,12 @@ local function newVM(world,role,id)
 		end
 	end
 	vm.game,vm.services=Services.build(ctx)
+	if ctx.signalBehavior=="Deferred" then
+		-- Services also install some signals eagerly.
+		for _,service in vm.services do
+			for _,signal in rawget(service,"__signals") or {} do signal.deferred=true end
+		end
+	end
 	vm.dataModel,vm.workspace,vm.scheduler,vm.viewport,vm.guiInset=vm.game,ctx.workspace,world.scheduler,ctx.viewport,ctx.guiInset
 	return vm
 end
@@ -440,6 +473,53 @@ function World:getClient(key)
 		if c.Name==key or c==key or c.player==key or c.serverPlayer==key then return c end
 	end
 end
+local function mergeGaps(out,gaps)
+	for id,gap in gaps or {} do
+		if out[id] then out[id].count+=gap.count else out[id]=table.clone(gap) end
+	end
+end
+
+function World:getSimGaps()
+	local byId,rows={},{}
+	mergeGaps(byId,self.departedGaps)
+	mergeGaps(byId,self.server.ctx.simGaps)
+	for _,client in self.clients do mergeGaps(byId,client.ctx.simGaps) end
+	for _,row in byId do table.insert(rows,row) end
+	table.sort(rows,function(a,b)
+		if a.className==b.className then return a.member<b.member end
+		return a.className<b.className
+	end)
+	return rows
+end
+
+function World:getHighlightStats()
+	local stats={resident=0,enabled=0,maxPerView=0}
+	local function count(vm)
+		local resident,enabled=SceneAudits.countHighlights(vm)
+		stats.enabled+=enabled
+		stats.resident+=resident
+		stats.maxPerView=math.max(stats.maxPerView,resident)
+	end
+	count(self.server)
+	for _,client in self.clients do count(client) end
+	return stats
+end
+
+function World:getParticleStats()
+	local totals=self.server.particles:getStats()
+	for _,client in self.clients do
+		for key,value in client.particles:getStats() do totals[key]+=value end
+	end
+	-- A sum of independent per-view peaks can exceed the simultaneous peak.
+	totals.peakParticles=self.peakParticles or 0
+	return totals
+end
+function World:auditAnimation(rig,opts) return SceneAudits.auditAnimation(rig,self,opts) end
+function World:auditMap(opts) return SceneAudits.auditMap(self.server.workspace,self.server.physics,opts) end
+function World:auditVfx(opts)
+	return SceneAudits.auditVfx(self,opts)
+end
+
 function World:removePlayer(key)
 	local client=assert(self:getClient(key),"Player not found")
 	client.removed=true
@@ -457,6 +537,8 @@ function World:removePlayer(key)
 	if player.Character then player.CharacterRemoving:Fire(player.Character) player.Character:Destroy() end
 	player:Destroy()
 	client.game:Destroy()
+	self.departedGaps=self.departedGaps or {}
+	mergeGaps(self.departedGaps,client.ctx.simGaps)
 	self.replication:flush()
 end
 
@@ -502,13 +584,15 @@ function World.boot(path,opts)
 	for k,v in opts.failDataStore or {} do
 		if type(k)=="number" then self.storeFaults[tostring(v)]="datastore unavailable" else self.storeFaults[k]=v end
 	end
-	self.scheduler=Scheduler.new({onError=function(err,trace,label)
+	assert(not opts.signalBehavior or opts.signalBehavior=="Immediate" or opts.signalBehavior=="Deferred","Invalid signalBehavior")
+	self.scheduler=Scheduler.new({epoch=opts.epoch,onError=function(err,trace,label)
 		local info=if type(label)=="table" then label else {}
 		record(self,info.vm or self.server,info.script,"error",err,trace)
 	end})
 	if opts.breadcrumbPath then installBreadcrumbWriter(self) end
 	self.replication=Replication.new(self)
 	self.server=newVM(self,"server","server")
+	self.particles=self.server.particles
 	self.project=Loader.load(path,self.server.game,self.server.ctx,opts)
 	self.projectName=self.project.projectName
 	for _,metric in self.project.chunkMetrics do
@@ -537,11 +621,7 @@ end
 
 local function stepDefaultWalk(client,dt)
 	if dt<=0 or not client.serverPlayer then return end
-	local keys=client.ctx.keys
-	local wDown=keys[tostring(E.KeyCode.W)]~=nil
-	local sDown=keys[tostring(E.KeyCode.S)]~=nil
-	local aDown=keys[tostring(E.KeyCode.A)]~=nil
-	local dDown=keys[tostring(E.KeyCode.D)]~=nil
+	local stick=client.services.UserInputService:_rbxsimMoveVector()
 	local char=client.serverPlayer.Character
 	if not char then return end
 	local hum=char:FindFirstChildOfClass("Humanoid")
@@ -551,7 +631,7 @@ local function stepDefaultWalk(client,dt)
 		client.__walking,client.__walkDir=false,nil
 		return
 	end
-	if not (wDown or sDown or aDown or dDown) then
+	if stick.Magnitude<1e-4 then
 		if hum and rawget(client,"__walking") then
 			client.__walking,client.__walkDir=false,nil
 			hum.MoveDirection=V.zero
@@ -565,11 +645,7 @@ local function stepDefaultWalk(client,dt)
 	local right=V.new(rv.X,0,rv.Z)
 	fwd=if fwd.Magnitude>1e-4 then fwd.Unit else V.new(0,0,-1)
 	right=if right.Magnitude>1e-4 then right.Unit else V.new(1,0,0)
-	local move=V.zero
-	if wDown then move+=fwd end
-	if sDown then move-=fwd end
-	if dDown then move+=right end
-	if aDown then move-=right end
+	local move=right*stick.X-fwd*stick.Z
 	if move.Magnitude<1e-4 then
 		client.__walking,client.__walkDir=false,nil
 		if hum then hum.MoveDirection=V.zero end
@@ -587,6 +663,25 @@ local function stepDefaultWalk(client,dt)
 	char:PivotTo(D.CFrame.lookAt(nextPos,nextPos+dir))
 end
 
+samplePeaks=function(world)
+	local w=world.profiler.measured
+	local h=world:getHighlightStats()
+	w.peakResidentHighlights=math.max(w.peakResidentHighlights,h.resident)
+	w.peakEnabledHighlights=math.max(w.peakEnabledHighlights,h.enabled)
+	w.peakHighlightsPerView=math.max(w.peakHighlightsPerView,h.maxPerView)
+	sampleParticlePeak(world)
+end
+
+local function sampleBetweenSteps(world)
+	local p,w,mark=world.profiler,world.profiler.measured,world.measureMark
+	local delta=p.instancesCreated-mark.created
+	w.betweenFrameInstances+=delta
+	w.maxFrameInstances=math.max(w.maxFrameInstances,delta)
+	w.maxFrameGetDescendants=math.max(w.maxFrameGetDescendants,p.getDescendants-mark.calls)
+	mark.created,mark.calls=p.instancesCreated,p.getDescendants
+	samplePeaks(world)
+end
+
 function World:step(dt)
 	assert(not self.destroyed,"Simulation destroyed")
 	dt=dt or 1/60
@@ -596,6 +691,7 @@ function World:step(dt)
 	-- in the next boot frame without charging them to measured gameplay.
 	local calls=if self.booted then p.getDescendants else self.bootCalls or 0
 	local rays,created=p.raycasts,p.instancesCreated
+	if self.measuring then sampleBetweenSteps(self) end
 	for _,client in self.clients do stepDefaultWalk(client,dt) end
 	local run=self.server.services.RunService
 	local phases,t=p.phases,os.clock()
@@ -605,9 +701,14 @@ function World:step(dt)
 		phases[key]+=(now-t)*1000
 		t=now
 	end
+	run.PreAnimation:Fire(dt)
+	Instance.stepAnimations(self.server.ctx,dt)
+	for _,client in self.clients do
+		client.services.RunService.PreAnimation:Fire(dt)
+		Instance.stepAnimations(client.ctx,dt)
+	end
 	self.physics:step(self.server.workspace,dt)
 	finish("physicsMs")
-	run.PreAnimation:Fire(dt)
 	run.PreSimulation:Fire(dt)
 	run.Stepped:Fire(self.scheduler.now,dt)
 	self.scheduler:step(dt)
@@ -616,6 +717,17 @@ function World:step(dt)
 	self.server.tweens:step(dt)
 	finish("schedulerMs")
 	self.replication:flush()
+	-- Apply local Motor6D transforms after server CFrames arrive, without applying gravity twice.
+	for _,client in self.clients do
+		local ctx=client.ctx
+		if ctx._animDirty or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
+			client.physics:_solveJoints(client.physics:_index(client.workspace))
+			ctx._animDirty=false
+		end
+	end
+	local now=self.scheduler.now
+	self.server.particles:step(self.server.workspace,dt,now)
+	for _,client in self.clients do client.particles:step(client.workspace,dt,now) end
 	finish("replicationMs")
 	for _,client in self.clients do
 		updateDefaultCamera(client)
@@ -639,13 +751,18 @@ function World:step(dt)
 	if not self.booted then self.bootCalls=p.getDescendants end
 	p.maxFrameRaycasts=math.max(p.maxFrameRaycasts,p.raycasts-rays)
 	p.maxFrameInstances=math.max(p.maxFrameInstances,p.instancesCreated-created)
+	if self.measuring then
+		local w=p.measured
+		w.maxFrameInstances=math.max(w.maxFrameInstances,p.instancesCreated-created)
+		w.maxFrameGetDescendants=math.max(w.maxFrameGetDescendants,p.getDescendants-calls)
+		self.measureMark.created,self.measureMark.calls=p.instancesCreated,p.getDescendants
+		samplePeaks(self)
+	end
 	if dt>0 or not self.booted then
 		local elapsed=(os.clock()-start)*1000
 		table.insert(if dt>0 then p.stepSamplesMs else p.bootStepSamplesMs,elapsed)
 		if self.measuring and dt>0 then
-			local window=p.measured
-			table.insert(window.stepSamplesMs,elapsed)
-			window.maxFrameGetDescendants=math.max(window.maxFrameGetDescendants,p.getDescendants-calls)
+			table.insert(p.measured.stepSamplesMs,elapsed)
 		end
 	end
 	return self
@@ -688,31 +805,55 @@ function Client:setTextBox(key,text)
 	return box
 end
 
-local function dispatch(client,kind,key,state,processed)
+local function isGamepadType(kind)
+	return tostring(kind):match("Gamepad%d+$")~=nil
+end
+local function gamepadType(n) return E.UserInputType["Gamepad"..n] end
+local function padNumber(n)
+	n=if n==nil then 1 else tonumber(n)
+	assert(n and n%1==0 and n>=1 and n<=8,"Gamepad number must be 1-8")
+	return n
+end
+
+-- opts.obj reuses one InputObject across Begin/Change/End (real Roblox keeps the same reference
+-- per touch contact and per held key); opts.skipActions means the engine GUI navigation sank it.
+local function dispatch(client,kind,key,state,processed,opts)
+	opts=opts or {}
 	local ctx=client.ctx
 	local input=client.services.UserInputService
 	if kind~=ctx.lastInputType then
 		ctx.lastInputType=kind
 		input.LastInputTypeChanged:Fire(kind)
 	end
-	local obj={__rbxType="InputObject",UserInputType=kind,KeyCode=key,UserInputState=state,Position=V.new(ctx.mouse.X,ctx.mouse.Y,0),Delta=V.zero}
+	local obj=opts.obj
+	local position=opts.position or (if obj then obj.Position else V.new(ctx.mouse.X,ctx.mouse.Y,0))
+	if obj then
+		obj.UserInputState,obj.Position,obj.Delta=state,position,opts.delta or V.zero
+	else
+		obj={__rbxType="InputObject",UserInputType=kind,KeyCode=key,UserInputState=state,Position=position,Delta=opts.delta or V.zero}
+	end
 	-- Equal native EnumItems may have distinct userdata identities.
-	local index=tostring(if kind==E.UserInputType.Keyboard or kind==E.UserInputType.Gamepad1 then key else kind)
+	local index
+	if kind==E.UserInputType.Keyboard or kind==E.UserInputType.Gamepad1 then index=tostring(key)
+	elseif isGamepadType(kind) then index=tostring(kind)..":"..tostring(key)
+	else index=tostring(kind) end
 	local event
 	if state==E.UserInputState.Begin then event="InputBegan" ctx.keys[index]=obj
-	elseif state==E.UserInputState.End then event="InputEnded" ctx.keys[index]=nil
+	elseif state==E.UserInputState.End then event="InputEnded" if ctx.keys[index]==obj or not opts.obj then ctx.keys[index]=nil end
 	else event="InputChanged" end
-	local actions={}
-	for _,binding in ctx.actions do
-		if table.find(binding.inputTypes,key) or table.find(binding.inputTypes,kind) then table.insert(actions,binding) end
-	end
-	table.sort(actions,function(a,b) return a.priorityLevel>b.priorityLevel end)
-	for _,action in actions do
-		local sink=false
-		ctx.scheduler:spawn(ctx.scheduler:_thread(function()
-			sink=action.fn(action.name,state,obj)==E.ContextActionResult.Sink
-		end,{vm=client}))
-		if sink then processed=true break end
+	if not opts.skipActions then
+		local actions={}
+		for _,binding in ctx.actions do
+			if table.find(binding.inputTypes,key) or table.find(binding.inputTypes,kind) then table.insert(actions,binding) end
+		end
+		table.sort(actions,function(a,b) return a.priorityLevel>b.priorityLevel end)
+		for _,action in actions do
+			local sink=false
+			ctx.scheduler:spawn(ctx.scheduler:_thread(function()
+				sink=action.fn(action.name,state,obj)==E.ContextActionResult.Sink
+			end,{vm=client}))
+			if sink then processed=true break end
+		end
 	end
 	input[event]:Fire(obj,processed or false)
 	return obj
@@ -728,6 +869,16 @@ local KEY_ALIASES={
 	control="LeftControl",ctrl="LeftControl",leftcontrol="LeftControl",
 	alt="LeftAlt",leftalt="LeftAlt",
 	escape="Escape",esc="Escape",backspace="Backspace",tab="Tab",
+}
+local GAMEPAD_ALIASES={
+	a="ButtonA",b="ButtonB",x="ButtonX",y="ButtonY",
+	cross="ButtonA",circle="ButtonB",square="ButtonX",triangle="ButtonY",
+	lb="ButtonL1",rb="ButtonR1",lt="ButtonL2",rt="ButtonR2",l1="ButtonL1",r1="ButtonR1",l2="ButtonL2",r2="ButtonR2",
+	l3="ButtonL3",r3="ButtonR3",ls="ButtonL3",rs="ButtonR3",zl="ButtonL2",zr="ButtonR2",
+	start="ButtonStart",options="ButtonStart",menu="ButtonStart",plus="ButtonStart",
+	select="ButtonSelect",back="ButtonSelect",view="ButtonSelect",touchpad="ButtonSelect",minus="ButtonSelect",
+	up="DPadUp",down="DPadDown",left="DPadLeft",right="DPadRight",
+	dpadup="DPadUp",dpaddown="DPadDown",dpadleft="DPadLeft",dpadright="DPadRight",
 }
 local function safeKeyEnum(name)
 	local ok,val=pcall(function() return E.KeyCode[name] end)
@@ -748,11 +899,19 @@ local function keyCode(key)
 	end
 	return E.KeyCode.Unknown
 end
+local function gamepadKeyCode(name)
+	if type(name)~="string" then return name end
+	local alias=GAMEPAD_ALIASES[string.lower(name)]
+	if alias then return E.KeyCode[alias] end
+	return keyCode(name)
+end
 function Client:keyDown(key) return dispatch(self,E.UserInputType.Keyboard,keyCode(key),E.UserInputState.Begin) end
 function Client:keyUp(key) return dispatch(self,E.UserInputType.Keyboard,keyCode(key),E.UserInputState.End) end
 function Client:pressKey(key,hold)
-	self:keyDown(key)
-	if hold and hold>0 then self.scheduler:delay(hold,function() if not self.removed then self:keyUp(key) end end)
+	local down=self:keyDown(key)
+	if hold and hold>0 then self.scheduler:delay(hold,function()
+		if not self.removed and self.ctx.keys[tostring(down.KeyCode)]==down then self:keyUp(key) end
+	end)
 	else self:keyUp(key) end
 end
 function Client:moveMouse(x,y)
@@ -803,10 +962,20 @@ local function center(client,obj)
 	local hit=client.layout:hitTest(client.playerGui,pos.X,pos.Y,client.viewport,client.guiInset)
 	if hit==obj or (hit and obj:IsDescendantOf(hit)) then return pos end
 end
+local function isInternalGui(obj)
+	local sg=obj:FindFirstAncestorOfClass("ScreenGui")
+	return rawget(obj,"__rbxsimInternal")==true or (sg~=nil and rawget(sg,"__rbxsimInternal")==true)
+end
+local selectable=Services.isGuiSelectable
+local function guiVisible(client,obj)
+	if not obj or obj.__destroyed or not obj:IsDescendantOf(client.playerGui) then return false end
+	local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
+	return rec~=nil and rec.effectiveVisible and rec.absSize.X>0 and rec.absSize.Y>0
+end
 local function visibleButtons(client)
 	local out={}
 	for _,obj in client.playerGui:_rawDescendants() do
-		if obj:IsA("GuiButton") then
+		if obj:IsA("GuiButton") and selectable(obj) and not isInternalGui(obj) then
 			local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
 			if rec and rec.effectiveVisible and rec.absSize.X>0 and rec.absSize.Y>0 then
 				local p=rec.absPos+rec.absSize*.5
@@ -819,6 +988,132 @@ local function visibleButtons(client)
 	end
 	return out
 end
+local NAV_DIRS={DPadLeft="Left",DPadRight="Right",DPadUp="Up",DPadDown="Down"}
+-- Nearest SelectionGroup ancestor that stops selection from leaving it in `dir`.
+local function stopGroup(cur,dir)
+	local node=cur
+	while node and node:IsA("GuiObject") do
+		if node:_rawGet("SelectionGroup")==true and node:_rawGet("SelectionBehavior"..dir)==E.SelectionBehavior.Stop then return node end
+		node=node.Parent
+	end
+end
+-- Engine D-pad navigation: explicit NextSelection* first, then visible selectable buttons in order.
+local function navigate(client,dir,cur)
+	if cur then
+		local explicit=cur:_rawGet("NextSelection"..dir)
+		if explicit and selectable(explicit) and guiVisible(client,explicit) then return explicit,true end
+	end
+	local btns=visibleButtons(client)
+	local wrap=true
+	local group=cur and stopGroup(cur,dir)
+	if group then
+		local inside={}
+		for _,b in btns do if b==group or b:IsDescendantOf(group) then table.insert(inside,b) end end
+		btns,wrap=inside,false
+	end
+	if #btns==0 then return nil,false end
+	local idx=table.find(btns,cur) or 0
+	if dir=="Right" or dir=="Down" then
+		idx=if idx>=#btns then (if wrap then 1 else #btns) else idx+1
+	else
+		idx=if idx<=1 then (if wrap or idx==0 then #btns else 1) else idx-1
+	end
+	return btns[idx],true
+end
+local function setSelected(guiSvc,cur,nxt)
+	if cur==nxt then return end
+	if cur then cur.SelectionLost:Fire() end
+	guiSvc:_rawSet("SelectedObject",nxt,false)
+	if nxt then nxt.SelectionGained:Fire() end
+end
+
+local function syncTouchGui(client)
+	local tg=rawget(client,"touchGui")
+	if tg and not tg.__destroyed then tg.Enabled=client.services.GuiService.TouchControlsEnabled==true end
+end
+-- Simulated core TouchGui (thumbstick + jump), created client-side like Roblox's PlayerModule does.
+local function ensureTouchGui(client)
+	local pg=client.playerGui
+	if not pg then return nil end
+	local existing=rawget(client,"touchGui")
+	if existing and not existing.__destroyed and existing.Parent==pg then return existing end
+	local ctx=client.ctx
+	local function make(class,name,props)
+		local o=Instance.new(class,ctx)
+		o.Name=name
+		for k,v in props do o[k]=v end
+		rawset(o,"__rbxsimInternal",true)
+		return o
+	end
+	local sg=make("ScreenGui","TouchGui",{ResetOnSpawn=false,Enabled=client.services.GuiService.TouchControlsEnabled==true})
+	local frame=make("Frame","TouchControlFrame",{Size=r.UDim2.fromScale(1,1),BackgroundTransparency=1})
+	frame.Parent=sg
+	make("Frame","DynamicThumbstickFrame",{Size=r.UDim2.fromOffset(130,130),Position=r.UDim2.new(0,20,1,-150),
+		BackgroundTransparency=0.8,Active=false}).Parent=frame
+	make("ImageButton","JumpButton",{Size=r.UDim2.fromOffset(70,70),Position=r.UDim2.new(1,-95,1,-90),
+		BackgroundTransparency=0.8,Image="rbxasset://textures/ui/Input/TouchControlsSheetV2.png"}).Parent=frame
+	client.touchGui=sg
+	if not rawget(client,"touchGuiSync") then
+		client.touchGuiSync=client.services.GuiService:GetPropertyChangedSignal("TouchControlsEnabled"):Connect(function()
+			syncTouchGui(client)
+		end)
+	end
+	sg.Parent=pg
+	return sg
+end
+
+function Client:connectGamepad(padNum)
+	local n=padNumber(padNum)
+	local ctx=self.ctx
+	if ctx.connectedPads[n] then return false end
+	ctx.connectedPads[n]=true
+	Services.padState(ctx,n)
+	local input=self.services.UserInputService
+	input.GamepadEnabled=true
+	input.GamepadConnected:Fire(gamepadType(n))
+	return true
+end
+local function releaseGamepad(client,n)
+	local st=client.ctx.padState[n]
+	if not st then return end
+	for name,held in table.clone(st.buttons) do
+		st.buttons[name]=nil
+		if st.triggers[name] then st.triggers[name]=0 end
+		dispatch(client,gamepadType(n),held.KeyCode,E.UserInputState.End,false,{obj=held,position=V.zero})
+	end
+end
+
+function Client:disconnectGamepad(padNum)
+	local n=padNumber(padNum)
+	local ctx=self.ctx
+	if not ctx.connectedPads[n] then return false end
+	releaseGamepad(self,n)
+	ctx.connectedPads[n]=nil
+	ctx.padState[n]=nil
+	ctx.hapticMotors[n]=nil
+	local input=self.services.UserInputService
+	input.GamepadEnabled=next(ctx.connectedPads)~=nil
+	input.GamepadDisconnected:Fire(gamepadType(n))
+	return true
+end
+local CONTROLLER_PROFILES={xbox=true,ps5=true,ps4=true,switch=true,generic=true}
+function Client:setControllerProfile(profile)
+	profile=string.lower(tostring(profile or "xbox"))
+	assert(CONTROLLER_PROFILES[profile],"Invalid controller profile: "..profile.." (expected xbox|ps5|ps4|switch|generic)")
+	local ctx=self.ctx
+	if ctx.controllerProfile==profile then self.controllerProfile=profile return profile end
+	local pads=Services.connectedPads(ctx)
+	for _,n in pads do self:disconnectGamepad(n) end
+	ctx.controllerProfile,self.controllerProfile=profile,profile
+	for _,n in pads do self:connectGamepad(n) end
+	return profile
+end
+function Client:setConsole(enabled)
+	assert(enabled==nil or type(enabled)=="boolean","setConsole expects a boolean or nil")
+	self.ctx.isConsole=enabled
+	return enabled
+end
+
 function Client:setInputMode(mode)
 	mode=string.lower(tostring(mode or "desktop"))
 	local ctx=self.ctx
@@ -827,19 +1122,24 @@ function Client:setInputMode(mode)
 	if ctx.inputMode==mode then return mode end
 	local disconnect=ctx.inputMode=="gamepad"
 	ctx.inputMode,self.inputMode=mode,mode
-	if disconnect then input.GamepadDisconnected:Fire(E.UserInputType.Gamepad1) end
+	if disconnect then
+		for _,n in Services.connectedPads(ctx) do self:disconnectGamepad(n) end
+	end
 	if mode=="touch" then
 		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=true,false,false,false
 		input.PreferredInput=E.PreferredInput.Touch
 		guiSvc.TouchControlsEnabled=true
+		ensureTouchGui(self)
+		syncTouchGui(self)
 		ctx.lastInputType=E.UserInputType.Touch
 		input.LastInputTypeChanged:Fire(E.UserInputType.Touch)
 	elseif mode=="gamepad" then
-		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,false,false,true
+		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled=false,false,false
 		input.PreferredInput=E.PreferredInput.Gamepad
 		guiSvc.TouchControlsEnabled=false
 		ctx.lastInputType=E.UserInputType.Gamepad1
-		input.GamepadConnected:Fire(E.UserInputType.Gamepad1)
+		self:connectGamepad(1)
+		input.GamepadEnabled=true
 		input.LastInputTypeChanged:Fire(E.UserInputType.Gamepad1)
 	else
 		input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,true,true,false
@@ -850,25 +1150,43 @@ function Client:setInputMode(mode)
 	end
 	return mode
 end
+
+-- Touch contacts: one InputObject per finger, mutated in place from Begin to End.
+local function touchBegin(self,x,y)
+	local input=self.services.UserInputService
+	self.ctx.mouse=V2.new(x,y)
+	local gui=self.layout:hitTest(self.playerGui,x,y,self.viewport,self.guiInset)
+	local obj=dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.Begin,gui~=nil,{position=V.new(x,y,0)})
+	input.TouchStarted:Fire(obj,gui~=nil)
+	if gui then gui.InputBegan:Fire(obj) end
+	return obj,gui
+end
+local function touchMove(self,obj,gui,x,y)
+	local input=self.services.UserInputService
+	local pos=V.new(x,y,0)
+	self.ctx.mouse=V2.new(x,y)
+	dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.Change,gui~=nil,{obj=obj,position=pos,delta=pos-obj.Position})
+	input.TouchMoved:Fire(obj,gui~=nil)
+	if gui then gui.InputChanged:Fire(obj) end
+end
+local function touchEnd(self,obj,gui,x,y)
+	local input=self.services.UserInputService
+	local pos=V.new(x,y,0)
+	dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.End,gui~=nil,{obj=obj,position=pos,delta=pos-obj.Position})
+	input.TouchEnded:Fire(obj,gui~=nil)
+	if gui then gui.InputEnded:Fire(obj) end
+end
 function Client:tapScreen(x,y)
 	local ctx=self.ctx
 	local input=self.services.UserInputService
-	ctx.mouse=V2.new(x,y)
-	local gui=self.layout:hitTest(self.playerGui,x,y,self.viewport,self.guiInset)
-	local down=dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.Begin,gui~=nil)
-	input.TouchStarted:Fire(down,gui~=nil)
-	if gui then
-		gui.InputBegan:Fire(down)
-		gui.TouchTap:Fire({V2.new(x,y)})
-	end
+	local obj,gui=touchBegin(self,x,y)
+	if gui then gui.TouchTap:Fire({V2.new(x,y)}) end
 	input.TouchTap:Fire({V2.new(x,y)},gui~=nil)
-	local up=dispatch(self,E.UserInputType.Touch,E.KeyCode.Unknown,E.UserInputState.End,gui~=nil)
-	input.TouchEnded:Fire(up,gui~=nil)
+	touchEnd(self,obj,gui,x,y)
 	if gui then
-		gui.InputEnded:Fire(up)
 		if gui:IsA("GuiButton") then
 			gui.MouseButton1Click:Fire()
-			gui.Activated:Fire(up,1)
+			gui.Activated:Fire(obj,1)
 		elseif gui:IsA("TextBox") then ctx.focus=gui gui.Focused:Fire() end
 		return gui
 	end
@@ -876,41 +1194,246 @@ function Client:tapScreen(x,y)
 	input.TouchTapInWorld:Fire(V2.new(x,y),false)
 	return detector
 end
-function Client:pressGamepad(buttonName,hold)
-	local kc=keyCode(buttonName)
-	local down=dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.Begin)
+local function gestureTiming(duration,steps,defaultDuration)
+	duration=math.max(0,tonumber(duration) or defaultDuration)
+	steps=math.max(1,math.floor(tonumber(steps) or 8))
+	return duration,steps,duration/steps
+end
+function Client:touchDrag(x1,y1,x2,y2,duration,steps)
+	local input=self.services.UserInputService
+	local _,count,dt=gestureTiming(duration,steps,0.25)
+	local obj,gui=touchBegin(self,x1,y1)
+	local start=V2.new(x1,y1)
+	input.TouchPan:Fire({start},V2.zero,V2.zero,E.UserInputState.Begin,gui~=nil)
+	for i=1,count do
+		if dt>0 then self.world:advance(dt) end
+		if self.removed then return obj end
+		local a=i/count
+		local x,y=x1+(x2-x1)*a,y1+(y2-y1)*a
+		touchMove(self,obj,gui,x,y)
+		input.TouchPan:Fire({V2.new(x,y)},V2.new(x,y)-start,if dt>0 then (V2.new(x2,y2)-start)/(dt*count) else V2.zero,E.UserInputState.Change,gui~=nil)
+	end
+	touchEnd(self,obj,gui,x2,y2)
+	input.TouchPan:Fire({V2.new(x2,y2)},V2.new(x2,y2)-start,V2.zero,E.UserInputState.End,gui~=nil)
+	return obj
+end
+function Client:touchPinch(cx,cy,span1,span2,duration,steps)
+	local input=self.services.UserInputService
+	local _,count,dt=gestureTiming(duration,steps,0.3)
+	span1,span2=math.max(1,tonumber(span1) or 100),math.max(1,tonumber(span2) or 200)
+	local function points(span) return cx-span/2,cy,cx+span/2,cy end
+	local ax,ay,bx,by=points(span1)
+	local a,guiA=touchBegin(self,ax,ay)
+	local b,guiB=touchBegin(self,bx,by)
+	local processed=guiA~=nil or guiB~=nil
+	input.TouchPinch:Fire({V2.new(ax,ay),V2.new(bx,by)},1,0,E.UserInputState.Begin,processed)
+	for i=1,count do
+		if dt>0 then self.world:advance(dt) end
+		if self.removed then return a,b end
+		local span=span1+(span2-span1)*(i/count)
+		ax,ay,bx,by=points(span)
+		touchMove(self,a,guiA,ax,ay)
+		touchMove(self,b,guiB,bx,by)
+		input.TouchPinch:Fire({V2.new(ax,ay),V2.new(bx,by)},span/span1,if dt>0 then (span2-span1)/span1/(dt*count) else 0,E.UserInputState.Change,processed)
+	end
+	touchEnd(self,a,guiA,ax,ay)
+	touchEnd(self,b,guiB,bx,by)
+	input.TouchPinch:Fire({V2.new(ax,ay),V2.new(bx,by)},span2/span1,0,E.UserInputState.End,processed)
+	return a,b
+end
+function Client:touchHold(x,y,duration)
+	local input=self.services.UserInputService
+	duration=math.max(0,tonumber(duration) or 1)
+	local obj,gui=touchBegin(self,x,y)
+	local isButton=gui~=nil and gui:IsA("GuiButton")
+	if isButton then gui.MouseButton1Down:Fire(x,y) end
+	if duration>0 then self.world:advance(duration) end
+	if self.removed then return obj end
+	local positions={V2.new(x,y)}
+	input.TouchLongPress:Fire(positions,E.UserInputState.Begin,gui~=nil)
+	if gui then gui.TouchLongPress:Fire(positions,E.UserInputState.Begin) end
+	touchEnd(self,obj,gui,x,y)
+	input.TouchLongPress:Fire(positions,E.UserInputState.End,gui~=nil)
+	if isButton then
+		gui.MouseButton1Up:Fire(x,y)
+		gui.MouseButton1Click:Fire()
+		gui.Activated:Fire(obj,1)
+	end
+	return obj
+end
+function Client:setTouchMoveVector(x,z)
+	self.ctx.touchMoveVector=V.new(tonumber(x) or 0,0,tonumber(z) or 0)
+	return self.ctx.touchMoveVector
+end
+
+local STICKS={l="Thumbstick1",left="Thumbstick1",thumbstick1="Thumbstick1",r="Thumbstick2",right="Thumbstick2",thumbstick2="Thumbstick2"}
+local TRIGGERS={l2="ButtonL2",lt="ButtonL2",zl="ButtonL2",buttonl2="ButtonL2",r2="ButtonR2",rt="ButtonR2",zr="ButtonR2",buttonr2="ButtonR2"}
+function Client:setGamepadStick(stickName,x,y,padNum)
+	local stick=STICKS[string.lower(tostring(stickName))]
+	assert(stick,"Invalid stick: "..tostring(stickName).." (expected Thumbstick1|Thumbstick2|L|R)")
+	local n=padNumber(padNum)
+	x,y=math.clamp(tonumber(x) or 0,-1,1),math.clamp(tonumber(y) or 0,-1,1)
+	if not self.ctx.connectedPads[n] then return nil end
+	local st=Services.padState(self.ctx,n)
+	local old=st.sticks[stick]
+	st.sticks[stick]=V2.new(x,y)
+	return dispatch(self,gamepadType(n),E.KeyCode[stick],E.UserInputState.Change,false,
+		{position=V.new(x,y,0),delta=V.new(x-old.X,y-old.Y,0)})
+end
+function Client:setGamepadTrigger(triggerName,z,padNum)
+	local key=TRIGGERS[string.lower(tostring(triggerName))]
+	assert(key,"Invalid trigger: "..tostring(triggerName).." (expected ButtonL2|ButtonR2|L2|R2)")
+	local n=padNumber(padNum)
+	z=math.clamp(tonumber(z) or 0,0,1)
+	if not self.ctx.connectedPads[n] then return nil end
+	local st=Services.padState(self.ctx,n)
+	local old=st.triggers[key]
+	st.triggers[key]=z
+	local kind,kc,pos=gamepadType(n),E.KeyCode[key],V.new(0,0,z)
+	local changed=dispatch(self,kind,kc,E.UserInputState.Change,false,{position=pos,delta=V.new(0,0,z-old)})
+	if old<0.5 and z>=0.5 then
+		st.buttons[key]=dispatch(self,kind,kc,E.UserInputState.Begin,false,{position=pos})
+	elseif old>=0.5 and z<0.5 then
+		local held=st.buttons[key]
+		st.buttons[key]=nil
+		dispatch(self,kind,kc,E.UserInputState.End,false,{obj=held,position=pos})
+	end
+	return changed
+end
+function Client:pressGamepad(buttonName,hold,padNum)
+	local n=padNumber(padNum)
+	local kc=gamepadKeyCode(buttonName)
+	local kind=gamepadType(n)
+	if not self.ctx.connectedPads[n] then return nil end
+	local st=Services.padState(self.ctx,n)
 	local guiSvc=self.services.GuiService
-	if guiSvc.GuiNavigationEnabled then
-		local cur=guiSvc.SelectedObject
-		if kc==E.KeyCode.DPadRight or kc==E.KeyCode.DPadDown or kc==E.KeyCode.DPadLeft or kc==E.KeyCode.DPadUp then
-			local btns=visibleButtons(self)
-			if #btns>0 then
-				local idx=table.find(btns,cur) or 0
-				if kc==E.KeyCode.DPadRight or kc==E.KeyCode.DPadDown then
-					idx=(idx%#btns)+1
-				else
-					idx=if idx<=1 then #btns else idx-1
-				end
-				local nxt=btns[idx]
-				if cur and cur~=nxt then cur.SelectionLost:Fire() end
-				guiSvc:_rawSet("SelectedObject",nxt,false)
-				if nxt and nxt~=cur then nxt.SelectionGained:Fire() end
+	local cur=guiSvc.SelectedObject
+	-- Only the navigation gamepad drives engine GUI selection, and only when selection is active or auto-select is on.
+	local nav=self.services.UserInputService:GetNavigationGamepads()[1]==kind and guiSvc.GuiNavigationEnabled==true and (cur~=nil or guiSvc.AutoSelectGuiEnabled==true)
+	local sink,activate=false,nil
+	if nav then
+		local dir=NAV_DIRS[kc.Name]
+		if dir then
+			local nxt,handled=navigate(self,dir,cur)
+			if handled then
+				-- With nothing selected yet the game still sees the press (auto-select only picks a target).
+				sink=cur~=nil
+				if nxt then setSelected(guiSvc,cur,nxt) end
 			end
-		elseif kc==E.KeyCode.ButtonA and cur and cur:IsA("GuiButton") then
-			local rec=self.layout:getRecord(cur,self.playerGui,self.viewport,self.guiInset)
-			if rec and rec.effectiveVisible then
-				cur.MouseButton1Click:Fire()
-				cur.Activated:Fire(down,1)
-			end
+		elseif kc==E.KeyCode.ButtonA and cur and cur:IsA("GuiButton") and selectable(cur) and guiVisible(self,cur) then
+			sink,activate=true,cur
 		end
 	end
-	if hold and hold>0 then
-		self.scheduler:delay(hold,function()
-			if not self.removed then dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.End) end
-		end)
-	else
-		dispatch(self,E.UserInputType.Gamepad1,kc,E.UserInputState.End)
+	local trigger=st.triggers[kc.Name]~=nil
+	if trigger then st.triggers[kc.Name]=1 end
+	local down=dispatch(self,kind,kc,E.UserInputState.Begin,sink,{skipActions=sink,position=if trigger then V.new(0,0,1) else V.zero})
+	st.buttons[kc.Name]=down
+	if activate then
+		activate.MouseButton1Click:Fire()
+		activate.Activated:Fire(down,1)
 	end
+	local function release()
+		if self.removed then return end
+		local pad=self.ctx.padState[n]
+		if not pad or pad.buttons[kc.Name]~=down then return end
+		pad.buttons[kc.Name]=nil
+		if trigger then pad.triggers[kc.Name]=0 end
+		dispatch(self,kind,kc,E.UserInputState.End,sink,{skipActions=sink,obj=down,position=V.zero})
+	end
+	if hold and hold>0 then self.scheduler:delay(hold,release) else release() end
+	return down
+end
+
+local DEVICE_PRESETS={
+	desktop={viewport={1280,720},mode="desktop",insets={36,0,0,0},console=false},
+	phone_se={viewport={667,375},mode="touch",insets={36,0,0,0},console=false},
+	phone_notch={viewport={844,390},mode="touch",insets={36,21,44,44},console=false},
+	tablet={viewport={1024,768},mode="touch",insets={36,0,0,0},console=false},
+	xbox_720={viewport={1280,720},mode="gamepad",controller="xbox",insets={0,0,0,0},console=true},
+	ps5_720={viewport={1280,720},mode="gamepad",controller="ps5",insets={0,0,0,0},console=true},
+	ps5_1080={viewport={1920,1080},mode="gamepad",controller="ps5",insets={0,0,0,0},console=true},
+	switch_720={viewport={1280,720},mode="gamepad",controller="switch",insets={0,0,0,0},console=true},
+}
+World.DEVICE_PRESETS=DEVICE_PRESETS
+function Client:setSafeInsets(top,bottom,left,right)
+	local t,b,l,rr=math.max(0,tonumber(top) or 0),math.max(0,tonumber(bottom) or 0),math.max(0,tonumber(left) or 0),math.max(0,tonumber(right) or 0)
+	self.ctx.safeInsets={t,b,l,rr}
+	self:_relayout(function()
+		local inset=V2.new(0,t)
+		self.ctx.guiInset,self.guiInset=inset,inset
+		self.layout.safeInsets={top=t,bottom=b,left=l,right=rr}
+	end)
+	return self.ctx.safeInsets
+end
+function Client:setDevicePreset(name)
+	name=string.lower(tostring(name))
+	local preset=DEVICE_PRESETS[name]
+	if not preset then
+		local names={}
+		for key in DEVICE_PRESETS do table.insert(names,key) end
+		table.sort(names)
+		error("Unknown device preset: "..name.." (expected "..table.concat(names,"|")..")",2)
+	end
+	if preset.controller then self:setControllerProfile(preset.controller) end
+	self:setConsole(preset.console)
+	self:setInputMode(preset.mode)
+	self:setSafeInsets(table.unpack(preset.insets))
+	self:setViewport(V2.new(preset.viewport[1],preset.viewport[2]))
+	self.devicePreset=name
+	return name
+end
+local function copyPadState(pads)
+	local copy={}
+	for n,pad in pads do
+		copy[n]={sticks=table.clone(pad.sticks),triggers=table.clone(pad.triggers),buttons=table.clone(pad.buttons)}
+	end
+	return copy
+end
+function Client:getDeviceState()
+	local ctx=self.ctx
+	return {viewport=self.viewport,mode=ctx.inputMode,controllerProfile=ctx.controllerProfile,isConsole=ctx.isConsole,
+		tenFoot=self.services.GuiService:IsTenFootInterface(),safeInsets=table.clone(ctx.safeInsets),devicePreset=rawget(self,"devicePreset"),
+		connectedPads=Services.connectedPads(ctx),touchMoveVector=ctx.touchMoveVector,lastInputType=ctx.lastInputType,
+		padState=copyPadState(ctx.padState),keys=table.clone(ctx.keys),
+		touchControlsEnabled=self.services.GuiService.TouchControlsEnabled==true}
+end
+function Client:restoreDeviceState(state)
+	local ctx=self.ctx
+	-- Audit teardown is not a hardware event. Bypass input dispatch and hotplug callbacks.
+	local mode=state.mode or "desktop"
+	local profile=state.controllerProfile or "xbox"
+	ctx.inputMode,self.inputMode=mode,mode
+	ctx.controllerProfile,self.controllerProfile=profile,profile
+	ctx.isConsole=state.isConsole
+	ctx.keys=table.clone(state.keys or {})
+	ctx.connectedPads,ctx.padState={},copyPadState(state.padState or {})
+	for _,n in state.connectedPads or {} do
+		ctx.connectedPads[n]=true
+		Services.padState(ctx,n)
+	end
+	for n in ctx.hapticMotors do
+		if not ctx.connectedPads[n] then ctx.hapticMotors[n]=nil end
+	end
+	local input=self.services.UserInputService
+	input:_rawSet("GamepadEnabled",next(ctx.connectedPads)~=nil,true)
+	input:_rawSet("TouchEnabled",mode=="touch",true)
+	input:_rawSet("KeyboardEnabled",mode=="desktop",true)
+	input:_rawSet("MouseEnabled",mode=="desktop",true)
+	input:_rawSet("PreferredInput",if mode=="gamepad" then E.PreferredInput.Gamepad
+		elseif mode=="touch" then E.PreferredInput.Touch else E.PreferredInput.KeyboardAndMouse,true)
+	ctx.lastInputType=state.lastInputType or ctx.lastInputType
+	ctx.touchMoveVector=state.touchMoveVector or V.zero
+	self.services.GuiService:_rawSet("TouchControlsEnabled",state.touchControlsEnabled==true,true)
+	local tg=if mode=="touch" then ensureTouchGui(self) else rawget(self,"touchGui")
+	if tg and not tg.__destroyed then tg:_rawSet("Enabled",state.touchControlsEnabled==true,true) end
+	self.devicePreset=state.devicePreset
+	self:setSafeInsets(table.unpack(state.safeInsets or {36,0,0,0}))
+	if state.viewport and state.viewport~=self.viewport then self:setViewport(state.viewport) end
+end
+function Client:getHaptics()
+	local motors={}
+	for n,list in self.ctx.hapticMotors do motors["Gamepad"..n]=table.clone(list) end
+	return {log=table.clone(self.ctx.hapticLog),motors=motors}
 end
 function Client:clickGui(key)
 	local obj=lookup(self.playerGui,key,"GuiObject")
@@ -978,12 +1501,11 @@ local function measureLayoutListeners(root,previous,changed)
 	end
 end
 
-function Client:setViewport(viewport)
-	local size=D.fromRoblox(viewport)
+-- Apply a layout-affecting change, then fire Absolute* property listeners whose values moved.
+function Client:_relayout(apply)
 	local previous={}
 	measureLayoutListeners(self.playerGui,previous)
-	self.ctx.viewport,self.viewport=size,size
-	self.workspace.CurrentCamera.ViewportSize=size
+	apply()
 	self.layout:invalidate()
 	for _=1,3 do
 		local changed={}
@@ -995,6 +1517,13 @@ function Client:setViewport(viewport)
 		self.scheduler:flushDeferred()
 		self.layout:invalidate()
 	end
+end
+function Client:setViewport(viewport)
+	local size=D.fromRoblox(viewport)
+	self:_relayout(function()
+		self.ctx.viewport,self.viewport=size,size
+		self.workspace.CurrentCamera.ViewportSize=size
+	end)
 end
 function World:setViewport(width,height)
 	local size=if D.typeof(width)=="Vector2" then D.fromRoblox(width) else V2.new(width,height)
@@ -1050,14 +1579,38 @@ function World:markBootComplete()
 	self:beginMeasuredWindow()
 end
 function World:beginMeasuredWindow()
-	self.profiler.measured={stepSamplesMs={},maxFrameGetDescendants=0}
+	local p=self.profiler
+	p.measured={stepSamplesMs={},maxFrameGetDescendants=0,maxFrameInstances=0,totalInstancesCreated=0,
+		instancesByClass={},betweenFrameInstances=0,peakResidentHighlights=0,peakEnabledHighlights=0,
+		peakHighlightsPerView=0,bulkMoveCalls=0,bulkMoveParts=0,peakParticles=0}
+	self.measureMark={created=p.instancesCreated,calls=p.getDescendants,start=p.instancesCreated,
+		classes=table.clone(p.instancesByClass or {}),moves=p.bulkMoveCalls or 0,parts=p.bulkMoveParts or 0}
 	self.measuring=true
+	samplePeaks(self)
+	return p.measured
+end
+local function updateMeasured(world)
+	if not world.measuring then return end
+	local p,w,mark=world.profiler,world.profiler.measured,world.measureMark
+	w.totalInstancesCreated=p.instancesCreated-mark.start
+	for class,count in p.instancesByClass or {} do
+		local delta=count-(mark.classes[class] or 0)
+		if delta>0 then w.instancesByClass[class]=delta end
+	end
+	w.bulkMoveCalls=(p.bulkMoveCalls or 0)-mark.moves
+	w.bulkMoveParts=(p.bulkMoveParts or 0)-mark.parts
+	samplePeaks(world)
 end
 function World:endMeasuredWindow()
-	self.measuring=false
+	if self.measuring then
+		sampleBetweenSteps(self)
+		updateMeasured(self)
+		self.measuring=false
+	end
 	return summarize(self.profiler.measured)
 end
 function World:getProfile()
+	updateMeasured(self)
 	summarize(self.profiler)
 	summarize(self.profiler.measured)
 	self.profiler.endConnections=connections(self)
@@ -1077,9 +1630,16 @@ function World:auditUI(index,opts)
 	local c=assert(self:getClient(index),"No client")
 	local vp=D.fromRoblox(opts.viewport) or c.viewport
 	local function audit()
-		local issues=c.layout:audit(c.playerGui,vp,c.guiInset)
+		local auditOpts=nil
+		if opts.deviceRules then
+			local si=c.ctx.safeInsets
+			local guiSvc=c.services.GuiService
+			auditOpts={mode=c.ctx.inputMode,isConsole=guiSvc:IsTenFootInterface(),touchControlsEnabled=guiSvc.TouchControlsEnabled==true,
+				safeInsets={top=si[1],bottom=si[2],left=si[3],right=si[4]}}
+		end
+		local issues=c.layout:audit(c.playerGui,vp,c.guiInset,auditOpts)
 		for _,row in c.layout:buildDrawList(c.playerGui,vp,c.guiInset) do
-			if row.interactive and row.rect[2]+row.rect[4]>vp.Y-(opts.safeMarginBottom or 8) then
+			if row.interactive and not row.internal and row.rect[2]+row.rect[4]>vp.Y-(opts.safeMarginBottom or 8) then
 				table.insert(issues,{severity="warning",kind="safe_margin_bottom",path=row.path,rect=row.rect,message="Control extends into bottom safe margin"})
 			end
 		end
@@ -1095,6 +1655,42 @@ function World:auditUI(index,opts)
 	if not ok then error(issues,0) end
 	if not restored then error(restoreError,0) end
 	return issues
+end
+-- Audit one client as a device preset (or its current device when preset is nil) with the
+-- touch/console rules on, then restore the client's previous device state.
+function World:auditDevice(index,preset,opts)
+	if type(index)=="string" then index,preset,opts=1,index,preset end
+	opts=opts or {}
+	local c=assert(self:getClient(index),"No client")
+	local saved=c:getDeviceState()
+	local ok,issues=pcall(function()
+		if preset then
+			c:setDevicePreset(preset)
+			if opts.stepFrame~=false then self:stepFrames(opts.settleFrames or 1,60) end
+		end
+		self.scheduler:flushDeferred()
+		return self:auditUI(index,{deviceRules=true,safeMarginBottom=opts.safeMarginBottom})
+	end)
+	local state=c:getDeviceState()
+	if preset then
+		local restored,restoreError=pcall(c.restoreDeviceState,c,saved)
+		self.scheduler:flushDeferred()
+		if ok and not restored then error(restoreError,0) end
+	end
+	if not ok then error(issues,0) end
+	return issues,state
+end
+function World:getHapticLog()
+	local out={}
+	for _,client in self.clients do
+		for _,entry in client.ctx.hapticLog do
+			local row=table.clone(entry)
+			row.player=client.Name
+			table.insert(out,row)
+		end
+	end
+	table.sort(out,function(a,b) return a.t<b.t end)
+	return out
 end
 function World:assertNoErrors()
 	if #self.errors>0 then error(self.errors[1].message.."\n"..self.errors[1].trace,2) end

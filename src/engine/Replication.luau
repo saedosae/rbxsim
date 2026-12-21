@@ -4,6 +4,8 @@ local Replication={}
 Replication.__index=Replication
 local roots={"Workspace","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
 
+-- Copy a value across the network boundary. The outer table (an argument pack or a
+-- property value) is copied as is; nested tables follow Roblox wire rules.
 local function transfer(value,map,seen)
 	if typeof(value)=="buffer" then
 		local out=buffer.create(buffer.len(value))
@@ -13,17 +15,38 @@ local function transfer(value,map,seen)
 	if type(value)=="function" or type(value)=="thread" then return nil end
 	if type(value)~="table" then return D.fromRoblox(value) end
 	if rawget(value,"__rbxType")=="Instance" then return map[value] end
-	if getmetatable(value) then
-		local kind = D.typeof(value)
-		if D[kind] == getmetatable(value) and table.isfrozen(value) then return value end
-		return nil
+	local mt=getmetatable(value)
+	if mt then
+		local kind=D.typeof(value)
+		if D[kind]==mt then
+			-- Frozen datatypes (Vector3, CFrame, ...) cross as values; mutable sim objects do not.
+			return if table.isfrozen(value) then value else nil
+		end
+		if type(mt)=="table" and (rawget(mt,"__type")=="RBXScriptSignal" or rawget(mt,"__type")=="RBXScriptConnection") then return nil end
+		-- Any other metatable (class instances, proxies) is stripped: raw fields only.
 	end
+	local nested=seen~=nil
 	seen=seen or {}
 	if seen[value] then return seen[value] end
 	local out={}
 	seen[value]=out
-	for k,v in value do
-		local key=transfer(k,map,seen)
+	if not nested then
+		for k,v in next,value do
+			local key=transfer(k,map,seen)
+			if key~=nil then out[key]=transfer(v,map,seen) end
+		end
+		return out
+	end
+	-- Arrays keep the contiguous run from 1: holes truncate, mixed-in keys are dropped.
+	local count=0
+	while rawget(value,count+1)~=nil do count+=1 end
+	if count>0 then
+		for i=1,count do out[i]=transfer(rawget(value,i),map,seen) end
+		return out
+	end
+	-- Dictionaries: string keys survive, number keys arrive as strings, others drop.
+	for k,v in next,value do
+		local key=if type(k)=="string" then k elseif type(k)=="number" then tostring(k) else nil
 		if key~=nil then out[key]=transfer(v,map,seen) end
 	end
 	return out
@@ -250,6 +273,9 @@ local function route(self,client,remote,toServer,invoke,...)
 		player=client.Name,remote=remote:GetFullName(),args=original})
 	if invoke then
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
+		-- Round trip: one latency there, one back. Only a scheduler thread can yield.
+		local yieldable=self.latency>0 and coroutine.isyieldable() and coroutine.running()~=nil
+		if yieldable then scheduler:wait(self.latency) end
 		local args=transfer(original,map)
 		local results
 		if toServer then
@@ -258,6 +284,7 @@ local function route(self,client,remote,toServer,invoke,...)
 			results=table.pack(assert(target.OnClientInvoke,"OnClientInvoke is not set")(table.unpack(args,1,args.n)))
 		end
 		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
+		if yieldable then scheduler:wait(self.latency) end
 		return table.unpack(out,1,out.n)
 	end
 	local function deliver()
