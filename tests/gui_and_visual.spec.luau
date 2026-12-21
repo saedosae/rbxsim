@@ -966,7 +966,14 @@ return function(t)
 			-- state
 			local res, state = request("GET", url .. "/api/state")
 			t.eq(res.statusCode, 200)
-			t.eq(res.headers["access-control-allow-origin"], "*", "CORS header")
+			t.eq(res.headers["access-control-allow-origin"], nil, "no other site may read responses")
+			local foreign = net.request({
+				url = url .. "/api/eval",
+				method = "POST",
+				headers = { Origin = "http://evil.example" },
+				body = '{"side":"server","code":"return 1"}',
+			})
+			t.eq(foreign.statusCode, 403, "eval from another site")
 			t.eq(state.running, false)
 			t.eq(state.speed, 1)
 			t.eq(state.view, "client:1")
@@ -1470,6 +1477,16 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			local rec = client.layout:getRecord(get(client, "Wrap.Row"), client.playerGui, client.viewport, client.guiInset)
 			t.near(rec.absSize.Y, 170, 0.01, "3 lines of 50 plus 2 gaps of 10")
 		end)
+	end)
+
+	t.test("Server.isTrusted allows only the viewer's own loopback page", function()
+		local ok = Server.isTrusted
+		t.eq(ok({ host = "127.0.0.1:5000" }), true)
+		t.eq(ok({ Host = "localhost:5000", Origin = "http://localhost:5000" }), true)
+		t.eq(ok({ host = "127.0.0.1:5000", origin = "http://evil.com" }), false)
+		t.eq(ok({ host = "127.0.0.1:5000", origin = "null" }), false)
+		t.eq(ok({ host = "127.0.0.1:5000", origin = "http://127.0.0.1:3000" }), false)
+		t.eq(ok({ host = "evil.com:5000" }), false, "DNS rebinding")
 	end)
 
 	t.slow("CLI proto and gate (--analyze --strict-ui --capture-dir) succeed across templates", function()

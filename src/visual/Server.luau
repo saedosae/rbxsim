@@ -20,9 +20,6 @@ local Server = {}
 
 local JSON_HEADERS = {
 	["Content-Type"] = "application/json; charset=utf-8",
-	["Access-Control-Allow-Origin"] = "*",
-	["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS",
-	["Access-Control-Allow-Headers"] = "Content-Type",
 	["Cache-Control"] = "no-store",
 }
 
@@ -50,6 +47,28 @@ local function json(status: number, value: any)
 		status, body = 500, serde.encode("json", { error = "json encode failed: " .. tostring(body) })
 	end
 	return { status = status, headers = JSON_HEADERS, body = body }
+end
+
+-- The API reads game source and runs Luau, so only the viewer's own page may use it. A foreign Origin is another
+-- website calling localhost; a non-loopback Host is that site after DNS rebinding.
+local function isTrusted(headers: any): boolean
+	local host, origin
+	for name, value in headers or {} do
+		local key = string.lower(tostring(name))
+		local text = string.lower(if type(value) == "table" then tostring(value[1]) else tostring(value))
+		if key == "host" then host = text elseif key == "origin" then origin = text end
+	end
+	local name = if host then string.match(host, "^(%[::1%])") or string.match(host, "^([^:]+)") else nil
+	if name and name ~= "127.0.0.1" and name ~= "localhost" and name ~= "[::1]" then
+		return false
+	end
+	return origin == nil or (host ~= nil and origin == "http://" .. host)
+end
+Server.isTrusted = isTrusted
+
+local function finite(value: any, default: number): number
+	local n = tonumber(value)
+	return if n and n == n and math.abs(n) < math.huge then n else default
 end
 
 local function safe(value: any): any
@@ -302,14 +321,14 @@ function Server.start(sim: any, opts: any?)
 			generation += 1
 		elseif action == "step" then
 			if type(body.dt) == "number" then
-				stepSim(body.dt)
+				stepSim(math.clamp(finite(body.dt, 0), 0, 10))
 			else
 				for _ = 1, math.clamp(math.floor(tonumber(body.frames) or 1), 1, 600) do
 					stepSim(1 / state.fps)
 				end
 			end
 		elseif action == "speed" then
-			state.speed = math.clamp(tonumber(body.speed) or 1, 0.05, 20)
+			state.speed = math.clamp(finite(body.speed, 1), 0.05, 20)
 		elseif action == "reset" then
 			local wasRunning = state.running
 			state.running = false
@@ -510,6 +529,9 @@ function Server.start(sim: any, opts: any?)
 
 	local function handle(request: any)
 		local method, path, query = request.method, request.path, request.query or {}
+		if not isTrusted(request.headers) then
+			return json(403, { error = "forbidden: the rbxsim API only accepts requests from its own page on localhost" })
+		end
 		if method == "OPTIONS" then
 			return { status = 204, headers = JSON_HEADERS, body = "" }
 		end
