@@ -283,13 +283,21 @@ local function setParent(self, parent, silent)
 	end
 	-- Scoped invalidation: VFX folders, values and GUI reparenting skip the spatial rebuild,
 	-- and non-GUI trees skip the layout cache flush.
+	local scripts, wantScripts = nil, parent ~= nil and self.__ctx.onScriptParented ~= nil
 	local spatial, gui = false, isGui(self.__className)
 		or (old ~= nil and isGui(old.__className)) or (parent ~= nil and isGui(parent.__className))
 	for _, node in nodes do
 		local class = node.__className
 		if not spatial and isSpatial(class) then spatial = true end
 		if not gui and isGui(class) then gui = true end
-		if spatial and gui then break end
+		if wantScripts then
+			if class == "Script" or class == "LocalScript" then
+				scripts = scripts or {}
+				table.insert(scripts, node)
+			end
+		elseif spatial and gui then
+			break
+		end
 	end
 	if spatial then
 		invalidateParts(old)
@@ -307,6 +315,9 @@ local function setParent(self, parent, silent)
 	for _, node in nodes do fire(node.__signals, "AncestryChanged", self, parent) end
 	changed(self, "Parent", parent, old)
 	mutate(self, "parent", parent, old)
+	if scripts then
+		for _, node in scripts do self.__ctx.onScriptParented(node) end
+	end
 end
 
 function Methods:GetAttribute(key) return self.__attributes[key] end

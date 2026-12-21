@@ -2,7 +2,7 @@ local D = require("../core/Datatypes")
 local Instance=require("../core/Instance")
 local Replication={}
 Replication.__index=Replication
-local roots={"Workspace","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
+local roots={"Workspace","ReplicatedFirst","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
 
 -- Copy a value across the network boundary, mapping Instances to the receiving side.
 local function transfer(value,map)
@@ -23,6 +23,11 @@ local function visible(client,obj)
 		obj=obj.Parent
 	end
 	return false
+end
+
+-- Clients never receive server code; a Script with RunContext.Client is client code.
+local function hiddenSource(key,obj)
+	return key=="Source" and obj.ClassName=="Script" and obj.RunContext~=D.Enum.RunContext.Client
 end
 
 local function pair(client,a,b)
@@ -78,7 +83,7 @@ local function materialize(client,entries)
 		local dest=map[src]
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
 		for k,v in item.props do
-			if type(v)~="function" and not (k=="Source" and src.ClassName=="Script") then
+			if type(v)~="function" and not hiddenSource(k,src) then
 				dest.__props[k]=property(client,src,dest,k,v)
 			end
 		end
@@ -128,7 +133,7 @@ function Replication:join(client)
 end
 
 function Replication:mutate(kind,obj,key,value)
-	if kind=="create" or type(value)=="function" or (key=="Source" and obj.ClassName=="Script") then return end
+	if kind=="create" or type(value)=="function" or hiddenSource(key,obj) then return end
 	for _,client in self.world.clients do
 		local entries
 		if kind=="parent" and visible(client,obj) then

@@ -1612,6 +1612,33 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Fidelity: scripts start at runtime, in ReplicatedFirst and by RunContext; .model.json builds instances", function()
+		withProject({
+			["default.project.json"] = [[{"name":"Scripts","tree":{"$className":"DataModel",
+				"ReplicatedFirst":{"$className":"ReplicatedFirst","$path":"first"},
+				"ReplicatedStorage":{"$className":"ReplicatedStorage","$path":"shared"},
+				"ServerStorage":{"$className":"ServerStorage","$path":"storage"}}}]],
+			["first/Loading.client.luau"] = "_G.loading = true",
+			["shared/Glow.model.json"] = [[{"className":"Folder","children":[{"name":"Lamp","className":"PointLight","properties":{"Brightness":3}}]}]],
+			["shared/Both.server.luau"] = "_G.context = true",
+			["shared/Both.meta.json"] = [[{"properties":{"RunContext":"Client"}}]],
+			["storage/Npc/Brain.server.luau"] = "_G.brain = (_G.brain or 0) + 1",
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 1 })
+			local ok, err = pcall(function()
+				local client = sim:getClient(1)
+				t.eq({ client.globals.loading, client.globals.context, sim.server.globals.context, sim.server.globals.brain }, { true, true, nil, nil })
+				t.eq(client.game.ReplicatedStorage.Glow.Lamp.Brightness, 3)
+				sim:evalServer("for _ = 1, 2 do game.ServerStorage.Npc:Clone().Parent = workspace end")
+				sim:step()
+				t.eq(sim.server.globals.brain, 2)
+				sim:assertNoErrors()
+			end)
+			sim:destroy()
+			if not ok then error(err, 0) end
+		end)
+	end)
+
 	t.test("Fidelity: context actions sink by default and the newest binding wins a priority tie", function()
 		sandbox({ players = 1 }, function(sim)
 			local client = sim:getClient(1)

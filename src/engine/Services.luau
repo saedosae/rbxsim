@@ -6,7 +6,7 @@ local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
-local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
+local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
 local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
 	Return="\n",Tab="\t",Unknown=""}
 -- Gamepad KeyCodes and the platform strings Roblox reports for PlayStation pads.

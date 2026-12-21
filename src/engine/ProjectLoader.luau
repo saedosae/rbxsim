@@ -360,8 +360,21 @@ function Loader.load(projectPath, game, ctx, opts)
 		for suffix,class in {[".server.luau"]="Script",[".client.luau"]="LocalScript",[".server.lua"]="Script",[".client.lua"]="LocalScript"} do
 			if name:sub(-#suffix)==suffix then return name:sub(1,-#suffix-1),class end
 		end
+		local model=name:match("^(.+)%.model%.json$")
+		if model then return model,"JsonModel" end
 		local stem,ext=name:match("^(.+)%.(%w+)$")
 		return stem,({lua="ModuleScript",luau="ModuleScript",txt="StringValue",json="ModuleScript",rbxm="Model",rbxmx="Model"})[ext]
+	end
+	-- Rojo JSON models: {className, name, properties, attributes, tags, children}, either key case.
+	local function jsonModel(parent,name,node,logical,physical)
+		local class=assert(node.className or node.ClassName,"JSON model without className: "..logical)
+		local obj=Instance.new(class,ctx)
+		obj.Name=name or node.name or node.Name or class
+		metadata(obj,{properties=node.properties or node.Properties,attributes=node.attributes or node.Attributes,tags=node.tags or node.Tags})
+		if obj:IsA("LuaSourceContainer") then source(obj,logical.."#"..obj.Name,physical) end
+		for _,child in node.children or node.Children or {} do jsonModel(obj,nil,child,logical,physical) end
+		obj.Parent=parent
+		return obj
 	end
 	local function walk(parent,name,node,logical)
 		local children,physical,class,meta,init
@@ -387,7 +400,9 @@ function Loader.load(projectPath, game, ctx, opts)
 		local info=if meta then json(meta) else {}
 		class=node["$className"] or info.className or class or "Folder"
 		local obj
-		if physical and physical:match("%.rbxmx?$") then
+		if physical and physical:match("%.model%.json$") then
+			obj=jsonModel(parent,name,json(physical),logical,physical)
+		elseif physical and physical:match("%.rbxmx?$") then
 			obj=hydrate(r.deserializeModel(fs.readFile(physical)),parent,logical,physical,if node["$path"] then name else nil)
 			if not obj then return end
 		else

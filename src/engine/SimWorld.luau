@@ -355,6 +355,34 @@ function World:_runScript(vm,obj,code,path)
 	if not fn then record(self,vm,obj,"error",err,err) return end
 	return self.scheduler:spawn(self.scheduler:_thread(fn,{vm=vm,script=obj}))
 end
+-- Where Roblox runs a script: Legacy scripts by class and container, others by RunContext.
+local function runsHere(vm,obj)
+	if obj.__destroyed or not obj:IsDescendantOf(vm.game) then return false end
+	local s=vm.services
+	local context=obj.ClassName=="Script" and obj.RunContext or E.RunContext.Legacy
+	if vm.role=="server" then
+		if obj.ClassName~="Script" or context==E.RunContext.Client then return false end
+		return obj:IsDescendantOf(s.ServerScriptService) or obj:IsDescendantOf(s.Workspace)
+			or (context==E.RunContext.Server and obj:IsDescendantOf(s.ReplicatedStorage))
+	end
+	if context==E.RunContext.Client then
+		return obj:IsDescendantOf(s.Workspace) or obj:IsDescendantOf(s.ReplicatedStorage) or obj:IsDescendantOf(s.ReplicatedFirst)
+			or obj:IsDescendantOf(vm.player)
+	end
+	if obj.ClassName~="LocalScript" then return false end
+	local character=vm.player.Character
+	return obj:IsDescendantOf(s.ReplicatedFirst) or obj:IsDescendantOf(vm.player) or (character~=nil and obj:IsDescendantOf(character))
+end
+-- Scripts cloned or parented in at runtime start on the next deferred pass.
+local function startWhenParented(vm)
+	vm.ctx.onScriptParented=function(obj)
+		if vm.started[obj] or not runsHere(vm,obj) then return end
+		vm.world.scheduler:defer(function()
+			if not vm.removed and not vm.world.destroyed and runsHere(vm,obj) then vm.world:_runScript(vm,obj) end
+		end)
+	end
+end
+
 local function evaluate(vm,code)
 	local fn,err=environment(vm.world,vm,nil).loadstring(code,"eval-"..vm.id)
 	if not fn then record(vm.world,vm,nil,"error",err,err) return nil,err end
@@ -367,10 +395,13 @@ function World:evalServer(code) return evaluate(self.server,code) end
 
 local function startLocal(client)
 	if client.removed or client.world.opts.autoStartScripts==false then return end
-	for _,root in {client.player.PlayerScripts,client.playerGui,client.player.Character} do
+	local s=client.services
+	for _,root in {s.ReplicatedFirst,client.player,client.player.Character or false,s.ReplicatedStorage,s.Workspace} do
 		if root then
 			for _,obj in root:_rawDescendants() do
-				if obj.ClassName=="LocalScript" then client.world:_runScript(client,obj) end
+				if (obj.ClassName=="LocalScript" or obj.ClassName=="Script") and runsHere(client,obj) then
+					client.world:_runScript(client,obj)
+				end
 			end
 		end
 	end
@@ -563,6 +594,7 @@ function World:addPlayer(name,userId)
 	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() updateDefaultCamera(client) startLocal(client) end) end)
 	client.game.Loaded:Fire()
 	startLocal(client)
+	if self.opts.autoStartScripts~=false then startWhenParented(client) end
 	self.scheduler:flushDeferred()
 	return client
 end
@@ -702,10 +734,9 @@ function World.boot(path,opts)
 	self.server.game.Loaded:Fire()
 	if opts.autoStartScripts~=false then
 		for _,obj in self.project.scripts do
-			if obj.ClassName=="Script" and (obj:IsDescendantOf(self.server.services.ServerScriptService) or obj:IsDescendantOf(self.server.workspace)) then
-				self:_runScript(self.server,obj)
-			end
+			if runsHere(self.server,obj) then self:_runScript(self.server,obj) end
 		end
+		startWhenParented(self.server)
 	end
 	self.scheduler:flushDeferred()
 	self:step(0)
