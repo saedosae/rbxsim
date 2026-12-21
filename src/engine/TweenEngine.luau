@@ -11,8 +11,9 @@
 ]]
 
 local D = require("../core/Datatypes")
+local Types = require("../core/Types")
 local roblox = require("@lune/roblox")
-local Enum = roblox.Enum
+local Enum = D.Enum
 local UDim = roblox.UDim
 local UDim2 = roblox.UDim2
 local Color3 = roblox.Color3
@@ -191,8 +192,8 @@ local function lerpValue(a: any, b: any, t: number): any
 			lerpNum(a.Y.Scale, b.Y.Scale, t),
 			math.round(lerpNum(a.Y.Offset, b.Y.Offset, t))
 		)
-	elseif ta == "boolean" then
-		return if t >= 1 then b else a
+	elseif ta == "Rect" then
+		return D.Rect.new(a.Min:Lerp(b.Min, t), a.Max:Lerp(b.Max, t))
 	end
 	return if t >= 1 then b else a
 end
@@ -223,8 +224,12 @@ end
 -- Tween
 ---------------------------------------------------------------------------
 
-local Tween = {}
+local Tween = { __type = "Tween", __sim = true }
 Tween.__index = Tween
+
+function Tween:IsA(className: string): boolean
+	return className == "Tween" or className == "TweenBase" or className == "Instance"
+end
 
 local function readInfo(info: any)
 	local function f(k, d)
@@ -273,10 +278,8 @@ function Tween:Play()
 	end
 	local info = self._info
 	self:_setState(if info.DelayTime > 0 then Enum.PlaybackState.Delayed else Enum.PlaybackState.Playing)
+	-- Even a zero-length tween completes on the next step, so Play() then Completed:Wait() works.
 	engine:_activate(self)
-	if info.DelayTime <= 0 and info.Time <= 0 then
-		self:_advance(0)
-	end
 end
 
 function Tween:Pause()
@@ -402,6 +405,11 @@ function TweenEngine.new(scheduler: any?)
 	return self
 end
 
+local tweenable = {}
+for name in string.gmatch("number boolean CFrame Rect Color3 UDim UDim2 Vector2 Vector2int16 Vector3 EnumItem", "%S+") do
+	tweenable[name] = true
+end
+
 function TweenEngine:create(instance: any, tweenInfo: any, propertyTable: { [string]: any })
 	assert(instance ~= nil, "TweenService:Create - instance is nil")
 	assert(type(propertyTable) == "table", "TweenService:Create - propertyTable must be a table")
@@ -410,6 +418,12 @@ function TweenEngine:create(instance: any, tweenInfo: any, propertyTable: { [str
 		assert(type(k) == "string", "TweenService:Create - property names must be strings")
 		local cur = readProp(instance, k)
 		local tv = D.typeof(v)
+		if D.typeof(instance) == "Instance" and instance.__props[k] == nil and not Types.hasProperty(instance.ClassName, k) then
+			error(`TweenService:Create no property named '{k}' for object '{instance.Name}'`, 3)
+		end
+		if not tweenable[tv] then
+			error(`TweenService:Create property named '{k}' cannot be tweened due to type mismatch (property is a '{D.scriptTypeof(cur)}', but given type is '{D.scriptTypeof(v)}')`, 3)
+		end
 		if cur ~= nil and D.typeof(cur) ~= tv and not (tv == "number" and D.typeof(cur) == "number") then
 			error(`TweenService:Create property {k} type mismatch: {D.typeof(cur)} vs {tv}`)
 		end
@@ -419,7 +433,7 @@ function TweenEngine:create(instance: any, tweenInfo: any, propertyTable: { [str
 		Instance = instance,
 		TweenInfo = tweenInfo,
 		PlaybackState = Enum.PlaybackState.Begin,
-		Completed = Signal.new("TweenCompleted", self._scheduler),
+		Completed = Signal.new("TweenCompleted", self._scheduler, self._deferred),
 		ClassName = "Tween",
 		Name = "Tween",
 		_engine = self,

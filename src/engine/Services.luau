@@ -1,9 +1,10 @@
 local r=require("@lune/roblox")
 local serde=require("@lune/serde")
+local Json=require("../core/Json")
 local Instance=require("../core/Instance")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
-local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,r.Enum
+local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
 local serviceNames="Workspace ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
 local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
@@ -60,6 +61,14 @@ function Services.isGuiSelectable(obj)
 	return true
 end
 
+-- A real Instance, so drag code can use input.Changed. Not charged to the game's instance budget.
+function Services.inputObject(ctx,kind,key,state,position,delta)
+	local obj=Instance.new("InputObject",{scheduler=ctx.scheduler,signalBehavior=ctx.signalBehavior,vmId=ctx.vmId})
+	local props=obj.__props
+	props.UserInputType,props.KeyCode,props.UserInputState,props.Position,props.Delta=kind,key or E.KeyCode.Unknown,state,position,delta
+	return obj
+end
+
 local function create(ctx,class,parent,name)
 	local obj=Instance.new(class,ctx)
 	obj.Name=name or class
@@ -67,12 +76,36 @@ local function create(ctx,class,parent,name)
 	return obj
 end
 local function events(obj,names)
-	for name in names:gmatch("%S+") do obj.__signals[name]=Signal.new(name,obj.__ctx.scheduler) end
+	for name in names:gmatch("%S+") do
+		obj.__signals[name]=Signal.new(name,obj.__ctx.scheduler,obj.__ctx.signalBehavior=="Deferred")
+	end
 end
 local function copy(t)
 	if type(t)~="table" then return t end
 	local out={}
 	for k,v in t do out[k]=copy(v) end
+	return out
+end
+-- What survives JSON, for HttpService and DataStores: arrays win over mixed-in keys, other
+-- keys become strings. reject(value) handles anything JSON cannot hold.
+local function jsonShape(value,reject,open)
+	if type(value)~="table" then
+		if type(value)=="number" or type(value)=="boolean" or value==nil then return value end
+		if type(value)=="string" and utf8.len(value) then return value end
+		return reject(value)
+	end
+	if D.scriptType(value)~="table" then return reject(value) end
+	open=open or {}
+	assert(not open[value],"tables cannot be cyclic")
+	open[value]=true
+	local out={}
+	if rawget(value,1)~=nil or next(value)==nil then
+		Json.array(out)
+		for i,v in ipairs(value) do out[i]=jsonShape(v,reject,open) end
+	else
+		for k,v in next,value do out[tostring(k)]=jsonShape(v,reject,open) end
+	end
+	open[value]=nil
 	return out
 end
 local function regionSize(region)
@@ -83,7 +116,8 @@ local function regionSize(region)
 end
 local function pages(items,size)
 	local first=1
-	size=math.max(1,size or 50)
+	size=size or 50
+	assert(size>=1 and size<=100,"107: PageSize must be between 1 and 100")
 	local page={IsFinished=#items<=size}
 	function page:GetCurrentPage()
 		local out={}
@@ -109,40 +143,92 @@ local function storage(s,world)
 	local function store(kind,name,scope)
 		local id=kind.."/"..name.."/"..(scope or "global")
 		if world.stores[id] then return world.stores[id] end
-		local data,expiry,sortKeys={},{},{}
+		local data,expiry,sortKeys,meta={},{},{},{}
 		local obj={Name=name}
 		world.stores[id]=obj
+		local memory=kind=="SortedMap" or kind=="HashMap"
+		local function keyName(key)
+			if type(key)=="number" then key=tostring(key) end
+			if type(key)~="string" then error("Argument 1 missing or nil: key must be a string",3) end
+			if not memory then
+				if key=="" then error("101: Key name can't be empty.",3) end
+				if #key>50 then error("102: Key name exceeds the 50 character limit.",3) end
+			end
+			return key
+		end
+		local function cannotStore(value)
+			error("104: Cannot store "..D.scriptTypeof(value).." in data store. Data stores can only accept valid UTF-8 characters.",0)
+		end
+		local function storable(value)
+			if memory then return copy(value) end
+			if value==nil then error("Argument 2 missing or nil",0) end
+			if kind=="OrderedDataStore" and (type(value)~="number" or value%1~=0) then
+				error("103: OrderedDataStore only accepts integer values, got "..tostring(value),0)
+			end
+			return jsonShape(value,cannotStore)
+		end
+		local function keyInfo(key)
+			local m=meta[key]
+			if not m then return nil end
+			return {Version=m.version,CreatedTime=m.created,UpdatedTime=m.updated,
+				GetUserIds=function() return table.clone(m.userIds) end,GetMetadata=function() return copy(m.metadata) end}
+		end
 		local function check(key)
 			local problem=fault(world.storeFaults,name)
 			if problem then error(problem,3) end
 			if expiry[key] and expiry[key]<=world.scheduler.now then data[key],expiry[key],sortKeys[key]=nil,nil,nil end
 		end
-		local memory=kind=="SortedMap" or kind=="HashMap"
 		function obj:GetAsync(key)
+			key=keyName(key)
 			check(key)
-			return copy(data[key]),sortKeys[key]
+			if memory then return copy(data[key]),sortKeys[key] end
+			return copy(data[key]),keyInfo(key)
 		end
+		-- Third and fourth arguments: expiration and sort key for memory stores, user IDs for data stores.
 		function obj:SetAsync(key,value,ttl,sortKey)
+			key=keyName(key)
 			check(key)
-			data[key]=copy(value)
+			data[key]=storable(value)
 			if memory then
 				expiry[key]=ttl and world.scheduler.now+ttl
 				sortKeys[key]=sortKey
+				return tostring(world.scheduler.now)
 			end
-			return tostring(world.scheduler.now)
+			world.storeVersion=(world.storeVersion or 0)+1
+			local now=math.floor(world.scheduler:unixNow()*1000)
+			meta[key]={version=string.format("%016X",world.storeVersion),created=if meta[key] then meta[key].created else now,updated=now,
+				userIds=if type(ttl)=="table" then table.clone(ttl) else {},metadata={}}
+			return meta[key].version
 		end
 		function obj:UpdateAsync(key,transform,ttl)
-			local value,sortKey=transform(self:GetAsync(key))
-			if value~=nil then self:SetAsync(key,value,ttl,sortKey) end
-			return value,sortKey
+			key=keyName(key)
+			-- The callback may run again on a conflict, so Roblox forbids yielding in it.
+			local thread=coroutine.create(transform)
+			local result=table.pack(coroutine.resume(thread,self:GetAsync(key)))
+			if not result[1] then error(result[2],0) end
+			if coroutine.status(thread)=="suspended" then
+				world.scheduler:cancel(thread)
+				error("UpdateAsync: Callbacks cannot yield",0)
+			end
+			local value,extra=result[2],result[3]
+			if value==nil then return nil end
+			self:SetAsync(key,value,if memory then ttl else extra,extra)
+			if memory then return value,extra end
+			return self:GetAsync(key)
 		end
 		function obj:IncrementAsync(key,delta)
-			return self:UpdateAsync(key,function(old) return (old or 0)+(delta or 1) end)
+			delta=delta or 1
+			assert(type(delta)=="number" and delta%1==0,"103: IncrementAsync delta must be an integer")
+			return self:UpdateAsync(key,function(old)
+				assert(old==nil or (type(old)=="number" and old%1==0),"103: IncrementAsync needs an integer value")
+				return (old or 0)+delta
+			end)
 		end
 		function obj:RemoveAsync(key)
-			local old=self:GetAsync(key)
-			data[key],expiry[key],sortKeys[key]=nil,nil,nil
-			return old
+			key=keyName(key)
+			local old,info=self:GetAsync(key)
+			data[key],expiry[key],sortKeys[key],meta[key]=nil,nil,nil,nil
+			return old,info
 		end
 		function obj:ListKeysAsync(prefix,size)
 			check("")
@@ -209,9 +295,13 @@ local function storage(s,world)
 	end
 	for _,kind in {"DataStore","OrderedDataStore","SortedMap","HashMap"} do
 		local target=if kind:find("DataStore") then s.DataStoreService else s.MemoryStoreService
-		target["Get"..kind]=function(_,name,scope) return store(kind,name,scope) end
+		target["Get"..kind]=function(self,name,scope)
+			if self.__ctx.vmRole=="client" then error(self.ClassName.." can't be accessed from the client",2) end
+			return store(kind,name,scope)
+		end
 	end
-	function s.DataStoreService:GetGlobalDataStore() return store("DataStore","global") end
+	function s.DataStoreService:GetGlobalDataStore() return self:GetDataStore("global") end
+	function s.DataStoreService:GetRequestBudgetForRequestType() return 60+40*#world.clients end
 	function s.DataStoreService:setDataStoreFault(pattern,msg) world.storeFaults[pattern]=msg end
 	function s.MemoryStoreService:GetQueue(name,invisibility)
 		local key="queue/"..name
@@ -406,7 +496,8 @@ end
 local function platform(s,ctx,w)
 	local http=s.HttpService
 	function http:JSONDecode(str) return serde.decode("json",str) end
-	function http:JSONEncode(obj) return serde.encode("json",obj) end
+	-- NaN encodes as null, which is what values JSON cannot hold turn into.
+	function http:JSONEncode(obj) return Json.encode(jsonShape(obj,function() return 0/0 end)) end
 	function http:GenerateGUID(braces)
 		local id=string.gsub("xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx","[xy]",function(c)
 			return string.format("%x",if c=="y" then w.random:NextInteger(8,11) else w.random:NextInteger(0,15))
@@ -648,7 +739,7 @@ function Services.build(ctx)
 	for _,event in {"Added","Removed"} do
 		cs["GetInstance"..event.."Signal"]=function(_,tag)
 			local map=tagEvents[event]
-			map[tag]=map[tag] or Signal.new(event..tag,ctx.scheduler)
+			map[tag]=map[tag] or Signal.new(event..tag,ctx.scheduler,ctx.signalBehavior=="Deferred")
 			return map[tag]
 		end
 	end
@@ -663,7 +754,11 @@ function Services.build(ctx)
 	ctx.tagEvents=tagEvents
 	function cs:GetTagged(tag)
 		local out={}
-		for _,obj in game:_rawDescendants() do if obj:HasTag(tag) then table.insert(out,obj) end end
+		local tagged=ctx.tagged and ctx.tagged[tag]
+		if not tagged then return out end
+		for obj in tagged do if obj:IsDescendantOf(game) then table.insert(out,obj) end end
+		-- Oldest tag first: stable for a seed, whatever the hash order.
+		table.sort(out,function(a,b) return tagged[a]<tagged[b] end)
 		return out
 	end
 	function s.TweenService:Create(...) return ctx.tweenProvider:create(...) end
@@ -731,8 +826,7 @@ function Services.build(ctx)
 		local st=Services.padState(ctx,n)
 		local out={}
 		local function add(key,pos)
-			table.insert(out,{__rbxType="InputObject",KeyCode=E.KeyCode[key],UserInputType=kind,UserInputState=E.UserInputState.Change,
-				Position=pos,Delta=V.zero})
+			table.insert(out,Services.inputObject(ctx,kind,E.KeyCode[key],E.UserInputState.Change,pos,V.zero))
 		end
 		for _,stick in {"Thumbstick1","Thumbstick2"} do
 			local v=st.sticks[stick]
@@ -744,8 +838,7 @@ function Services.build(ctx)
 		table.sort(held)
 		for _,name in held do
 			local obj=st.buttons[name]
-			table.insert(out,{__rbxType="InputObject",KeyCode=obj.KeyCode,UserInputType=kind,UserInputState=E.UserInputState.Begin,
-				Position=obj.Position,Delta=V.zero})
+			table.insert(out,Services.inputObject(ctx,kind,obj.KeyCode,E.UserInputState.Begin,obj.Position,V.zero))
 		end
 		return out
 	end
@@ -768,7 +861,8 @@ function Services.build(ctx)
 	function input:GetLastInputType() return ctx.lastInputType or E.UserInputType.MouseMovement end
 	local cas=s.ContextActionService
 	function cas:BindActionAtPriority(name,fn,touch,priority,...)
-		ctx.actions[name]={name=name,fn=fn,createTouchButton=touch,priorityLevel=priority,inputTypes={...}}
+		ctx.actionOrder=(ctx.actionOrder or 0)+1
+		ctx.actions[name]={name=name,order=ctx.actionOrder,fn=fn,createTouchButton=touch,priorityLevel=priority,inputTypes={...}}
 	end
 	function cas:BindAction(name,fn,touch,...) self:BindActionAtPriority(name,fn,touch,2000,...) end
 	function cas:UnbindAction(name) ctx.actions[name]=nil end

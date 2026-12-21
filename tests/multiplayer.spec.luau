@@ -189,6 +189,62 @@ return function(t)
 		end)
 	end)
 
+	t.test("Fidelity: remotes queue until a handler connects; unreliable ones drop; cyclic tables error", function()
+		withGame(nil, { players = 1 }, function(sim)
+			local c1 = sim.clients[1]
+			serverValue(sim, [[
+				local r = Instance.new("RemoteEvent") r.Name = "Late" r.Parent = game.ReplicatedStorage
+				local u = Instance.new("UnreliableRemoteEvent") u.Name = "Loose" u.Parent = game.ReplicatedStorage
+				local f = Instance.new("RemoteFunction") f.Name = "LateFn" f.Parent = game.ReplicatedStorage
+				r:FireAllClients(1) r:FireAllClients(2) u:FireAllClients("lost")
+			]])
+			sim:stepFrames(3)
+			c1:eval([[
+				_G.log = {}
+				game.ReplicatedStorage.Late.OnClientEvent:Connect(function(x) table.insert(_G.log, x) end)
+				game.ReplicatedStorage.Loose.OnClientEvent:Connect(function(x) table.insert(_G.log, x) end)
+				local cycle = {} cycle.self = cycle
+				_G.cycleOk = pcall(function() game.ReplicatedStorage.Late:FireServer(cycle) end)
+				task.spawn(function() _G.answer = game.ReplicatedStorage.LateFn:InvokeServer(20) end)
+			]])
+			sim:stepFrames(3)
+			t.eq(c1.globals.log, { 1, 2 }, "early events arrive in order")
+			t.eq(c1.globals.cycleOk, false)
+			t.eq(c1.globals.answer, nil, "invoke waits for the callback")
+			serverValue(sim, "game.ReplicatedStorage.LateFn.OnServerInvoke = function(_, x) return x + 1 end")
+			sim:stepFrames(3)
+			t.eq(c1.globals.answer, 21)
+			t.eq(#sim:getErrors(), 0)
+		end)
+	end)
+
+	t.test("Fidelity: a reference replicates even when its target arrives later", function()
+		withGame(nil, { players = 1 }, function(sim)
+			serverValue(sim, [[
+				local a, b = Instance.new("Part"), Instance.new("Part")
+				a.Name, b.Name, a.Anchored, b.Anchored = "RefA", "RefB", true, true
+				local weld = Instance.new("WeldConstraint") weld.Part0, weld.Part1 = a, b weld.Parent = a
+				a.Parent = workspace
+				b.Parent = workspace
+			]])
+			sim:step()
+			t.eq(sim.clients[1]:eval("return workspace.RefA.WeldConstraint.Part1 == workspace.RefB"), true)
+		end)
+	end)
+
+	t.test("Fidelity: remotes that answer each other span frames instead of hanging one", function()
+		withGame(nil, { players = 1 }, function(sim)
+			serverValue(sim, [[local r = Instance.new("RemoteEvent") r.Name = "Pong" r.Parent = game.ReplicatedStorage
+				r.OnServerEvent:Connect(function(player, n) _G.n = n r:FireClient(player, n + 1) end)]])
+			sim:step()
+			sim.clients[1]:eval([[local r = game.ReplicatedStorage.Pong
+				r.OnClientEvent:Connect(function(n) r:FireServer(n + 1) end) r:FireServer(1)]])
+			sim:stepFrames(20)
+			t.ok(sim.server.globals.n > 20, "exchange keeps going")
+			t.eq(#sim:getErrors(), 0)
+		end)
+	end)
+
 	t.test("RemoteEvent: FireServer / FireClient / FireAllClients with instance remapping", function()
 		withGame(nil, { players = 2 }, function(sim)
 			local c1, c2 = sim.clients[1], sim.clients[2]

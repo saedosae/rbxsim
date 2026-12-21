@@ -4,56 +4,16 @@ local Replication={}
 Replication.__index=Replication
 local roots={"Workspace","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
 
--- Copy a value across the network boundary. The outer table (an argument pack or a
--- property value) is copied as is; nested tables follow Roblox wire rules.
-local function transfer(value,map,seen)
-	if typeof(value)=="buffer" then
-		local out=buffer.create(buffer.len(value))
-		buffer.copy(out,0,value)
-		return out
-	end
-	if type(value)=="function" or type(value)=="thread" then return nil end
-	if type(value)~="table" then return D.fromRoblox(value) end
-	if rawget(value,"__rbxType")=="Instance" then return map[value] end
-	local mt=getmetatable(value)
-	if mt then
-		local kind=D.typeof(value)
-		if D[kind]==mt then
-			-- Frozen datatypes (Vector3, CFrame, ...) cross as values; mutable sim objects do not.
-			return if table.isfrozen(value) then value else nil
-		end
-		if type(mt)=="table" and (rawget(mt,"__type")=="RBXScriptSignal" or rawget(mt,"__type")=="RBXScriptConnection") then return nil end
-		-- Any other metatable (class instances, proxies) is stripped: raw fields only.
-	end
-	local nested=seen~=nil
-	seen=seen or {}
-	if seen[value] then return seen[value] end
-	local out={}
-	seen[value]=out
-	if not nested then
-		for k,v in next,value do
-			local key=transfer(k,map,seen)
-			if key~=nil then out[key]=transfer(v,map,seen) end
-		end
-		return out
-	end
-	-- Arrays keep the contiguous run from 1: holes truncate, mixed-in keys are dropped.
-	local count=0
-	while rawget(value,count+1)~=nil do count+=1 end
-	if count>0 then
-		for i=1,count do out[i]=transfer(rawget(value,i),map,seen) end
-		return out
-	end
-	-- Dictionaries: string keys survive, number keys arrive as strings, others drop.
-	for k,v in next,value do
-		local key=if type(k)=="string" then k elseif type(k)=="number" then tostring(k) else nil
-		if key~=nil then out[key]=transfer(v,map,seen) end
-	end
-	return out
+-- Copy a value across the network boundary, mapping Instances to the receiving side.
+local function transfer(value,map)
+	local kind=type(value)
+	if kind~="table" and kind~="buffer" and kind~="function" and kind~="thread" then return D.fromRoblox(value) end
+	if kind=="table" and rawget(value,"__rbxType")=="Instance" then return map[value] end
+	return D.wireCopy(value,function(inst) return map[inst] end)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,queue={},head=1,traffic={},latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
+	return setmetatable({world=world,queue={},head=1,traffic={},trafficTotal=0,latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
 local function visible(client,obj)
@@ -68,6 +28,27 @@ end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
+	-- Fill references that replicated before the instance they point at.
+	local waiting=client.pendingRefs and client.pendingRefs[a]
+	if waiting then
+		client.pendingRefs[a]=nil
+		for _,ref in waiting do
+			if not ref.dest.__destroyed and ref.src.__props[ref.key]==a and ref.dest.__props[ref.key]==nil then
+				ref.dest:_rawSet(ref.key,b)
+			end
+		end
+	end
+end
+-- Map a property value. A reference to an instance the client lacks is retried when it arrives.
+local function property(client,src,dest,key,value)
+	local mapped=transfer(value,client.serverToClient)
+	if mapped==nil and type(value)=="table" and rawget(value,"__rbxType")=="Instance" and not value.__destroyed then
+		client.pendingRefs=client.pendingRefs or setmetatable({},{__mode="k"})
+		local waiting=client.pendingRefs[value] or {}
+		client.pendingRefs[value]=waiting
+		table.insert(waiting,{src=src,dest=dest,key=key})
+	end
+	return mapped
 end
 
 -- Capture the tree at send time. Allocate all replicas before resolving cross references.
@@ -98,7 +79,7 @@ local function materialize(client,entries)
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
 		for k,v in item.props do
 			if type(v)~="function" and not (k=="Source" and src.ClassName=="Script") then
-				dest.__props[k]=transfer(v,map)
+				dest.__props[k]=property(client,src,dest,k,v)
 			end
 		end
 		dest.__attributes=item.attrs
@@ -191,7 +172,7 @@ local function apply(change)
 		end
 		dest:Destroy()
 	elseif kind=="prop" then
-		local mapped=transfer(value,map)
+		local mapped=property(client,obj,dest,key,value)
 		if key=="Character" and obj:IsA("Player") then
 			if dest.Character then dest.CharacterRemoving:Fire(dest.Character) end
 			dest[key]=mapped
@@ -200,7 +181,7 @@ local function apply(change)
 			client.ctx.receiving=true
 			dest[key]=mapped
 			client.ctx.receiving=nil
-		else dest[key]=mapped end
+		else dest:_rawSet(key,mapped) end
 	elseif kind=="attr" then dest:SetAttribute(key,transfer(value,map))
 	elseif kind=="tag" then
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
@@ -262,6 +243,21 @@ function Replication:resetGui(player)
 	end
 end
 
+-- Roblox queues an invocation until the callback is assigned.
+local function callback(self,client,target,key,yieldable)
+	local waited=0
+	while not target:_rawGet(key) do
+		assert(yieldable,key.." is not set")
+		if waited==300 then
+			self.world:_warn(client,("%s has waited 5 seconds for %s to be set"):format(target:GetFullName(),key))
+		end
+		waited+=1
+		self.world.scheduler:wait(0)
+		assert(not client.removed and not target.__destroyed,"Remote was destroyed before "..key.." was set")
+	end
+	return target:_rawGet(key)
+end
+
 local function route(self,client,remote,toServer,invoke,...)
 	assert(client and not client.removed,"Player is not connected")
 	local map=if toServer then client.clientToServer else client.serverToClient
@@ -269,19 +265,23 @@ local function route(self,client,remote,toServer,invoke,...)
 	if not toServer and self.latency==0 and #self.queue>0 then self:flush() end
 	local identity=setmetatable({},{__index=function(_,key) return key end})
 	local original=transfer(table.pack(...),identity)
-	table.insert(self.traffic,{id=#self.traffic+1,t=scheduler.now,dir=if toServer then "C->S" else "S->C",
+	-- Bounded: a busy game logs millions of calls in a long soak run.
+	if #self.traffic>=100000 then self.traffic=table.move(self.traffic,50001,#self.traffic,1,{}) end
+	self.trafficTotal+=1
+	table.insert(self.traffic,{id=self.trafficTotal,t=scheduler.now,dir=if toServer then "C->S" else "S->C",
 		player=client.Name,remote=remote:GetFullName(),args=original})
 	if invoke then
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		-- Round trip: one latency there, one back. Only a scheduler thread can yield.
-		local yieldable=self.latency>0 and coroutine.isyieldable() and coroutine.running()~=nil
+		local canWait=scheduler:canYield()
+		local yieldable=self.latency>0 and canWait
 		if yieldable then scheduler:wait(self.latency) end
 		local args=transfer(original,map)
 		local results
 		if toServer then
-			results=table.pack(assert(target.OnServerInvoke,"OnServerInvoke is not set")(client.serverPlayer,table.unpack(args,1,args.n)))
+			results=table.pack(callback(self,client,target,"OnServerInvoke",canWait)(client.serverPlayer,table.unpack(args,1,args.n)))
 		else
-			results=table.pack(assert(target.OnClientInvoke,"OnClientInvoke is not set")(table.unpack(args,1,args.n)))
+			results=table.pack(callback(self,client,target,"OnClientInvoke",canWait)(table.unpack(args,1,args.n)))
 		end
 		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
 		if yieldable then scheduler:wait(self.latency) end
@@ -293,10 +293,14 @@ local function route(self,client,remote,toServer,invoke,...)
 		local target=map[remote]
 		if not target or target.__destroyed then return end
 		local args=transfer(original,map)
-		if toServer then target.OnServerEvent:Fire(client.serverPlayer,table.unpack(args,1,args.n))
-		else target.OnClientEvent:Fire(table.unpack(args,1,args.n)) end
+		-- Reliable events wait for the first handler; unreliable ones are dropped.
+		local signal=if toServer then target.OnServerEvent else target.OnClientEvent
+		local fire=if target.ClassName=="UnreliableRemoteEvent" then signal.Fire else signal.FireQueued
+		if toServer then fire(signal,client.serverPlayer,table.unpack(args,1,args.n))
+		else fire(signal,table.unpack(args,1,args.n)) end
 	end
-	if self.latency>0 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
+	-- Handlers that answer each other cross the network, so a long exchange spans frames.
+	if self.latency>0 or scheduler.depth>=8 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
 end
 
 -- Core Instance supplies the remote as the first argument. Direct engine calls may supply ctx first.

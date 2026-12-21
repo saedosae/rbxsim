@@ -4,6 +4,7 @@ local Instance=require("../core/Instance")
 local Scheduler=require("../core/Scheduler")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
+local Types=require("../core/Types")
 local Physics=require("./Physics")
 local TweenEngine=require("./TweenEngine")
 local GuiLayout=require("./GuiLayout")
@@ -12,7 +13,7 @@ local ParticleEngine=require("./ParticleEngine")
 local SceneAudits=require("./SceneAudits")
 local Loader=require("./ProjectLoader")
 local Replication=require("./Replication")
-local V,V2,E=D.Vector3,D.Vector2,r.Enum
+local V,V2,E=D.Vector3,D.Vector2,D.Enum
 local World,Client={},{}
 local defaultPlayerModule=[[
 local UserInputService = game:GetService("UserInputService")
@@ -82,6 +83,8 @@ local function tagMutation(ctx,kind,obj,key,value)
 	end
 end
 
+function World:_warn(client,message) record(self,client or self.server,nil,"warn",message) end
+
 local samplePeaks
 local function sampleParticlePeak(world)
 	local total=world.server.particles.count
@@ -107,6 +110,7 @@ local function newVM(world,role,id)
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
 		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={}}
 	vm.ctx,vm.physics=ctx,world.physics
+	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end end
 	vm.guiLayout=vm.layout
 	vm.random=D.Random.new(world.opts.seed or 1)
 	vm.math=table.clone(math)
@@ -115,6 +119,12 @@ local function newVM(world,role,id)
 		if low==nil then return vm.random:NextNumber() end
 		if high==nil then return vm.random:NextInteger(1,low) end
 		return vm.random:NextInteger(low,high)
+	end
+	D.onUnknownEnum=function(enum,item)
+		local key="Enum."..enum.."."..tostring(item)
+		if world.unknownEnums[key] then return end
+		world.unknownEnums[key]=true
+		record(world,vm,nil,"warn",key.." is not in the simulator's Roblox API dump: if it is a typo, Roblox raises an error here")
 	end
 	-- Signals share a single clock and timer queue, but callback failures belong to the receiving VM.
 	vm.sources={}
@@ -126,6 +136,7 @@ local function newVM(world,role,id)
 		spawn=function(_,fn,...) return world.scheduler:spawn(callbackThread(fn),...) end,
 		defer=function(_,fn,...) return world.scheduler:defer(callbackThread(fn),...) end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
+	vm.tweens._scheduler,vm.tweens._deferred=ctx.scheduler,ctx.signalBehavior=="Deferred"
 	ctx.onMutate=function(kind,obj,key,value)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
@@ -154,7 +165,7 @@ end
 
 local globals={math=math,string=string,table=table,bit32=bit32,utf8=utf8,buffer=buffer,coroutine=coroutine,
 	pairs=pairs,ipairs=ipairs,next=next,pcall=pcall,xpcall=xpcall,assert=assert,error=error,select=select,
-	tonumber=tonumber,tostring=tostring,type=type,setmetatable=setmetatable,getmetatable=getmetatable,
+	tonumber=tonumber,tostring=tostring,setmetatable=setmetatable,getmetatable=getmetatable,
 	rawget=rawget,rawset=rawset,rawequal=rawequal,rawlen=rawlen,unpack=unpack,newproxy=newproxy,
 	_VERSION=_VERSION,debug={traceback=debug.traceback,info=debug.info},gcinfo=gcinfo}
 local function resolve(world,vm,from,path)
@@ -190,10 +201,12 @@ local function installBreadcrumbWriter(world)
 	function world.scheduler:resumeThread(thread,...)
 		if coroutine.status(thread)~="suspended" then return false end
 		world.writingThreads[thread]=true
+		self.running+=1
 		local ok,value,json=coroutine.resume(thread,...)
 		while ok and value==writeRequest do
 			ok,value,json=coroutine.resume(thread,pcall(writeBreadcrumb,world,json))
 		end
+		self.running-=1
 		world.writingThreads[thread]=nil
 		if not ok then self:_error(value,debug.traceback(thread,tostring(value)),self.contexts[thread]) end
 		return ok
@@ -223,6 +236,9 @@ local function environment(world,vm,obj)
 	env.task=world.scheduler:makeTaskLib({vm=vm,script=obj})
 	env.spawn,env.wait,env.delay=env.task.spawn,env.task.wait,env.task.delay
 	env.Instance={fromExisting=Instance.fromExisting,new=function(class,parent)
+		if type(class)~="string" or not Types.isCreatable(class) then
+			error(string.format('Unable to create an Instance of type "%s"',tostring(class)),2)
+		end
 		local instance=Instance.new(class,vm.ctx)
 		if parent then instance.Parent=parent end
 		return instance
@@ -271,7 +287,9 @@ local function environment(world,vm,obj)
 		local ok,result=pcall(function()
 			local fn,err=environment(world,vm,mod).loadstring(mod.Source,mod.__sourceFile or mod:GetFullName())
 			assert(fn,err)
-			return fn()
+			local values=table.pack(fn())
+			assert(values.n==1,"Module code did not return exactly one value")
+			return values[1]
 		end)
 		vm.loading[mod]=nil
 		if ok then vm.cache[mod]={value=result} end
@@ -382,6 +400,85 @@ function World:_spawn(player)
 	player.CharacterAdded:Fire(char)
 end
 
+-- Roblox respawns a dead player's character after Players.RespawnTime.
+function World:_respawn(char)
+	local players=self.server.services.Players
+	for _,client in self.clients do
+		local player=client.serverPlayer
+		if char and player.Character==char then
+			self.scheduler:delay(players.RespawnTime or 5,function()
+				if not client.removed and player.Character==char and players.CharacterAutoLoads then self:_spawn(player) end
+			end)
+			return
+		end
+	end
+end
+
+-- Walk every humanoid with a MoveTo goal. A client's own character moves on the server, as its
+-- network ownership would replicate.
+local ARRIVE_RADIUS=0.05
+local function stepWalkers(world,vm,dt)
+	local list=vm.ctx.walkers
+	if not list or #list==0 or dt<=0 then return end
+	for _,hum in table.clone(list) do
+		local walk=hum.__walk
+		local model=hum.Parent
+		if not walk or hum.__destroyed or not model or hum.Health<=0 then
+			hum.__walk=nil
+			table.remove(list,table.find(list,hum))
+			continue
+		end
+		if vm.serverPlayer and vm.player and vm.player.Character==model then model=vm.serverPlayer.Character or model end
+		local root=model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+		walk.left-=dt
+		local goal=hum.WalkToPoint
+		local target=hum.WalkToPart
+		if target then goal=if target.__destroyed then nil else target.CFrame:PointToWorldSpace(goal) end
+		local arrived=false
+		local isPlayer=false
+		for _,client in world.clients do
+			if client.serverPlayer.Character==model or (client.player and client.player.Character==model) then isPlayer=true end
+		end
+		-- Simulated player rigs are anchored by the simulator; any other anchored root stays put, as in Roblox.
+		if root and goal and (isPlayer or not root.Anchored) then
+			local offset=(goal-root.Position)*V.new(1,0,1)
+			local reach=hum.WalkSpeed*dt
+			local dir=if offset.Magnitude>1e-6 then offset.Unit else V.zero
+			local params=D.RaycastParams.new()
+			params.FilterDescendantsInstances={model}
+			params.RespectCanCollide=true
+			local ws=model:FindFirstAncestorOfClass("Workspace")
+			local wall=ws and offset.Magnitude>1e-6 and ws:Raycast(root.Position,dir*math.min(offset.Magnitude,reach+root.Size.Z/2),params)
+			if not wall then
+				arrived=offset.Magnitude<=math.max(reach,ARRIVE_RADIUS)
+				local position=root.Position+(if arrived then offset else dir*reach)
+				if root.Anchored and ws then
+					-- An anchored rig has no gravity: keep its feet on whatever is below.
+					local height=if hum.RigType==E.HumanoidRigType.R15 then hum.HipHeight+root.Size.Y/2 else 3+hum.HipHeight
+					local ground=ws:Raycast(position,V.new(0,-height-4,0),params)
+					if ground then position=V.new(position.X,ground.Position.Y+height,position.Z) end
+				end
+				local facing=if offset.Magnitude>0.01 then D.CFrame.lookAt(position,position+dir) else root.CFrame.Rotation+position
+				model:PivotTo(facing*root.CFrame:ToObjectSpace(model:GetPivot()))
+			end
+			hum.MoveDirection=if arrived or wall then V.zero else dir
+		end
+		if arrived or walk.left<=0 then
+			hum.__walk=nil
+			hum.MoveDirection=V.zero
+			table.remove(list,table.find(list,hum))
+			hum.MoveToFinished:Fire(arrived)
+		end
+	end
+end
+local function stepTouches(world,vm,dt)
+	local characters={}
+	for _,player in vm.services.Players:GetPlayers() do
+		if player.Character then characters[player.Character]=true end
+	end
+	world.physics:stepTouches(vm.workspace,dt,characters)
+end
+
 local function subjectPosition(obj)
 	if not obj then return nil end
 	if obj:IsA("BasePart") then return obj.Position end
@@ -444,9 +541,10 @@ function World:addPlayer(name,userId)
 		module.Parent=player.PlayerScripts
 	end
 	cloneChildren(s.StarterPack,player.Backpack)
-	player.LoadCharacter=function() self:_spawn(player) end
-	player.LoadCharacterAsync=player.LoadCharacter
-	player.GetJoinData=function() return {TeleportData=self.teleportData} end
+	local function load() self:_spawn(player) end
+	player:_rawSet("LoadCharacter",load)
+	player:_rawSet("LoadCharacterAsync",load)
+	player:_rawSet("GetJoinData",function() return {TeleportData=self.teleportData} end)
 	player.Parent=s.Players
 	local client=newVM(self,"client","client:"..name)
 	client.Name,client.name,client.serverPlayer=name,name,player
@@ -457,7 +555,7 @@ function World:addPlayer(name,userId)
 	self.scheduler:flushDeferred()
 	-- The joining player receives a complete initial snapshot, even with live latency.
 	self.replication:flushJoin(client)
-	client.player.GetJoinData=player.GetJoinData
+	client.player:_rawSet("GetJoinData",player.GetJoinData)
 	updateDefaultCamera(client)
 	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() updateDefaultCamera(client) startLocal(client) end) end)
 	client.game.Loaded:Fire()
@@ -569,7 +667,7 @@ end
 function World.boot(path,opts)
 	local start=os.clock()
 	opts=opts or {}
-	local self=setmetatable({opts=opts,clients={},nextId=0,logs={},errors={},assetLog={},datastoreLog={},assetFaults={},stores={},storeFaults={},
+	local self=setmetatable({opts=opts,clients={},nextId=0,unknownEnums={},logs={},errors={},assetLog={},datastoreLog={},assetFaults={},stores={},storeFaults={},
 		random=D.Random.new(opts.seed or 1),passes={},badges={},analytics={},teleportData=opts.teleportData,physics=Physics.new(),
 		profiler={bootWallMs=0,stepSamplesMs={},bootStepSamplesMs={},
 			phases={physicsMs=0,schedulerMs=0,replicationMs=0,clientMs=0},instancesCreated=0,getDescendants=0,raycasts=0,assetCalls=0,
@@ -707,10 +805,18 @@ function World:step(dt)
 		client.services.RunService.PreAnimation:Fire(dt)
 		Instance.stepAnimations(client.ctx,dt)
 	end
-	self.physics:step(self.server.workspace,dt)
-	finish("physicsMs")
 	run.PreSimulation:Fire(dt)
 	run.Stepped:Fire(self.scheduler.now,dt)
+	for _,client in self.clients do
+		client.services.RunService.PreSimulation:Fire(dt)
+		client.services.RunService.Stepped:Fire(self.scheduler.now,dt)
+	end
+	finish("schedulerMs")
+	stepWalkers(self,self.server,dt)
+	for _,client in self.clients do stepWalkers(self,client,dt) end
+	self.physics:step(self.server.workspace,dt)
+	stepTouches(self,self.server,dt)
+	finish("physicsMs")
 	self.scheduler:step(dt)
 	run.PostSimulation:Fire(dt)
 	run.Heartbeat:Fire(dt)
@@ -741,6 +847,8 @@ function World:step(dt)
 			return a.priority<b.priority
 		end)
 		for _,entry in callbacks do self.scheduler:spawn(self.scheduler:_thread(entry.fn,{vm=client}),dt) end
+		stepTouches(self,client,dt)
+		cr.PostSimulation:Fire(dt)
 		cr.Heartbeat:Fire(dt)
 		client.tweens:step(dt)
 	end
@@ -825,18 +933,19 @@ local function dispatch(client,kind,key,state,processed,opts)
 		ctx.lastInputType=kind
 		input.LastInputTypeChanged:Fire(kind)
 	end
-	local obj=opts.obj
-	local position=opts.position or (if obj then obj.Position else V.new(ctx.mouse.X,ctx.mouse.Y,0))
-	if obj then
-		obj.UserInputState,obj.Position,obj.Delta=state,position,opts.delta or V.zero
-	else
-		obj={__rbxType="InputObject",UserInputType=kind,KeyCode=key,UserInputState=state,Position=position,Delta=opts.delta or V.zero}
-	end
 	-- Equal native EnumItems may have distinct userdata identities.
 	local index
 	if kind==E.UserInputType.Keyboard or kind==E.UserInputType.Gamepad1 then index=tostring(key)
 	elseif isGamepadType(kind) then index=tostring(kind)..":"..tostring(key)
 	else index=tostring(kind) end
+	-- Releasing a key or button ends the InputObject its press began, so input.Changed listeners hear it.
+	local obj=opts.obj or (if state==E.UserInputState.End then ctx.keys[index] else nil)
+	local position=opts.position or (if opts.obj then obj.Position else V.new(ctx.mouse.X,ctx.mouse.Y,0))
+	if obj then
+		obj.UserInputState,obj.Position,obj.Delta=state,position,opts.delta or V.zero
+	else
+		obj=Services.inputObject(ctx,kind,key,state,position,opts.delta or V.zero)
+	end
 	local event
 	if state==E.UserInputState.Begin then event="InputBegan" ctx.keys[index]=obj
 	elseif state==E.UserInputState.End then event="InputEnded" if ctx.keys[index]==obj or not opts.obj then ctx.keys[index]=nil end
@@ -846,11 +955,16 @@ local function dispatch(client,kind,key,state,processed,opts)
 		for _,binding in ctx.actions do
 			if table.find(binding.inputTypes,key) or table.find(binding.inputTypes,kind) then table.insert(actions,binding) end
 		end
-		table.sort(actions,function(a,b) return a.priorityLevel>b.priorityLevel end)
+		-- Highest priority first, then the most recent binding.
+		table.sort(actions,function(a,b)
+			if a.priorityLevel==b.priorityLevel then return a.order>b.order end
+			return a.priorityLevel>b.priorityLevel
+		end)
 		for _,action in actions do
-			local sink=false
+			-- Only an explicit Pass lets the input through; returning nothing sinks it.
+			local sink=true
 			ctx.scheduler:spawn(ctx.scheduler:_thread(function()
-				sink=action.fn(action.name,state,obj)==E.ContextActionResult.Sink
+				sink=action.fn(action.name,state,obj)~=E.ContextActionResult.Pass
 			end,{vm=client}))
 			if sink then processed=true break end
 		end
@@ -881,8 +995,8 @@ local GAMEPAD_ALIASES={
 	dpadup="DPadUp",dpaddown="DPadDown",dpadleft="DPadLeft",dpadright="DPadRight",
 }
 local function safeKeyEnum(name)
-	local ok,val=pcall(function() return E.KeyCode[name] end)
-	return if ok and val~=nil then val else nil
+	local ok,val=pcall(function() return r.Enum.KeyCode[name] end)
+	return if ok and val~=nil then D.fromRoblox(val) else nil
 end
 local function keyCode(key)
 	if type(key)~="string" then return key end
@@ -1618,7 +1732,7 @@ function World:getProfile()
 end
 function World:getStats()
 	return {time=self.scheduler.now,frame=self.scheduler.frame,players=#self.clients,instances=#self.server.game:_rawDescendants()+1,
-		errors=#self.errors,logs=#self.logs,remoteCalls=#self.replication.traffic,assetCalls=#self.assetLog,connections=connections(self)}
+		errors=#self.errors,logs=#self.logs,remoteCalls=self.replication.trafficTotal,assetCalls=#self.assetLog,connections=connections(self)}
 end
 function World:setCamera(pos,lookAt,fov)
 	self._cameraOverride={pos=D.fromRoblox(pos),lookAt=D.fromRoblox(lookAt),fov=fov}

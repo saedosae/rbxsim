@@ -15,7 +15,7 @@ local D = require("../core/Datatypes")
 local roblox = require("@lune/roblox")
 local Vector3 = D.Vector3
 local CFrame = D.CFrame
-local Enum = roblox.Enum
+local Enum = D.Enum
 
 local INF = math.huge
 local EPS = 1e-9
@@ -474,11 +474,31 @@ function Physics:_near(part, lo, hi)
 	return b.X+pad>=lo.X and a.X-pad<=hi.X and b.Y+pad>=lo.Y and a.Y-pad<=hi.Y and b.Z+pad>=lo.Z and a.Z-pad<=hi.Z
 end
 
+-- _near over a list. Moving parts are not in the grid, so every query walks all of them.
+function Physics:_filterNear(list, lo, hi, visit)
+	local store = self._bounds
+	local lx,ly,lz,hx,hy,hz = lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z
+	local span = 1e-5 * (1 + hx-lx + hy-ly + hz-lz)
+	for _, part in list do
+		local props = part.__props
+		if not props then visit(part) continue end
+		local cf, size = props.CFrame, props.Size
+		if not cf or not size then continue end
+		local bounds = store[part]
+		if not bounds or not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+			bounds = self:_partBounds(part,cf,size)
+		end
+		local pad = span + bounds.pad
+		if bounds.x1+pad >= lx and bounds.x0-pad <= hx and bounds.y1+pad >= ly and bounds.y0-pad <= hy
+			and bounds.z1+pad >= lz and bounds.z0-pad <= hz then visit(part) end
+	end
+end
+
 function Physics:_partBounds(part,cf,size)
 	local bounds = self._bounds[part]
 	if not bounds or bounds.cf ~= cf or bounds.size ~= size then
 		local a,b = obbAabb(cf,size)
-		bounds = {min=a,max=b,cf=cf,size=size}
+		bounds = {min=a,max=b,cf=cf,size=size,x0=a.X,y0=a.Y,z0=a.Z,x1=b.X,y1=b.Y,z1=b.Z,pad=1e-5*(size.X+size.Y+size.Z)}
 		self._bounds[part] = bounds
 	end
 	return bounds
@@ -526,22 +546,20 @@ end
 
 local function candidates(index,lo,hi,anchoredOnly)
 	local found,seen = {},{}
-	local function add(list)
-		for _,p in list do
-			if not seen[p] then
-				seen[p] = true
-				table.insert(found,p)
-			end
+	local function visit(p)
+		if not seen[p] then
+			seen[p] = true
+			table.insert(found,p)
 		end
 	end
 	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
 	if not cells(lo,hi,pad,4096,function(key)
 		local list = index.grid[key]
-		if list then add(list) end
+		if list then for _,p in list do visit(p) end end
 	end) then return index.parts end
-	add(if anchoredOnly then index.anchoredMoving else index.moving)
+	index.owner:_filterNear(if anchoredOnly then index.anchoredMoving else index.moving, lo, hi, visit)
 	-- Restore workspace traversal order before applying MaxParts.
-	table.sort(found,function(a,b) return index.order[a] < index.order[b] end)
+	if #found > 1 then table.sort(found,function(a,b) return index.order[a] < index.order[b] end) end
 	return found
 end
 
@@ -563,17 +581,20 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 	local lo,hi = origin:Min(endpoint),origin:Max(endpoint)
 	local index = self:_index(workspace)
 	local seen = {}
-	local function test(part)
-		if seen[part] then return end
-		seen[part] = true
-		if self:_near(part,lo,hi) and self:_passesFilter(part, raycastParams, true) then
+	local function exact(part)
+		if self:_passesFilter(part, raycastParams, true) then
 			local t, n = self:_rayPart(part, origin, direction)
 			if t and (t < bestT or (t == bestT and index.order[part] < index.order[bestPart])) then
 				bestT, bestPart, bestN = t, part, n
 			end
 		end
 	end
-	for _,p in index.moving do test(p) end
+	local function test(part)
+		if seen[part] then return end
+		seen[part] = true
+		if self:_near(part,lo,hi) then exact(part) end
+	end
+	self:_filterNear(index.moving,lo,hi,exact)
 	local x,y,z = cell(origin.X),cell(origin.Y),cell(origin.Z)
 	local sx,tx,dx = axis(origin.X,direction.X,x)
 	local sy,ty,dy = axis(origin.Y,direction.Y,y)
@@ -736,7 +757,8 @@ local function physicsMembers(ws)
 		local class = d.ClassName
 		local kind = kinds[class]
 		if kind == nil then
-			kind = if isA(d, "BasePart") then "Part"
+			-- Terrain is a BasePart, but its box is the voxel limits, not geometry: no voxels are stored.
+			kind = if class == "Terrain" then false elseif isA(d, "BasePart") then "Part"
 				elseif movers[class] then "Mover"
 				elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
 				elseif class == "WeldConstraint" then class
@@ -1035,7 +1057,7 @@ local function observe(ws)
 		ctx.__physicsObserver = true
 		local previous = ctx.onMutate
 		ctx.onMutate = function(kind,obj,key,...)
-			if kind == "prop" and (spatialKeys[key] or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
+			if kind == "prop" and (spatialKeys[key] or key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity" or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
 				local root = ctx.workspace or ws
 				local index = rawget(root,"__physicsIndex")
 				-- Contexts can be shared by multiple test workspaces.
@@ -1045,7 +1067,13 @@ local function observe(ws)
 					index = root and rawget(root,"__physicsIndex")
 				end
 				if index then
-					if spatialKeys[key] then
+					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
+						-- A velocity set on any part belongs to its whole assembly.
+						local asm = index.partToAsm[obj]
+						if asm and asm.root ~= obj and not index.stepping then
+							asm.root:_rawSet(key, obj.__props[key], true)
+						end
+					elseif spatialKeys[key] then
 						moved(index,obj)
 					elseif index.order[obj] or index.constraints[obj] then
 						rawset(root,"__physicsIndex",nil)
@@ -1127,6 +1155,12 @@ function Physics:_index(ws)
 		rawset(ws,"__physicsIndex",index)
 	end
 	return index
+end
+
+function Physics:getAssembly(workspace: any, part: any)
+	local assembly = self:_index(workspace).partToAsm[part]
+	if assembly then return assembly.root, assembly.parts end
+	return part, { part }
 end
 
 function Physics:getAssemblyRoot(workspace: any, part: any)
@@ -1270,6 +1304,7 @@ function Physics:step(workspace: any, dt: number)
 	if dt <= 0 then return end
 	local index = self:_index(workspace)
 	if not next(index.assemblies) then return end
+	index.stepping = true
 	self:_solveJoints(index)
 	local aligned = {}
 	self:_applyAligns(index.aligns, index.partToAsm, dt, aligned)
@@ -1292,8 +1327,17 @@ function Physics:step(workspace: any, dt: number)
 	end
 	local gravity = get(workspace, "Gravity", DEFAULT_GRAVITY)
 	local dv = Vector3.new(0, -(tonumber(gravity) or DEFAULT_GRAVITY) * dt, 0)
-	for _, asm in index.assemblies do
-		if asm.anchored or aligned[asm] then continue end
+	local floor = get(workspace, "FallenPartsDestroyHeight", -500)
+	local fallen = {}
+	-- index.parts order, not hash order: contact and removal events must replay identically.
+	for _, first in index.parts do
+		local asm = index.partToAsm[first]
+		if not asm or asm.root ~= first or asm.anchored then continue end
+		if first.CFrame.Position.Y < floor then
+			for _, p in asm.parts do table.insert(fallen, p) end
+			continue
+		end
+		if aligned[asm] then continue end
 		local root = asm.root
 		local v = get(root, "AssemblyLinearVelocity", Vector3.zero) + dv
 		local w = get(root, "AssemblyAngularVelocity", Vector3.zero)
@@ -1310,6 +1354,105 @@ function Physics:step(workspace: any, dt: number)
 			set(p, "AssemblyLinearVelocity", v)
 			set(p, "AssemblyAngularVelocity", w)
 		end
+	end
+	index.stepping = nil
+	for _, p in fallen do
+		if p.Destroy then p:Destroy() end
+	end
+end
+
+---------------------------------------------------------------------------
+-- Touched / TouchEnded
+---------------------------------------------------------------------------
+
+local TOUCH_MARGIN = Vector3.one * 0.02
+local SUBSTEP = 1 / 240 -- Roblox physics rate; fast parts are tested at each substep
+
+local function shapesTouch(a, cfA, b)
+	local sizeA, sizeB, cfB = a.__props.Size + TOUCH_MARGIN, b.__props.Size + TOUCH_MARGIN, b.__props.CFrame
+	if enumName(a.__props.Shape) == "Ball" then
+		return obbSphereOverlap(cfB, sizeB, cfA.Position, math.min(sizeA.X, sizeA.Y, sizeA.Z) / 2)
+	elseif enumName(b.__props.Shape) == "Ball" then
+		return obbSphereOverlap(cfA, sizeA, cfB.Position, math.min(sizeB.X, sizeB.Y, sizeB.Z) / 2)
+	end
+	return obbOverlap(cfA, sizeA, cfB, sizeB)
+end
+
+-- Fire contact events for parts with a Touched or TouchEnded listener. As in Roblox at least one
+-- part must be free to move; player characters count, though the simulator anchors their parts.
+function Physics:stepTouches(workspace: any, dt: number, characters: { [any]: boolean })
+	local ctx = workspace.__ctx
+	local listeners = ctx.touchParts
+	if not listeners or #listeners == 0 or dt <= 0 then return end
+	local index = self:_index(workspace)
+	local listening = {}
+	for i = #listeners, 1, -1 do
+		local part = listeners[i]
+		if part.__destroyed then table.remove(listeners, i) elseif index.order[part] then listening[part] = true end
+	end
+	local useGroups = get(workspace, "TouchesUseCollisionGroups", false)
+	local function character(part)
+		local node = part.Parent
+		while node and node ~= workspace do
+			if characters[node] then return node end
+			node = node.Parent
+		end
+		return nil
+	end
+	local contacts, order = {}, {}
+	local function consider(a, cfA, b)
+		if a == b then return end
+		local first, second = a, b
+		if index.order[a] > index.order[b] then first, second = b, a end
+		if contacts[first] and contacts[first][second] then return end
+		if a.__props.CanTouch == false or b.__props.CanTouch == false then return end
+		local asm = index.partToAsm[a]
+		if asm and asm == index.partToAsm[b] then return end
+		local charA, charB = character(a), character(b)
+		if charA and charA == charB then return end
+		if index.anchored[a] and index.anchored[b] and not charA and not charB then return end
+		if useGroups and not self:collisionGroupsAreCollidable(a.__props.CollisionGroup, b.__props.CollisionGroup) then return end
+		if not shapesTouch(a, cfA, b) then return end
+		contacts[first] = contacts[first] or {}
+		contacts[first][second] = true
+		table.insert(order, { first, second })
+	end
+	local function near(part, cf, onlyListeners)
+		local lo, hi = obbAabb(cf, part.__props.Size + TOUCH_MARGIN)
+		for _, other in candidates(index, lo, hi) do
+			if (not onlyListeners or listening[other]) and self:_near(other, lo, hi) then consider(part, cf, other) end
+		end
+	end
+	for _, part in listeners do
+		if listening[part] then near(part, part.__props.CFrame) end
+	end
+	for _, part in index.moving do
+		if index.anchored[part] then continue end
+		local props = part.__props
+		local v = props.AssemblyLinearVelocity
+		if v.Magnitude * SUBSTEP * 2 < math.min(props.Size.X, props.Size.Y, props.Size.Z) and dt <= 1 / 30 then continue end
+		local samples = math.min(32, math.round(dt / SUBSTEP))
+		for i = 1, samples - 1 do near(part, props.CFrame - v * (dt * i / samples), not listening[part]) end
+	end
+	local previous = ctx.touchContacts or {}
+	local old = {}
+	ctx.touchContacts = order
+	for _, pair in previous do
+		old[pair[1]] = old[pair[1]] or {}
+		old[pair[1]][pair[2]] = true
+	end
+	local function notify(pair, event)
+		for i = 1, 2 do
+			local part, other = pair[i], pair[3 - i]
+			local signal = part.__signals[event]
+			if signal and not part.__destroyed and not other.__destroyed then signal:Fire(other) end
+		end
+	end
+	for _, pair in order do
+		if not (old[pair[1]] and old[pair[1]][pair[2]]) then notify(pair, "Touched") end
+	end
+	for _, pair in previous do
+		if not (contacts[pair[1]] and contacts[pair[1]][pair[2]]) then notify(pair, "TouchEnded") end
 	end
 end
 

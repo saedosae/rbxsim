@@ -348,6 +348,20 @@ return function(t)
 		end, "type mismatch")
 	end)
 
+	t.test("Fidelity: a zero-length tween completes on the next step; bad goals error at Create", function()
+		local ctx, ws = makeEnv()
+		local engine = TweenEngine.new(ctx.scheduler)
+		local p = part(ctx, ws, "Zero")
+		local done = 0
+		local tween = engine:create(p, Datatypes.TweenInfo.new(0), { Transparency = 1 })
+		tween:Play()
+		tween.Completed:Connect(function() done += 1 end)
+		engine:step(1 / 60)
+		t.eq({ done, p.Transparency }, { 1, 1 })
+		t.throws(function() engine:create(p, Datatypes.TweenInfo.new(1), { Foo = 1 }) end, "no property named")
+		t.throws(function() engine:create(p, Datatypes.TweenInfo.new(1), { Name = "x" }) end, "cannot be tweened")
+	end)
+
 	t.test("Tween repeat + reverse follows the mirrored curve", function()
 		local engine, p = tweenEnv()
 		local info = Datatypes.TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 1, true)
@@ -1402,6 +1416,215 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end
 		t.eq(result.ok, false, "blocked_spawn is an error")
 		t.eq(result.metrics.spawns, 1)
+	end)
+
+	-----------------------------------------------------------------------
+	-- Fidelity: each case below passed or failed differently in Roblox
+	-----------------------------------------------------------------------
+
+	local function sandbox(opts, fn)
+		opts.seed, opts.epoch = 1, 1700000000
+		local sim, cleanup = bootEmpty(opts)
+		local ok, err = pcall(fn, sim)
+		cleanup()
+		if not ok then error(err, 0) end
+	end
+	-- Runs code in a server (or client) script thread, steps, returns the values it stored with out(...).
+	local function run(sim, code, frames, client)
+		local source = "_G.out = nil local function out(...) _G.out = {...} end " .. code
+		if client then client:eval(source) else sim:evalServer(source) end
+		sim:stepFrames(frames or 3)
+		sim:assertNoErrors()
+		return (if client then client else sim.server).globals.out or {}
+	end
+
+	t.test("Fidelity: engine values work as table keys and are not tables", function()
+		sandbox({ players = 1 }, function(sim)
+			t.eq(run(sim, [[
+				local t = {[Vector3.new(1, 2, 3)] = "v", [Enum.Material.Plastic] = "m"}
+				out(t[Vector3.new(1, 2, 3)], t[Instance.new("Part").Material], type(Vector3.one), type(workspace),
+					type(CFrame.identity), type({}), typeof(setmetatable({}, {__type = "Instance"})), Vector3.new(0.1).X == 0.1)
+			]]), { "v", "m", "vector", "userdata", "userdata", "table", "table", false })
+			local client = sim:getClient(1)
+			run(sim, [[
+				local keys = {[Enum.KeyCode.E] = "E"}
+				game:GetService("UserInputService").InputBegan:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.Keyboard then _G.key = keys[input.KeyCode] end
+					input.Changed:Connect(function() _G.state = input.UserInputState.Name end)
+				end)
+			]], 1, client)
+			client:pressKey("E")
+			sim:step()
+			t.eq({ client.globals.key, client.globals.state }, { "E", "End" })
+		end)
+	end)
+
+	t.test("Fidelity: Touched fires for characters, falling parts and fast projectiles, then TouchEnded", function()
+		sandbox({ players = 1 }, function(sim)
+			local got = run(sim, [[
+				local log = {}
+				local function make(name, pos, size, anchored)
+					local p = Instance.new("Part")
+					p.Name, p.Position, p.Size, p.Anchored, p.CanCollide = name, pos, size, anchored, false
+					p.Parent = workspace
+					return p
+				end
+				local coin = make("Coin", Vector3.new(6, 3, 0), Vector3.one, true)
+				coin.Touched:Once(function(hit)
+					local player = game.Players:GetPlayerFromCharacter(hit.Parent)
+					table.insert(log, "coin:" .. (player and player.Name or "?"))
+				end)
+				coin.TouchEnded:Once(function() table.insert(log, "ended") end)
+				make("Decor", Vector3.new(6, 3, 0), Vector3.one, true).Name = "Decor"
+				local target = make("Target", Vector3.new(0, 200, 50), Vector3.new(1, 9, 9), true)
+				target.Touched:Connect(function(hit) table.insert(log, "target:" .. hit.Name) end)
+				local bullet = make("Bullet", Vector3.new(-50.3, 200, 50), Vector3.one * 0.5, false)
+				bullet.AssemblyLinearVelocity = Vector3.new(300, 0, 0)
+				game.Players:GetPlayers()[1].Character.Humanoid:MoveTo(Vector3.new(12, 0, 0))
+				task.wait(1.5)
+				table.sort(log)
+				out(table.unpack(log))
+			]], 95)
+			t.eq(got, { "coin:Player1", "ended", "target:Bullet" })
+		end)
+	end)
+
+	t.test("Fidelity: Humanoid MoveTo walks, MoveToFinished can be awaited, ForceField blocks damage, death respawns", function()
+		sandbox({ players = 1 }, function(sim)
+			local got = run(sim, [[
+				local player = game.Players:GetPlayers()[1]
+				local char = player.Character
+				local hum = char.Humanoid
+				local start = os.clock()
+				hum:MoveTo(Vector3.new(32, 0, 0))
+				local early = char.HumanoidRootPart.Position.X
+				local reached = hum.MoveToFinished:Wait()
+				local took = os.clock() - start
+				local shield = Instance.new("ForceField", char)
+				hum:TakeDamage(50)
+				local shielded = hum.Health
+				shield:Destroy()
+				hum.Health = 500
+				local clamped = hum.Health
+				hum:TakeDamage(1000)
+				local dead = hum.Health
+				task.wait(5.2)
+				out(early, reached, took > 1.8 and took < 2.3, shielded, clamped, dead, player.Character ~= char, player.Character.Humanoid.Health)
+			]], 460)
+			t.eq(got, { 0, true, true, 100, 100, 0, true, 100 })
+		end)
+	end)
+
+	t.test("Fidelity: property writes are type checked and coerced; classes, attributes and params are validated", function()
+		sandbox({ players = 0 }, function(sim)
+			local got = run(sim, [[
+				local p, label = Instance.new("Part"), Instance.new("TextLabel")
+				local function fails(fn) return not pcall(fn) end
+				label.Text = 5
+				p.Material = "Neon"
+				p.Name = 12
+				local folder = Instance.new("Folder")
+				p.Parent = folder
+				local bad = 0
+				for _, fn in {
+					function() p.Size = 5 end, function() p.Anchored = nil end, function() p.Foo = 1 end,
+					function() Instance.new("Blorp") end, function() Instance.new("BasePart") end,
+					function() p:SetAttribute("a", {}) end, function() p:SetAttribute("a b", 1) end,
+					function() p:GetPropertyChangedSignal("Foo") end, function() folder:FindFirstChild(nil) end,
+					function() RaycastParams.new().FilterDescendantInstances = {} end, function() folder:FireServer() end,
+				} do bad += if fails(fn) then 1 else 0 end
+				local menu = Instance.new("ScreenGui")
+				Instance.new("TextButton", menu).Name = "Play"
+				local dead = Instance.new("Folder")
+				dead:Destroy()
+				out(label.Text, p.Material == Enum.Material.Neon, folder:FindFirstChild(12) == p, bad, typeof(menu.Play),
+					pcall(function() Instance.new("Part").Parent = dead end))
+			]])
+			t.eq(got, { "5", true, true, 11, "Instance", true })
+		end)
+	end)
+
+	t.test("Fidelity: DataStore and JSON reject or reshape what Roblox cannot store", function()
+		sandbox({ players = 1 }, function(sim)
+			local got = run(sim, [[
+				local ds = game:GetService("DataStoreService"):GetDataStore("Fidelity")
+				local ordered = game:GetService("DataStoreService"):GetOrderedDataStore("Fidelity")
+				local http = game:GetService("HttpService")
+				local cycle = {}
+				cycle.self = cycle
+				local bad = 0
+				for _, value in {{p = Vector3.one}, {p = workspace}, {p = Enum.Material.Neon}, function() end, cycle, "\255"} do
+					if not pcall(ds.SetAsync, ds, "k", value) then bad += 1 end
+				end
+				if not pcall(ds.SetAsync, ds, "k", nil) then bad += 1 end
+				if not pcall(ds.SetAsync, ds, string.rep("k", 51), 1) then bad += 1 end
+				if not pcall(ordered.SetAsync, ordered, "k", 1.5) then bad += 1 end
+				if not pcall(ds.UpdateAsync, ds, "k", function() task.wait() return 1 end) then bad += 1 end
+				ds:SetAsync(55, {[101] = true})
+				local value, info = ds:GetAsync("55")
+				out(bad, value["101"], #info:GetUserIds(), http:JSONEncode({}), http:JSONEncode({a = Vector3.one}))
+			]])
+			t.eq(got, { 10, true, 0, "[]", '{"a":null}' })
+			t.eq(run(sim, [[out(pcall(function() game:GetService("DataStoreService"):GetDataStore("x") end))]], 1, sim:getClient(1))[1], false)
+		end)
+	end)
+
+	t.test("Fidelity: frame events reach clients, empty terrain is not solid, fallen parts are destroyed, assemblies share velocity", function()
+		sandbox({ players = 1 }, function(sim)
+			local got = run(sim, [[
+				local n = {}
+				for _, name in {"Stepped", "PreSimulation", "PostSimulation"} do
+					game:GetService("RunService")[name]:Connect(function() n[name] = (n[name] or 0) + 1 end)
+				end
+				task.wait(0.1)
+				out((n.Stepped or 0) > 3, (n.PreSimulation or 0) > 3, (n.PostSimulation or 0) > 3)
+			]], 8, sim:getClient(1))
+			t.eq(got, { true, true, true })
+			got = run(sim, [[
+				local function drop(pos)
+					local p = Instance.new("Part")
+					p.Position = pos
+					p.Parent = workspace
+					return p
+				end
+				local low = drop(Vector3.new(300, -480, 0))
+				local a, b = drop(Vector3.new(0, 900, 300)), drop(Vector3.new(3, 900, 300))
+				local weld = Instance.new("WeldConstraint", a)
+				weld.Part0, weld.Part1 = a, b
+				task.wait()
+				b.AssemblyLinearVelocity = Vector3.new(60, 0, 0)
+				task.wait(0.6)
+				out(workspace:Raycast(Vector3.new(500, 900, 500), Vector3.new(0, -2000, 0)) == nil, low.Parent == nil,
+					a.Position.X > 30, a.AssemblyMass > a.Mass, b.AssemblyRootPart == a, workspace:GetServerTimeNow() > 1.6e9)
+			]], 45)
+			t.eq(got, { true, true, true, true, true, true })
+		end)
+	end)
+
+	t.test("Fidelity: a module must return exactly one value and unknown enum items are reported", function()
+		sandbox({ players = 0 }, function(sim)
+			t.eq(run(sim, [[
+				local m = Instance.new("ModuleScript")
+				m.Source = "local x = 1"
+				out((pcall(require, m)), Enum.KeyCode.Spacebarr == nil)
+			]]), { false, false })
+			t.ok(sim:getWarnings()[1].text:find("Enum.KeyCode.Spacebarr", 1, true))
+		end)
+	end)
+
+	t.test("Fidelity: context actions sink by default and the newest binding wins a priority tie", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			run(sim, [[
+				_G.log = {}
+				local cas = game:GetService("ContextActionService")
+				cas:BindAction("Old", function() table.insert(_G.log, "old") end, false, Enum.KeyCode.F)
+				cas:BindAction("Sink", function() table.insert(_G.log, "sink") end, false, Enum.KeyCode.F)
+				cas:BindAction("Pass", function() table.insert(_G.log, "pass") return Enum.ContextActionResult.Pass end, false, Enum.KeyCode.F)
+			]], 1, client)
+			client:keyDown("F")
+			t.eq(client.globals.log, { "pass", "sink" })
+		end)
 	end)
 
 	t.test("auditVfx enforces maxFrameInstances and the 31 warn / 255 cap Highlight budget", function()
