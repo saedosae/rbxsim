@@ -11,9 +11,9 @@ rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agent
 - Commands: `proto`, `serve`, `gate` (`--overlay`, `--analyze` needs `luau-lsp`, `--baseline`, `--strict`, `--fuzz-remotes`), `inspect` (`--act`), `diff`, `fuzz`, `selftest`.
 - Needs Python 3 with Pillow and numpy; ffmpeg for MP4. Test: `rbxsim selftest` and `lune run tests/run_all.luau`.
 
-## Current state (2026-12-21)
+## Current state (2026-12-22)
 
-- Version 0.9.0, latest commit `f25c74c`. Large uncommitted 0.9.0 work in `src/`, `renderer/`, `viewer/`, `tests/`, `scenarios/`: particles, scene audits (animation/map/VFX), `AnimationTrack`, `simGaps`, device audits.
-- `tests/run_all.luau` is the full suite (about 4 minutes); `RBXSIM_TIER=fast` is the ~10s loop.
-- The global `rbxsim` runs `%USERPROFILE%\.local\rbxsim-stable`; `sync-stable.ps1` promotes this checkout there after tests pass.
-- Stable build traceability: `BUILD.json` records which build the stable copy was promoted from.
+- Version 0.9.0.
+- Every CLI run except `serve`, `proto` and `selftest` goes through a supervisor process in `src/cli.luau`: it enforces `--timeout` and turns a run that ends without a verdict (a silent yield, a native crash) into exit 1.
+- Tests: `lune run tests/run_parallel.luau [N]` is the full suite in N processes (about a minute); `tests/run_all.luau` runs it in one process (several minutes); `RBXSIM_TIER=fast` is the ~10s loop.
+- The global `rbxsim` runs `%USERPROFILE%\.local\rbxsim-stable`; `sync-stable.ps1` promotes a clean checkout there after the suite passes and stamps `BUILD.json`.

@@ -132,9 +132,11 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 
 **Exit codes.** `gate` exits 1 on analyze errors, a failed scenario or `--act` step, runtime errors, new UI issues under `--strict-ui`, new hanging waits under `--strict-waits`, perf breaches under `--strict-perf`, diff regressions under `--diff-overlay`, fuzz crashes under `--fuzz-remotes`, or an `--isolate` crash; performance budgets and hanging `WaitForChild` counts only report without the matching `--strict-*` flag. `inspect` exits 1 when an `--act` step or assertion fails. `diff` exits 1 when the patch introduces errors or UI issues. `fuzz` exits 1 when a remote handler or button crashes. Unknown commands and options exit 2, and `gate --baseline boot` / `--diff-overlay` without `--overlay` exit 2; a missing `--overlay` directory, a missing baseline file, or a bad baseline version exits 1.
 
+`gate` also exits 1 when nothing was really tested: no script ran, a mapped `.luau` file does not compile even if nobody requires it (`syntaxErrors`), an overlay maps no file into the project, a scenario is empty or never resumes, or the run takes longer than `--timeout S` (default 600 seconds of real time, `0` = never). A mistyped number, an extra argument and an option the command does not read exit 2.
+
 ## `--act` DSL
 
-`--act "<token>; <token>; ..."` works on `inspect`, `gate`, `capture`, `diff`, and `fuzz`, and can be repeated. Tokens run in order. Escape a literal semicolon with `\;`, as in `--act "eval:local a=1\; return a"`. A pair of backslashes before a separator leaves one literal backslash and starts the next action.
+`--act "<token>; <token>; ..."` works on `inspect`, `gate`, `capture`, `diff`, and `fuzz`, and can be repeated. Tokens run in order. `eval` and `assert` step the simulation until their code returns, at most 10 simulated seconds. The gate stops right after the last token, so end with `wait:1` to catch a delayed error. Escape a literal semicolon with `\;`, as in `--act "eval:local a=1\; return a"`. A pair of backslashes before a separator leaves one literal backslash and starts the next action.
 
 | Token | Effect |
 |---|---|
@@ -189,7 +191,7 @@ The `rbxsim` on `PATH` runs a copy in `%USERPROFILE%\.local\rbxsim-stable`, so e
 powershell -ExecutionPolicy Bypass -File sync-stable.ps1
 ```
 
-It runs the full suite, mirrors the repo only if it passes, checks the `rbxsim.cmd` shim and reports whether the installed skill matches `SKILL.md`. `-SkipTests` skips the suite.
+It refuses uncommitted changes (`-AllowDirty` overrides), runs the full suite in parallel shards, copies the repo to `rbxsim-stable.new` and swaps it in with two folder renames, so an interrupted or second run never leaves a half-updated copy. The build it replaced stays in `rbxsim-stable.old` for a rollback. Then it checks the `rbxsim.cmd` shim and reports whether the installed skill matches `SKILL.md`. `-SkipTests` skips the suite.
 
 When a game needs a Roblox API that is missing, add it here (`src/core` or `src/engine/Services.luau`), never by patching the game.
 

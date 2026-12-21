@@ -73,7 +73,7 @@ if (-not $SkipTests) {
     $lune = Get-Command lune -ErrorAction SilentlyContinue
     if ($lune) { $lune = $lune.Source } else { $lune = Join-Path $env:USERPROFILE '.local\bin\lune.exe' }
     # A leftover filter or a foreign RBXSIM_ROOT must not decide what gets promoted.
-    $names = 'RBXSIM_ROOT', 'RBXSIM_SPEC', 'RBXSIM_TEST', 'RBXSIM_TIER', 'RBXSIM_SHARD', 'RBXSIM_JOBS'
+    $names = 'RBXSIM_ROOT', 'RBXSIM_SPEC', 'RBXSIM_TEST', 'RBXSIM_TIER', 'RBXSIM_SHARD'
     $saved = @{}
     foreach ($name in $names) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
