@@ -1,6 +1,6 @@
-local Signal = {__type = "RBXScriptSignal"}
+local Signal = {__type = "RBXScriptSignal", __sim = true}
 Signal.__index = Signal
-local Connection = {__type = "RBXScriptConnection"}
+local Connection = {__type = "RBXScriptConnection", __sim = true}
 Connection.__index = Connection
 
 -- deferred = true (or "Deferred") mirrors SignalBehavior.Deferred: listeners run on the
@@ -10,7 +10,7 @@ function Signal.new(name, scheduler, deferred)
 		deferred = (deferred == true or deferred == "Deferred") or nil}, Signal)
 end
 
-function Connection:Disconnect()
+local function detach(self)
 	if not self.Connected then return end
 	self.Connected = false
 	local list = self.signal.connections
@@ -19,10 +19,33 @@ function Connection:Disconnect()
 	self.signal, self.fn = nil, nil
 end
 
+-- An explicit Disconnect also drops handler calls still waiting on the deferred queue.
+-- Once and Destroy detach without dropping them (SignalBehavior.Deferred).
+function Connection:Disconnect()
+	self.dropped = true
+	detach(self)
+end
+
+-- Deliver events queued by FireQueued, in order, once something listens.
+local function deliverPending(self)
+	self.delivering = nil
+	while self.pending and #self.connections > 0 do
+		local args = table.remove(self.pending, 1)
+		if #self.pending == 0 then self.pending = nil end
+		self:Fire(table.unpack(args, 1, args.n))
+	end
+end
+
 function Signal:Connect(fn)
 	assert(type(fn) == "function", "Connect expects a function")
 	local conn = setmetatable({Connected = not self.destroyed, signal = self, fn = fn}, Connection)
-	if conn.Connected then table.insert(self.connections, conn) end
+	if conn.Connected then
+		table.insert(self.connections, conn)
+		if self.pending and not self.delivering then
+			self.delivering = true
+			if self.scheduler then self.scheduler:defer(deliverPending, self) else deliverPending(self) end
+		end
+	end
 	return conn
 end
 
@@ -49,13 +72,25 @@ function Signal:Wait()
 	return coroutine.yield()
 end
 
+-- RemoteEvents hold a limited number of events until the first handler connects.
+local MAX_PENDING = 1024
+function Signal:FireQueued(...)
+	if #self.connections > 0 and not self.pending then return self:Fire(...) end
+	if self.destroyed then return end
+	self.pending = self.pending or {}
+	if #self.pending < MAX_PENDING then table.insert(self.pending, table.pack(...)) end
+end
+
 function Signal:Fire(...)
+	if #self.connections == 0 then return end
 	for _, conn in table.clone(self.connections) do
 		if not conn.Connected then continue end
 		local fn = conn.fn
-		if conn.once then conn:Disconnect() end
+		if conn.once then detach(conn) end
 		if self.scheduler and self.deferred then
 			self.scheduler:defer(fn, ...)
+			local queue = self.scheduler.deferred
+			queue[#queue].conn = conn
 		elseif self.scheduler then
 			self.scheduler:spawn(fn, ...)
 		else
@@ -68,8 +103,8 @@ end
 function Signal:GetConnectionCount() return #self.connections end
 
 function Signal:Destroy()
-	self.destroyed = true
-	for i = #self.connections, 1, -1 do self.connections[i]:Disconnect() end
+	self.destroyed, self.pending = true, nil
+	for i = #self.connections, 1, -1 do detach(self.connections[i]) end
 	if self.waiters then
 		local pending = self.waiters
 		self.waiters = {}

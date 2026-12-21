@@ -1,13 +1,30 @@
 local roblox = require("@lune/roblox")
 local datetime = require("@lune/datetime")
 local D = {}
+-- Roblox stores Vector3 as three 32-bit floats compared by value, so equal vectors are the
+-- same table key. Interning on Luau's native vector gives both; weak values keep it bounded.
+local vectors = setmetatable({}, {__mode="v"})
+local nativeVector = vector.create
 -- Lune's locked userdata metamethods reject a scalar left operand. Keep
 -- vector arithmetic in Luau and cross into native math only at the boundary.
 local function vectorClass(dim)
 	local three = dim == 3
 	local class = {__type = "Vector"..dim}
-	local function new(x, y, z)
-		return table.freeze(setmetatable({X=x or 0, Y=y or 0, Z=if three then z or 0 else nil}, class))
+	local new
+	if three then
+		function new(x, y, z)
+			local key = nativeVector(x or 0, y or 0, z or 0)
+			local hit = vectors[key]
+			if hit then return hit end
+			-- "+ 0" folds -0 into 0: both hash alike, so results must not depend on which came first.
+			hit = table.freeze(setmetatable({X=key.x+0, Y=key.y+0, Z=key.z+0}, class))
+			if key == key then vectors[key] = hit end -- NaN cannot be a key
+			return hit
+		end
+	else
+		function new(x, y)
+			return table.freeze(setmetatable({X=x or 0, Y=y or 0}, class))
+		end
 	end
 	class.new = new
 	class.zero, class.one = new(), new(1,1,1)
@@ -69,11 +86,13 @@ local V, V2 = vectorClass(3), vectorClass(2)
 D.Vector3, D.Vector2 = V, V2
 function V.FromAxis(axis) return V[axis.Name:lower().."Axis"] end
 local normals = {Left=-V.xAxis,Right=V.xAxis,Top=V.yAxis,Bottom=-V.yAxis,Front=-V.zAxis,Back=V.zAxis}
+function V.fromNormalId(id) return normals[id.Name] end
+V.fromAxis = V.FromAxis
 function V.FromNormalId(id) return normals[id.Name] end
 for name,op in {MaxAxis=math.max,MinAxis=math.min} do
 	V[name] = function(a)
 		local value = op(a.X,a.Y,a.Z)
-		local axis = roblox.Enum.Axis
+		local axis = D.Enum.Axis
 		return if a.X==value then axis.X elseif a.Y==value then axis.Y else axis.Z
 	end
 end
@@ -92,6 +111,11 @@ function D.fromRoblox(value)
 	if kind == "Vector2" then return V2.new(value.X,value.Y) end
 	local class = wrappers[kind]
 	if class then return wrapped(class,value) end
+	-- Lune returns a fresh userdata per lookup; one identity makes EnumItems usable as table keys.
+	if kind == "EnumItem" then
+		local enum, name = string.match(tostring(value), "^Enum%.([%w_]+)%.([%w_]+)$")
+		return if enum then D.Enum[enum][name] else value
+	end
 	return value
 end
 function D.toRoblox(value)
@@ -126,7 +150,48 @@ for class,methods in {
 		class[key] = function(a,...) return D.fromRoblox(a.__raw[key](a.__raw,args(...))) end
 	end
 end
-for _,key in {"ToWorldSpace","ToObjectSpace","PointToWorldSpace","PointToObjectSpace","VectorToWorldSpace","VectorToObjectSpace"} do
+-- Hot paths read the matrix once instead of converting a native Vector3 per call.
+local vectorOf = {
+	Position=function(x,y,z) return V.new(x,y,z) end,
+	RightVector=function(_,_,_,a,_,_,d,_,_,g) return V.new(a,d,g) end,
+	UpVector=function(_,_,_,_,b,_,_,e,_,_,h) return V.new(b,e,h) end,
+	LookVector=function(_,_,_,_,_,c,_,_,f,_,_,i) return V.new(-c,-f,-i) end,
+	ZVector=function(_,_,_,_,_,c,_,_,f,_,_,i) return V.new(c,f,i) end,
+}
+vectorOf.p, vectorOf.XVector, vectorOf.YVector = vectorOf.Position, vectorOf.RightVector, vectorOf.UpVector
+function CFrame.__index(self,key)
+	if CFrame[key] then return CFrame[key] end
+	local read = vectorOf[key]
+	local source = self.__raw
+	if read then return read(source:GetComponents()) end
+	return D.fromRoblox(source[aliases[key] or key])
+end
+local transforms = {
+	PointToWorldSpace=function(v,x,y,z,a,b,c,d,e,f,g,h,i)
+		local p,q,r = v.X,v.Y,v.Z
+		return V.new(x+a*p+b*q+c*r, y+d*p+e*q+f*r, z+g*p+h*q+i*r)
+	end,
+	PointToObjectSpace=function(v,x,y,z,a,b,c,d,e,f,g,h,i)
+		local p,q,r = v.X-x,v.Y-y,v.Z-z
+		return V.new(a*p+d*q+g*r, b*p+e*q+h*r, c*p+f*q+i*r)
+	end,
+	VectorToWorldSpace=function(v,_,_,_,a,b,c,d,e,f,g,h,i)
+		local p,q,r = v.X,v.Y,v.Z
+		return V.new(a*p+b*q+c*r, d*p+e*q+f*r, g*p+h*q+i*r)
+	end,
+	VectorToObjectSpace=function(v,_,_,_,a,b,c,d,e,f,g,h,i)
+		local p,q,r = v.X,v.Y,v.Z
+		return V.new(a*p+d*q+g*r, b*p+e*q+h*r, c*p+f*q+i*r)
+	end,
+}
+for key,transform in transforms do
+	CFrame[key] = function(self,first,...)
+		local value = transform(D.fromRoblox(first),self.__raw:GetComponents())
+		if select("#",...) == 0 then return value end
+		return value,CFrame[key](self,...)
+	end
+end
+for _,key in {"ToWorldSpace","ToObjectSpace"} do
 	CFrame[key] = function(a,...)
 		local values = table.pack(...)
 		for i=1,values.n do values[i] = D.fromRoblox(a.__raw[key](a.__raw,raw(values[i]))) end
@@ -136,6 +201,22 @@ end
 for _,key in {"ToEulerAnglesXYZ","ToEulerAnglesYXZ","ToOrientation","GetComponents"} do
 	CFrame[key] = function(a) return a.__raw[key](a.__raw) end
 end
+function CFrame:ToEulerAngles(order)
+	local name = if order then order.Name else "XYZ"
+	if name == "XYZ" then return self:ToEulerAnglesXYZ() end
+	if name == "YXZ" then return self:ToEulerAnglesYXZ() end
+	error("[rbxsim-gap] CFrame:ToEulerAngles supports RotationOrder XYZ and YXZ only, got "..name, 2)
+end
+function CFrame:FuzzyEq(other,eps)
+	eps = eps or 1e-5
+	local a,b = table.pack(self:GetComponents()),table.pack(other:GetComponents())
+	for i=1,12 do if math.abs(a[i]-b[i])>eps then return false end end
+	return true
+end
+function CFrame:AngleBetween(other)
+	local _,angle = self:ToObjectSpace(other):ToAxisAngle()
+	return math.abs(angle)
+end
 CFrame.components = CFrame.GetComponents
 function CFrame:ToAxisAngle()
 	local axis,angle = self.__raw:ToAxisAngle()
@@ -143,10 +224,25 @@ function CFrame:ToAxisAngle()
 end
 function CFrame.__add(a,b) return wrapped(CFrame,a.__raw+raw(b)) end
 function CFrame.__sub(a,b) return wrapped(CFrame,a.__raw-raw(b)) end
-function CFrame.__mul(a,b) return D.fromRoblox(a.__raw*raw(b)) end
+function CFrame.__mul(a,b)
+	b = D.fromRoblox(b)
+	local mt = getmetatable(b)
+	if mt == CFrame then return wrapped(CFrame,a.__raw*b.__raw) end
+	if mt == V then return transforms.PointToWorldSpace(b,a.__raw:GetComponents()) end
+	error("invalid argument #2 (Vector3 expected, got "..typeof(b)..")",2)
+end
 CFrame.identity = wrapped(CFrame,native.identity)
 for _,key in {"Angles","fromOrientation","fromEulerAnglesXYZ","fromEulerAnglesYXZ","fromAxisAngle","fromMatrix"} do
 	CFrame[key] = function(...) return wrapped(CFrame,native[key](args(...))) end
+end
+function CFrame.fromRotationBetweenVectors(from,to)
+	local a,b = D.fromRoblox(from).Unit,D.fromRoblox(to).Unit
+	local axis,cos = a:Cross(b),a:Dot(b)
+	if axis.Magnitude < 1e-6 then
+		if cos > 0 then return CFrame.identity end
+		axis = a:Cross(if math.abs(a.X) < 0.9 then V.xAxis else V.yAxis)
+	end
+	return CFrame.fromAxisAngle(axis.Unit,math.atan2(a:Cross(b).Magnitude,cos))
 end
 function CFrame.fromEulerAngles(x,y,z,order)
 	if not order or order.Name=="XYZ" then return CFrame.Angles(x,y,z) end
@@ -171,6 +267,10 @@ function CFrame.new(...)
 	if select("#",...)==2 and D.typeof((...))=="Vector3" and D.typeof(select(2,...))=="Vector3" then
 		return CFrame.lookAt(...)
 	end
+	local first = ...
+	if select("#",...) == 1 and getmetatable(first) == V then
+		return wrapped(CFrame,native.new(first.X,first.Y,first.Z))
+	end
 	return wrapped(CFrame,native.new(args(...)))
 end
 
@@ -178,25 +278,40 @@ local function lookup(obj, key) return obj[key] end
 local function enumProxy(name)
 	local ok, real = pcall(lookup, roblox.Enum, name)
 	if not ok then real = nil end
-	local extras = {}
+	local extras, unknown = {}, {}
 	local proxy = {}
 	function proxy:GetEnumItems()
-		local items = if real then real:GetEnumItems() else {}
+		local items = {}
+		for _, item in if real then real:GetEnumItems() else {} do table.insert(items, self[item.Name]) end
 		for _, item in extras do table.insert(items, item) end
 		return items
 	end
+	function proxy:FromName(key)
+		for _, item in self:GetEnumItems() do if item.Name == key then return item end end
+		return nil
+	end
+	function proxy:FromValue(key)
+		for _, item in self:GetEnumItems() do if item.Value == key then return item end end
+		return nil
+	end
 	return setmetatable(proxy, {
-		__type = "Enum",
+		__type = "Enum", __sim = true,
 		__tostring = function() return "Enum." .. name end,
 		__index = function(self, key)
 			local found, value = pcall(lookup, real, key)
 			if not found or value == nil then
+				-- Newer than the reflection database, or a typo that errors in Roblox: never cached
+				-- on the proxy, so every VM that touches it can report it.
+				if D.onUnknownEnum then D.onUnknownEnum(name, key) end
+				if unknown[key] then return unknown[key] end
 				local id = 0
 				for i = 1, #key do id = (id * 131 + string.byte(key, i)) % 2147483647 end
 				value = setmetatable({Name = key, Value = id, EnumType = self}, {
-					__type = "EnumItem", __tostring = function() return "Enum." .. name .. "." .. key end,
+					__type = "EnumItem", __sim = true, __tostring = function() return "Enum." .. name .. "." .. key end,
 				})
 				table.insert(extras, value)
+				unknown[key] = value
+				return value
 			end
 			rawset(self, key, value)
 			return value
@@ -207,7 +322,7 @@ end
 -- Enum userdata throws on missing items, so intercept both levels of indexing.
 local Enum = setmetatable({
 	GetEnums = function() return roblox.Enum:GetEnums() end,
-}, {__type = "Enums", __index = function(self, name)
+}, {__type = "Enums", __sim = true, __index = function(self, name)
 	local proxy = enumProxy(name)
 	rawset(self, name, proxy)
 	return proxy
@@ -262,9 +377,15 @@ for _, name in {"RaycastParams", "OverlapParams"} do
 	local class = datatype(name)
 	function class.new()
 		local params = setmetatable({FilterDescendantsInstances = {}, FilterType = Enum.RaycastFilterType.Exclude,
-			RespectCanCollide = false, CollisionGroup = "Default", BruteForceAllSlow = false}, class)
-		if name == "OverlapParams" then params.MaxParts = 0 else params.IgnoreWater = false end
+			RespectCanCollide = false, CollisionGroup = "Default", BruteForceAllSlow = false,
+			MaxParts = if name == "OverlapParams" then 0 else nil, Tolerance = if name == "OverlapParams" then 0 else nil,
+			IgnoreWater = if name == "RaycastParams" then false else nil}, class)
 		return params
+	end
+	-- Every real member is set above, so any other key is a typo that Roblox rejects.
+	function class.__newindex(self, key, value)
+		if type(key) == "string" and key:sub(1, 2) == "__" then rawset(self, key, value) return end
+		error(string.format("%s is not a valid member of %s", tostring(key), name), 2)
 	end
 	function class:AddToFilter(items)
 		if type(items) ~= "table" or rawget(items, "__rbxType") then items = {items} end
@@ -273,24 +394,56 @@ for _, name in {"RaycastParams", "OverlapParams"} do
 end
 
 local Random = datatype("Random")
+-- PCG32, the generator behind Luau's math.random. A plain LCG gave neighbouring seeds
+-- (user IDs, wave numbers) almost the same first roll. 64-bit state is kept as two halves.
+local MUL_HI, MUL_LO = 0x5851F42D, 0x4C957F2D
+local function mul32(a, b)
+	local low = a % 65536 * b
+	local high = a // 65536 * b
+	local sum = high % 65536 * 65536 + low
+	return high // 65536 + sum // 2^32, sum % 2^32
+end
+local function nextUint(self)
+	local hi, lo = self.hi, self.lo
+	local carry, low = mul32(lo, MUL_LO)
+	local _, a = mul32(lo, MUL_HI)
+	local _, b = mul32(hi, MUL_LO)
+	low += 105
+	self.hi = (carry + a + b + low // 2^32) % 2^32
+	self.lo = low % 2^32
+	local xh = bit32.bxor(bit32.rshift(hi, 18), hi)
+	local xl = bit32.bxor(bit32.bor(bit32.rshift(lo, 18), bit32.lshift(hi, 14)), lo)
+	return bit32.rrotate(bit32.bor(bit32.rshift(xl, 27), bit32.lshift(xh, 5)), bit32.rshift(hi, 27))
+end
 function Random.new(seed)
-	return setmetatable({state = math.floor(seed or math.random() * 2^32) % 2^32}, Random)
+	seed = math.floor(seed or math.random() * 2^32)
+	local self = setmetatable({hi = 0, lo = 0}, Random)
+	nextUint(self)
+	local low = self.lo + seed % 2^32
+	self.hi = (self.hi + seed // 2^32 + low // 2^32) % 2^32
+	self.lo = low % 2^32
+	nextUint(self)
+	return self
 end
 function Random:NextNumber(lo, hi)
-	self.state = (1664525 * self.state + 1013904223) % 2^32
+	local low, high = nextUint(self), nextUint(self)
 	lo, hi = lo or 0, hi or 1
-	return lo + (hi - lo) * (self.state / 2^32)
+	-- Rounding to 53 bits must not reach the open upper bound.
+	return lo + (hi - lo) * math.min((high + low / 2^32) / 2^32, 1 - 2^-53)
 end
 function Random:NextInteger(lo, hi)
 	assert(lo <= hi, "empty integer range")
-	return math.floor(self:NextNumber(math.ceil(lo), math.floor(hi) + 1))
+	lo, hi = math.ceil(lo), math.floor(hi)
+	local span = hi - lo + 1
+	if span >= 2^32 then return math.floor(self:NextNumber(lo, hi + 1)) end
+	return lo + (mul32(span, nextUint(self)))
 end
 function Random:NextUnitVector()
 	local z, angle = self:NextNumber(-1, 1), self:NextNumber(0, 2 * math.pi)
 	local r = math.sqrt(1 - z*z)
 	return V.new(r*math.cos(angle), r*math.sin(angle), z)
 end
-function Random:Clone() return Random.new(self.state) end
+function Random:Clone() return setmetatable({hi = self.hi, lo = self.lo}, Random) end
 function Random:Shuffle(items)
 	for i = #items, 2, -1 do
 		local j = self:NextInteger(1, i)
@@ -343,6 +496,76 @@ function D.typeof(value)
 		if tag then return tag end
 	end
 	return typeof(value)
+end
+
+-- What scripts see. A __type field on a game's own metatable means nothing in Roblox, and
+-- engine objects are userdata there, so `type(v) == "table"` must reject them.
+local scriptTypes = {Instance="Instance", InputObject="Instance", AnimationTrack="Instance", Tween="Instance",
+	RBXScriptSignal="RBXScriptSignal", RBXScriptConnection="RBXScriptConnection",
+	Enum="Enum", Enums="Enums", EnumItem="EnumItem"}
+local function engineTag(value)
+	local tag = rawget(value, "__rbxType")
+	if tag then return scriptTypes[tag] or tag end
+	local mt = getmetatable(value)
+	if type(mt) ~= "table" then return nil end
+	tag = rawget(mt, "__type")
+	if tag == nil then return nil end
+	return if D[tag] == mt then tag elseif rawget(mt, "__sim") then scriptTypes[tag] else nil
+end
+function D.scriptTypeof(value)
+	return if type(value) == "table" then engineTag(value) or "table" else typeof(value)
+end
+function D.scriptType(value)
+	local kind = type(value)
+	if kind ~= "table" then return kind end
+	local tag = engineTag(value)
+	return if tag == nil then "table" elseif tag == "Vector3" then "vector" else "userdata"
+end
+
+-- Copy a value the way remotes and bindables do. The outer table (an argument pack or a
+-- property value) is copied as is; nested tables follow the documented argument limitations:
+-- metatables and identity are lost, holes truncate arrays, other keys become strings.
+-- resolve(instance) maps an Instance to the receiving side; keepFunctions is for bindables.
+function D.wireCopy(value, resolve, keepFunctions)
+	local open = {}
+	local function copy(item, nested)
+		local kind = type(item)
+		if kind == "buffer" then
+			local out = buffer.create(buffer.len(item))
+			buffer.copy(out, 0, item)
+			return out
+		end
+		if kind == "function" or kind == "thread" then return if keepFunctions then item else nil end
+		if kind ~= "table" then return D.fromRoblox(item) end
+		if rawget(item, "__rbxType") == "Instance" then return resolve(item) end
+		local mt = getmetatable(item)
+		if mt then
+			local tag = D.typeof(item)
+			-- Frozen datatypes (Vector3, CFrame, ...) cross as values; mutable sim objects do not.
+			if D[tag] == mt then return if keepFunctions or table.isfrozen(item) then item else nil end
+			if type(mt) == "table" and D.scriptType(item) ~= "table" then return if keepFunctions or tag == "EnumItem" then item else nil end
+		end
+		if open[item] then error("tables cannot be cyclic", 0) end
+		open[item] = true
+		local out = {}
+		if not nested then
+			for k, v in next, item do out[k] = copy(v, true) end
+		else
+			local count = 0
+			while rawget(item, count + 1) ~= nil do count += 1 end
+			if count > 0 then
+				for i = 1, count do out[i] = copy(rawget(item, i), true) end
+			else
+				for k, v in next, item do
+					if type(k) == "table" and rawget(k, "__rbxType") == "Instance" then k = "<Instance> (" .. tostring(k) .. ")" end
+					out[tostring(k)] = copy(v, true)
+				end
+			end
+		end
+		open[item] = nil
+		return out
+	end
+	return copy(value, false)
 end
 
 -- Lune's scalar overload ignores the second endpoint. Keep native sequence values.
@@ -431,8 +654,9 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 		end,
 	})
 	env.typeof = function(value)
-		return (customTypes and customTypes[value]) or D.typeof(value)
+		return (customTypes and customTypes[value]) or D.scriptTypeof(value)
 	end
+	env.type = D.scriptType
 	env.time = function() return scheduler:clock() end
 	env.tick = function() return scheduler:unixNow() end
 	env.os = table.clone(os)
@@ -443,6 +667,7 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 			if t ~= nil then return os.time(t) end
 			return math.floor(scheduler:unixNow())
 		end
+		env.os.date = function(format, t) return os.date(format, t or math.floor(scheduler:unixNow())) end
 		local SimDateTime = table.clone(D.DateTime)
 		SimDateTime.now = function()
 			return D.DateTime.fromUnixTimestampMillis(math.floor(scheduler:unixNow() * 1000))

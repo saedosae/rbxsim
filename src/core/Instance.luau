@@ -2,7 +2,7 @@ local D = require("./Datatypes")
 local r = require("@lune/roblox")
 local Types = require("./Types")
 local Signal = require("./Signal")
-local V, CF, E = D.Vector3, D.CFrame, r.Enum
+local V, CF, E = D.Vector3, D.CFrame, D.Enum
 local Instance = {__type="Instance"}
 local Methods = {}
 local nextId = 0
@@ -40,6 +40,12 @@ local function signal(self, dict, key)
 	if not dict[key] then
 		dict[key] = Signal.new(key, self.__ctx.scheduler, self.__ctx.signalBehavior == "Deferred")
 		if self.__destroyed then dict[key]:Destroy() end
+		if dict == self.__signals and (key == "Touched" or key == "TouchEnded") then
+			-- Contact detection only looks at parts someone listens to.
+			local ctx = self.__ctx
+			ctx.touchParts = ctx.touchParts or {}
+			if not table.find(ctx.touchParts, self) then table.insert(ctx.touchParts, self) end
+		end
 	end
 	return dict[key]
 end
@@ -117,12 +123,18 @@ local function ancestor(self, key, test)
 	return nil
 end
 
-local function named(node, key) return node.Name == key end
+local function named(node, key) return node.__props.Name == key end
+-- String parameters accept numbers in Roblox; a missing name is an error, not "no match".
+local function nameArg(name)
+	if type(name) == "string" then return name end
+	if type(name) == "number" then return tostring(name) end
+	error(if name == nil then "Argument 1 missing or nil" else "invalid argument #1 (string expected, got " .. D.scriptTypeof(name) .. ")", 3)
+end
 local function exact(node, key) return node.ClassName == key end
-function Methods:FindFirstChild(name, recursive) return find(self, name, recursive, named) end
+function Methods:FindFirstChild(name, recursive) return find(self, nameArg(name), recursive, named) end
 function Methods:FindFirstChildOfClass(class) return find(self, class, false, exact) end
 function Methods:FindFirstChildWhichIsA(class, recursive) return find(self, class, recursive, Methods.IsA) end
-function Methods:FindFirstAncestor(name) return ancestor(self, name, named) end
+function Methods:FindFirstAncestor(name) return ancestor(self, nameArg(name), named) end
 function Methods:FindFirstAncestorOfClass(class) return ancestor(self, class, exact) end
 function Methods:FindFirstAncestorWhichIsA(class) return ancestor(self, class, Methods.IsA) end
 function Methods:GetActor() return self:FindFirstAncestorOfClass("Actor") end
@@ -145,6 +157,7 @@ function Methods:GetFullName()
 end
 
 function Methods:WaitForChild(name, timeout)
+	name = nameArg(name)
 	local found = self:FindFirstChild(name)
 	if found or (timeout and timeout <= 0) then return found end
 	local scheduler = assert(self.__ctx.scheduler, "WaitForChild requires a scheduler")
@@ -163,7 +176,10 @@ function Methods:WaitForChild(name, timeout)
 	connection = self.ChildAdded:Connect(function(child)
 		if child.Name == name then finish(child) end
 	end)
-	destroying = self.Destroying:Connect(function() finish(nil) end)
+	-- Destroying the parent does not wake the waiter: it times out, or never resumes.
+	destroying = self.Destroying:Connect(function()
+		if not timeout then cleanup() end
+	end)
 	token = scheduler:registerWait({instance=self, parent=self:GetFullName(), name=name, childName=name,
 		startedAt=scheduler:clock(), timeout=timeout, thread=thread, cancel=cleanup, vmId=self.__ctx.vmId})
 	if timeout then timer = scheduler:delay(timeout, finish) end
@@ -225,7 +241,11 @@ local function changed(self, key, value, old)
 	end
 	if key == "Health" and self:IsA("Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
-		if old > 0 and value <= 0 then fire(self.__signals, "Died") end
+		if old > 0 and value <= 0 then
+			fire(self.__signals, "Died")
+			local onDied = self.__ctx.onDied
+			if onDied then onDied(self) end
+		end
 	end
 end
 
@@ -240,7 +260,9 @@ local function setParent(self, parent, silent)
 	local old = self.Parent
 	if old == parent then return end
 	assert(not parent or (type(parent) == "table" and rawget(parent,"__rbxType") == "Instance"), "invalid Parent")
-	assert(not parent or (not self.__destroyed and not parent.__destroyed), "Parent is locked")
+	if parent and self.__destroyed then
+		error(string.format("The Parent property of %s is locked, current parent: NULL, new parent %s", self.Name, parent.Name), 3)
+	end
 	assert(not parent or (self ~= parent and not parent:IsDescendantOf(self)), "cyclic Parent")
 	assert(not self.__parentChanging, "recursive Parent change")
 	local nodes = collect(self, {self})
@@ -281,15 +303,26 @@ local function setParent(self, parent, silent)
 		fire(parent.__signals, "ChildAdded", self)
 		notifyAncestors(parent, "DescendantAdded", nodes)
 	end
-	for _, node in nodes do fire(node.__signals, "AncestryChanged", node, node.Parent) end
+	-- Every descendant hears which instance moved and where to, not its own parent.
+	for _, node in nodes do fire(node.__signals, "AncestryChanged", self, parent) end
 	changed(self, "Parent", parent, old)
 	mutate(self, "parent", parent, old)
 end
 
 function Methods:GetAttribute(key) return self.__attributes[key] end
 function Methods:GetAttributes() return table.clone(self.__attributes) end
+local attributeTypes = {}
+for name in ("nil string boolean number UDim UDim2 BrickColor Color3 Vector2 Vector3 CFrame NumberSequence ColorSequence NumberRange Rect Font EnumItem"):gmatch("%S+") do
+	attributeTypes[name] = true
+end
 function Methods:SetAttribute(key, value)
 	value = D.fromRoblox(value)
+	if type(key) ~= "string" or #key > 100 or not key:find("^[%w_%./%-]+$") or key:find("^RBX") then
+		error(string.format("Attribute name '%s' is invalid", tostring(key)), 2)
+	end
+	if not attributeTypes[D.typeof(value)] then
+		error(D.scriptTypeof(value) .. " is not a supported attribute type", 2)
+	end
 	local old = self.__attributes[key]
 	if old == value then return end
 	self.__attributes[key] = value
@@ -298,7 +331,13 @@ function Methods:SetAttribute(key, value)
 	mutate(self, "attr", key, value, old)
 end
 function Methods:GetAttributeChangedSignal(key) return signal(self, self.__attrSignals, key) end
-function Methods:GetPropertyChangedSignal(key) return signal(self, self.__propSignals, key) end
+function Methods:GetPropertyChangedSignal(key)
+	if not self.__propSignals[key] and key ~= "Parent" and key ~= "ClassName" and self.__props[key] == nil
+		and not Types.hasProperty(self.__className, key) then
+		error(string.format("%s is not a valid property name.", tostring(key)), 2)
+	end
+	return signal(self, self.__propSignals, key)
+end
 function Methods:HasTag(tag) return self.__tags[tag] == true end
 function Methods:GetTags()
 	local out = {}
@@ -309,6 +348,11 @@ end
 local function tagChange(self, tag, add)
 	if self:HasTag(tag) == add then return end
 	self.__tags[tag] = add or nil
+	local ctx = self.__ctx
+	ctx.tagged = ctx.tagged or {}
+	ctx.tagged[tag] = ctx.tagged[tag] or setmetatable({}, {__mode="k"})
+	ctx.tagSeq = (ctx.tagSeq or 0) + 1
+	ctx.tagged[tag][self] = if add then ctx.tagSeq else nil
 	local service = self.__ctx.collectionService
 	if service then
 		local fn = service[if add then "AddTag" else "RemoveTag"]
@@ -392,9 +436,38 @@ function Methods:_rawGet(key)
 	return self.__props[key]
 end
 
+-- Methods whose names are also likely child names ("Play", "Clear", "Move") exist only on the
+-- classes that have them, so menu.Play still finds the button.
+local methodClasses = {
+	Play="Sound VideoFrame", Stop="Sound", Pause="Sound VideoFrame", Resume="Sound", Fire="BindableEvent", Invoke="BindableFunction",
+	FireServer="BaseRemoteEvent", FireClient="BaseRemoteEvent", FireAllClients="BaseRemoteEvent",
+	InvokeServer="RemoteFunction", InvokeClient="RemoteFunction", Emit="ParticleEmitter", Clear="ParticleEmitter",
+	Move="Humanoid Player", MoveTo="Humanoid Model", GetState="Humanoid", ChangeState="Humanoid", TakeDamage="Humanoid",
+}
+local methodCache = {}
+local function methodFor(className, key)
+	local classes = methodClasses[key]
+	if not classes then return Methods[key] end
+	local cache = methodCache[className]
+	if not cache then
+		cache = {}
+		methodCache[className] = cache
+	end
+	local hit = cache[key]
+	if hit == nil then
+		hit = false
+		for base in classes:gmatch("%S+") do
+			if Types.isA(className, base) then hit = Methods[key] break end
+		end
+		cache[key] = hit
+	end
+	return hit
+end
+
 function Instance:__index(key)
 	if type(key) == "string" and key:sub(1,2) == "__" then return nil end
-	if Methods[key] then return Methods[key] end
+	local method = methodFor(self.__className, key)
+	if method then return method end
 	if key == "Parent" or key == "ClassName" then return Methods._rawGet(self, key) end
 	local getter = layoutGetters[key]
 	local layout = self.__ctx.layoutProvider
@@ -406,9 +479,25 @@ function Instance:__index(key)
 	local props = self.__props
 	if key == "ContentText" and props.Text then return props.Text end
 	if key == "WorldPivot" and props.PrimaryPart then return props.PrimaryPart:GetPivot() end
-	if key == "Mass" or key == "AssemblyMass" then return self:GetMass() end
-	if key == "AssemblyRootPart" then return props.AssemblyRootPart or self end
-	if key == "AssemblyCenterOfMass" or key == "CenterOfMass" then return props.Position end
+	if key == "Mass" then return self:GetMass() end
+	if key == "CenterOfMass" then return V.zero end
+	if (key == "AssemblyMass" or key == "AssemblyRootPart" or key == "AssemblyCenterOfMass") and self:IsA("BasePart") then
+		local physics, workspace = self.__ctx.physicsProvider, self.__ctx.workspace
+		local root, list = self, {self}
+		if physics and physics.getAssembly and workspace and self:IsDescendantOf(workspace) then
+			root, list = physics:getAssembly(workspace, self)
+		end
+		if key == "AssemblyRootPart" then return root end
+		local mass, moment = 0, V.zero
+		for _, part in list do
+			if part == root or not part.__props.Massless then
+				local m = part:GetMass()
+				mass += m
+				moment += part.__props.Position * m
+			end
+		end
+		return if key == "AssemblyMass" then mass else moment / mass
+	end
 	if key == "WorldCFrame" or key == "WorldPosition" then
 		local cf = (if self.Parent and self.Parent:IsA("BasePart") then self.Parent.CFrame else CF.identity) * props.CFrame
 		return if key == "WorldCFrame" then cf else cf.Position
@@ -478,6 +567,9 @@ function Methods:_rawSet(key, value, silent)
 	local props = self.__props
 	local old = props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
+	if key == "Health" and type(value) == "number" and self.__className == "Humanoid" then
+		value = math.clamp(value, 0, math.max(0, props.MaxHealth))
+	end
 	if old == value then return end
 	local updates = {}
 	local function sync(k, v)
@@ -525,7 +617,18 @@ end
 
 function Instance:__newindex(key, value)
 	if key:sub(1,2) == "__" then rawset(self,key,value) return end
-	assert(key ~= "ClassName", "ClassName is read-only")
+	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
+	if key ~= "Parent" then
+		value = D.fromRoblox(value)
+		local ok, result = Types.coerce(self.__className, key, value)
+		if ok then
+			value = result
+		elseif result then
+			error(result, 2)
+		elseif self.__props[key] == nil and type(value) ~= "function" then
+			error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.__className, self:GetFullName()), 2)
+		end
+	end
 	Methods._rawSet(self,key,value)
 end
 
@@ -577,9 +680,11 @@ end
 function Methods:MoveTo(pos, part)
 	if self:IsA("Humanoid") then
 		self.WalkToPoint, self.WalkToPart = pos, part
-		local root = self.RootPart or (self.Parent and self.Parent:FindFirstChild("HumanoidRootPart"))
-		if root then root.Position = pos end
-		fire(self.__signals, "MoveToFinished", true)
+		-- The world step walks it there; MoveToFinished fires on arrival or after 8 seconds.
+		local ctx = self.__ctx
+		ctx.walkers = ctx.walkers or {}
+		if not self.__walk then table.insert(ctx.walkers, self) end
+		self.__walk = {left=8}
 	else
 		self:PivotTo(self:GetPivot().Rotation + pos)
 	end
@@ -626,7 +731,8 @@ function Methods:GetTouchingParts()
 end
 
 function Methods:TakeDamage(amount)
-	self.Health = math.clamp(self.Health - amount, 0, self.MaxHealth)
+	if self.Parent and self.Parent:FindFirstChildOfClass("ForceField") then return end
+	self.Health -= amount
 end
 function Methods:Move(dir, relative)
 	local workspace = self.__ctx.workspace
@@ -634,6 +740,7 @@ function Methods:Move(dir, relative)
 		dir = workspace.CurrentCamera.CFrame:VectorToWorldSpace(dir)
 	end
 	self.MoveDirection = dir
+	self.__walk = nil
 	fire(self.__signals, "Running", dir.Magnitude * self.WalkSpeed)
 end
 function Methods:GetState() return self.__state or E.HumanoidStateType.Running end
@@ -647,7 +754,7 @@ end
 -- ctx.animationRegistry[AnimationId]). Playing tracks sit in the ordered array
 -- ctx.activeAnimTracks; Instance.stepAnimations(ctx, dt) (or track:_step(dt)
 -- then track:_applyToRig()) advances them and writes Motor6D.Transform.
-local Track = {__type = "AnimationTrack"}
+local Track = {__type = "AnimationTrack", __sim = true}
 Track.__index = Track
 
 local priorityRank = {Core=-1, Idle=0, Movement=1, Action=2, Action2=3, Action3=4, Action4=5}
@@ -1039,8 +1146,28 @@ function Methods:GetPlayingAnimationTracks()
 	return out
 end
 
-function Methods:Fire(...) self.Event:Fire(...) end
-function Methods:Invoke(...) return assert(self.OnInvoke, "OnInvoke is not set")(...) end
+local function sameInstance(inst) return inst end
+-- Bindables copy tables too: identity and metatables do not survive the call.
+local function bindableCopy(...)
+	for i = 1, select("#", ...) do
+		if type((select(i, ...))) == "table" then
+			local args = D.wireCopy(table.pack(...), sameInstance, true)
+			return table.unpack(args, 1, args.n)
+		end
+	end
+	return ...
+end
+function Methods:Fire(...)
+	if not self.__signals.Event then return end
+	self.__signals.Event:Fire(bindableCopy(...))
+end
+function Methods:Invoke(...)
+	while not self:_rawGet("OnInvoke") do
+		assert(self.__ctx.scheduler and self.__ctx.scheduler:canYield(), "OnInvoke is not set")
+		self.__ctx.scheduler:wait(0)
+	end
+	return bindableCopy(self:_rawGet("OnInvoke")(bindableCopy(...)))
+end
 for _, method in {"FireServer","FireClient","FireAllClients","InvokeServer","InvokeClient"} do
 	local lower = method:sub(1,1):lower() .. method:sub(2)
 	Methods[method] = function(self, ...)
@@ -1116,7 +1243,7 @@ for _, method in {"Raycast","GetPartBoundsInBox","GetPartBoundsInRadius","GetPar
 		return provider[lower](provider, self, ...)
 	end
 end
-function Methods:GetServerTimeNow() return self.__ctx.scheduler:clock() end
+function Methods:GetServerTimeNow() return self.__ctx.scheduler:unixNow() end
 function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	if type(partList) ~= "table" or type(cframeList) ~= "table" then return end
 	local count = math.min(#partList, #cframeList)

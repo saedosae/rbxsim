@@ -295,6 +295,80 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Scheduler
 	-----------------------------------------------------------------------
+	t.test("Fidelity: task.delay(0) crosses a frame, runaway defer is dropped, big batches run, self-cancel errors", function()
+		local errors = {}
+		local s = Scheduler.new({ onError = function(err) table.insert(errors, tostring(err)) end })
+		local task = s:makeTaskLib("test")
+		local loops, ran, chain = 0, 0, 0
+		local function loop() loops += 1 task.delay(0, loop) end
+		loop()
+		s:step(1 / 60)
+		s:step(1 / 60)
+		t.eq(loops, 3, "one iteration per frame")
+		for _ = 1, 12000 do
+			task.delay(0.01, function() ran += 1 end)
+			task.defer(function() ran += 1 end)
+		end
+		s:step(1 / 60)
+		t.eq(ran, 24000)
+		local function defer() chain += 1 task.defer(defer) end
+		defer()
+		s:step(1 / 60)
+		t.ok(chain > 50 and chain < 200 and errors[1]:find("re-entrancy", 1, true) ~= nil)
+		local ok = true
+		task.spawn(function() ok = pcall(task.cancel, coroutine.running()) end)
+		t.eq(ok, false)
+		local order = {}
+		local second
+		task.delay(0.5, function() table.insert(order, 1) task.cancel(second) end)
+		second = task.delay(0.5, function() table.insert(order, 2) end)
+		task.delay(0.5, function() table.insert(order, 3) end)
+		s:step(1)
+		t.eq(order, { 1, 3 }, "cancelling a due timer from an earlier one")
+	end)
+
+	t.test("Fidelity: Disconnect drops pending deferred calls, Once still runs", function()
+		local s = Scheduler.new()
+		local sig = Signal.new("Deferred", s, true)
+		local log = {}
+		local conn = sig:Connect(function() table.insert(log, "dropped") end)
+		sig:Once(function() table.insert(log, "once") end)
+		sig:Fire()
+		conn:Disconnect()
+		s:flushDeferred()
+		t.eq(log, { "once" })
+	end)
+
+	t.test("Fidelity: AncestryChanged reports the instance that moved and bindables copy tables", function()
+		local ctx = { scheduler = Scheduler.new() }
+		local outer, middle, leaf = Instance.new("Folder", ctx), Instance.new("Folder", ctx), Instance.new("Part", ctx)
+		leaf.Parent = middle
+		middle.Parent = outer
+		local child, parent = nil, "unset"
+		leaf.AncestryChanged:Connect(function(c, p) child, parent = c, p end)
+		middle.Parent = nil
+		t.ok(child == middle and parent == nil)
+		local bindable = Instance.new("BindableEvent", ctx)
+		local sent, got = setmetatable({ v = 1 }, { __index = { method = true } }), nil
+		bindable.Event:Connect(function(x) got = x end)
+		bindable:Fire(sent)
+		t.ok(got ~= sent and got.v == 1 and got.method == nil)
+	end)
+
+	t.test("Fidelity: Random matches Luau's PCG32 and neighbouring seeds differ", function()
+		for _, seed in { 0, 1, 42, 123456789 } do
+			math.randomseed(seed)
+			local r = Datatypes.Random.new(seed)
+			for _ = 1, 50 do
+				t.eq(r:NextInteger(-5, 100000), math.random(-5, 100000))
+				t.near(r:NextNumber(), math.random(), 1e-15)
+			end
+		end
+		math.randomseed(os.time())
+		local a, b = Datatypes.Random.new(1):NextNumber(), Datatypes.Random.new(2):NextNumber()
+		t.ok(math.abs(a - b) > 0.01)
+	end)
+
 	t.test("Scheduler spawn/defer ordering", function()
 		local s = Scheduler.new()
 		local log = {}

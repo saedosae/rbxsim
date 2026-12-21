@@ -5,7 +5,8 @@ function Scheduler.new(opts)
 	opts = opts or {}
 	return setmetatable({
 		now = 0, frame = 0, wallStart = os.clock(), epoch = opts.epoch or os.time(),
-		onError = opts.onError, deferred = {}, timers = {}, waits = {}, nextToken = 0,
+		onError = opts.onError, deferred = {}, deferredHead = 1, depth = 0, running = 0, timers = {}, waits = {}, nextToken = 0,
+		jobs = setmetatable({}, { __mode = "k" }),
 		contexts = setmetatable({}, { __mode = "k" }),
 	}, Scheduler)
 end
@@ -36,11 +37,18 @@ end
 
 function Scheduler:resumeThread(thread, ...)
 	if coroutine.status(thread) ~= "suspended" then return false end
+	self.running += 1
 	local ok, err = coroutine.resume(thread, ...)
+	self.running -= 1
 	if not ok then
 		self:_error(err, debug.traceback(thread, tostring(err)), self.contexts[thread])
 	end
 	return ok
+end
+
+-- True only inside a simulated thread. The host thread can yield too, but nothing resumes it.
+function Scheduler:canYield()
+	return self.running > 0 and coroutine.isyieldable()
 end
 
 function Scheduler:spawn(fn, ...)
@@ -49,18 +57,31 @@ function Scheduler:spawn(fn, ...)
 	return thread
 end
 
+-- Roblox drops a deferred chain that keeps re-deferring itself instead of hanging the frame.
+local MAX_DEFER_DEPTH = 80
+
 function Scheduler:defer(fn, ...)
 	local thread = self:_thread(fn, "defer")
-	table.insert(self.deferred, {thread = thread, args = table.pack(...)})
+	table.insert(self.deferred, {thread = thread, args = table.pack(...), depth = self.depth + 1})
 	return thread
 end
 
--- Keep equal deadlines in insertion order. Sleepers always cross a frame boundary.
+-- First index whose deadline is later than wakeAt.
+local function upperBound(queue, wakeAt)
+	local lo, hi = 1, #queue + 1
+	while lo < hi do
+		local mid = (lo + hi) // 2
+		if queue[mid].wakeAt > wakeAt then hi = mid else lo = mid + 1 end
+	end
+	return lo
+end
+
+-- Keep equal deadlines in insertion order. Timers always cross a frame boundary, so
+-- task.delay(0) and task.wait() resume on the next frame, never in the one that made them.
 function Scheduler:_timer(entry)
-	local queue = self.timers
-	local i = #queue + 1
-	while i > 1 and queue[i-1].wakeAt > entry.wakeAt do i -= 1 end
-	table.insert(queue, i, entry)
+	entry.frame = self.frame + 1
+	self.jobs[entry.thread] = entry
+	table.insert(self.timers, upperBound(self.timers, entry.wakeAt), entry)
 end
 
 function Scheduler:delay(sec, fn, ...)
@@ -71,15 +92,19 @@ end
 
 function Scheduler:wait(sec)
 	local thread = assert(coroutine.running(), "wait requires a coroutine")
-	self:_timer({thread = thread, wakeAt = self.now + math.max(0, sec or 0),
-		start = self.now, frame = self.frame + 1})
+	self:_timer({thread = thread, wakeAt = self.now + math.max(0, sec or 0), start = self.now})
 	return coroutine.yield()
 end
 
 function Scheduler:cancel(thread)
-	for _, queue in {self.timers, self.deferred} do
-		for i = #queue, 1, -1 do
-			if queue[i].thread == thread then table.remove(queue, i) end
+	local job = self.jobs[thread]
+	if job then
+		self.jobs[thread] = nil
+		local queue = self.timers
+		local i = upperBound(queue, job.wakeAt) - 1
+		while queue[i] and queue[i].wakeAt == job.wakeAt do
+			if queue[i] == job then table.remove(queue, i) break end
+			i -= 1
 		end
 	end
 	local matching = {}
@@ -92,32 +117,58 @@ function Scheduler:cancel(thread)
 		self:clearWait(entry.token)
 		if entry.info.cancel then entry.info.cancel() end
 	end
+	-- Deferred and due entries need no removal: a closed thread is skipped when its turn comes.
 	if coroutine.status(thread) == "suspended" then pcall(coroutine.close, thread) end
 end
 
 function Scheduler:flushDeferred()
-	local count = 0
-	while #self.deferred > 0 do
-		count += 1
-		assert(count <= 10000, "deferred task loop exceeded 10000 iterations")
-		local job = table.remove(self.deferred, 1)
+	local outer = self.depth
+	while true do
+		local head = self.deferredHead
+		local job = self.deferred[head]
+		if not job then break end
+		self.deferred[head] = false
+		self.deferredHead = head + 1
+		if job.conn and job.conn.dropped then
+			pcall(coroutine.close, job.thread)
+			continue
+		end
+		if job.depth > MAX_DEFER_DEPTH then
+			local err = `Maximum event re-entrancy depth exceeded ({MAX_DEFER_DEPTH})`
+			self:_error(err, err, self.contexts[job.thread])
+			continue
+		end
+		self.depth = job.depth
 		self:resumeThread(job.thread, table.unpack(job.args, 1, job.args.n))
+		self.depth = outer
 	end
+	table.clear(self.deferred)
+	self.deferredHead = 1
 end
 
 function Scheduler:step(dt)
 	self.now += dt
 	self.frame += 1
 	self:flushDeferred()
-	local count = 0
-	while true do
-		local i = 1
-		while self.timers[i] and (self.timers[i].frame or 0) > self.frame do i += 1 end
-		local job = self.timers[i]
-		if not job or job.wakeAt > self.now then break end
-		count += 1
-		assert(count <= 10000, "timer loop exceeded 10000 iterations")
-		table.remove(self.timers, i)
+	-- Everything a resumed thread schedules belongs to a later frame, so one batch is complete.
+	local timers, due, keep = self.timers, {}, 1
+	local last = upperBound(timers, self.now) - 1
+	for i = 1, last do
+		local job = timers[i]
+		if job.frame <= self.frame then
+			table.insert(due, job)
+		else
+			timers[keep] = job
+			keep += 1
+		end
+	end
+	if #due > 0 then
+		local total = #timers
+		table.move(timers, last + 1, total, keep)
+		for i = total - #due + 1, total do timers[i] = nil end
+	end
+	for _, job in due do
+		if self.jobs[job.thread] == job then self.jobs[job.thread] = nil end
 		if job.start then
 			self:resumeThread(job.thread, self.now - job.start)
 		else
@@ -144,7 +195,12 @@ end
 function Scheduler:makeTaskLib(label)
 	local lib = {
 		wait = function(sec) return self:wait(sec) end,
-		cancel = function(thread) self:cancel(thread) end,
+		cancel = function(thread)
+			assert(type(thread) == "thread", "invalid argument #1 to 'cancel' (thread expected)")
+			local status = coroutine.status(thread)
+			if status == "running" or status == "normal" then error("cannot cancel thread", 2) end
+			self:cancel(thread)
+		end,
 		synchronize = function() end, desynchronize = function() end,
 	}
 	for _, method in {"spawn", "defer"} do

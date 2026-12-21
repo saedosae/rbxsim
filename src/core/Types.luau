@@ -1,7 +1,7 @@
 local D = require("./Datatypes")
 local r = require("@lune/roblox")
 local db = r.getReflectionDatabase()
-local V, V2, CF, E = D.Vector3, D.Vector2, D.CFrame, r.Enum
+local V, V2, CF, E = D.Vector3, D.Vector2, D.CFrame, D.Enum
 local Types = {}
 local parents, templates, members = {}, {}, {}
 
@@ -121,6 +121,88 @@ end
 function Types.hasProperty(name, key)
 	if not members[name] then build(name) end
 	return members[name][key] == true
+end
+
+-- Assignment rules -----------------------------------------------------------
+local function describe(value)
+	local kind = D.scriptTypeof(value)
+	return if value == nil then "nil" else kind
+end
+local function exactly(kind, optional)
+	return function(value)
+		if D.typeof(value) == kind or (optional and value == nil) then return true, value end
+		return false, kind
+	end
+end
+local function numeric(value)
+	if type(value) == "number" then return true, value end
+	local n = if type(value) == "string" then tonumber(value) else nil
+	return n ~= nil, if n ~= nil then n else "number"
+end
+local function text(value)
+	if type(value) == "string" then return true, value end
+	if type(value) == "number" then return true, tostring(value) end
+	return false, "string"
+end
+local checkers = {
+	Bool=exactly("boolean"), String=text, ContentId=text, Float32=numeric, Float64=numeric, Int32=numeric, Int64=numeric,
+	Ref=exactly("Instance", true), OptionalCFrame=exactly("CFrame", true), PhysicalProperties=exactly("PhysicalProperties", true),
+}
+for _, kind in {"Vector3","Vector2","CFrame","UDim","UDim2","Color3","BrickColor","NumberRange","NumberSequence","ColorSequence","Rect","Font"} do
+	checkers[kind] = exactly(kind)
+end
+local function enumChecker(name)
+	local prefix = "Enum." .. name .. "."
+	return function(value)
+		if D.typeof(value) == "EnumItem" then
+			return tostring(value):sub(1, #prefix) == prefix, if tostring(value):sub(1, #prefix) == prefix then value else "EnumItem of type " .. name
+		end
+		local item = if type(value) == "string" then E[name]:FromName(value)
+			elseif type(value) == "number" then E[name]:FromValue(value) else nil
+		return item ~= nil, item or "Enum." .. name
+	end
+end
+local rules = {}
+-- Mirrors a script assignment: numbers become strings, enum names become EnumItems, and a
+-- wrong type or unknown member raises the error Roblox raises. Returns ok, value or message.
+function Types.coerce(className, key, value)
+	local class = rules[className]
+	if not class then
+		class = {}
+		rules[className] = class
+	end
+	local rule = class[key]
+	if rule == nil then
+		rule = if Types.hasProperty(className, key) then true else false
+		local current = className
+		while rule and current do
+			local descriptor = db:GetClass(current)
+			local property = descriptor and descriptor.Properties[key]
+			if property then
+				local kind = property.Datatype
+				rule = if kind:sub(1, 5) == "Enum." then enumChecker(kind:sub(6)) else checkers[kind] or true
+				break
+			end
+			current = parent(current)
+		end
+		class[key] = rule
+	end
+	if rule == true then return true, value end
+	if rule == false then return false, nil end
+	local ok, result = rule(value)
+	if ok then return true, result end
+	return false, string.format("Unable to assign property %s. %s expected, got %s", key, result, describe(value))
+end
+
+local creatable = {}
+function Types.isCreatable(className)
+	local hit = creatable[className]
+	if hit == nil then
+		local class = db:GetClass(className)
+		hit = class ~= nil and not table.find(class.Tags, "NotCreatable") and not table.find(class.Tags, "Service")
+		creatable[className] = hit
+	end
+	return hit
 end
 
 -- Lune's reflection database lists properties only, so real methods and events
