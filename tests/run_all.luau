@@ -147,6 +147,7 @@ local started = os.clock()
 
 -- RBXSIM_SPEC=core (or a comma list) and RBXSIM_TEST=<substring> run a subset while developing;
 -- RBXSIM_TIER=fast skips tests registered with t.slow (CLI subprocesses, Python renderer).
+-- RBXSIM_SHARD=i/n runs every n-th selected test, starting at i (tests/run_parallel.luau runs all n at once).
 local onlySpec = process.env.RBXSIM_SPEC
 if onlySpec == "" then
 	onlySpec = nil
@@ -157,6 +158,19 @@ if onlyTest == "" then
 end
 local fast = process.env.RBXSIM_TIER == "fast"
 local skippedSlow = 0
+
+local shardEnv = process.env.RBXSIM_SHARD
+local shardIndex, shardCount = 1, 1
+if shardEnv and shardEnv ~= "" then
+	local i, n = string.match(shardEnv, "^(%d+)/(%d+)$")
+	shardIndex, shardCount = tonumber(i) or 0, tonumber(n) or 0
+	if shardIndex < 1 or shardIndex > shardCount then
+		error(string.format("RBXSIM_SHARD must be i/n with 1 <= i <= n, got %q", shardEnv), 0)
+	end
+end
+-- Slow and quick tests are dealt out separately, so the expensive ones spread evenly.
+local dealt = { [true] = 0, [false] = 0 }
+local otherShards = 0
 
 local function report(ok: boolean, label: string, err: any?)
 	if ok then
@@ -202,6 +216,11 @@ for _, spec in SPECS do
 				skippedSlow += 1
 				continue
 			end
+			dealt[test.slow] += 1
+			if (dealt[test.slow] - 1) % shardCount + 1 ~= shardIndex then
+				otherShards += 1
+				continue
+			end
 			local label = spec.name .. "/" .. test.name
 			local before = os.clock()
 			local ok, err = xpcall(test.fn, function(e)
@@ -224,7 +243,7 @@ if #durations > 0 then
 end
 
 -- A filter that selects nothing is a failure, never a silent 0/0 pass.
-if passed + failed == 0 and (onlySpec or onlyTest) then
+if passed + failed + otherShards == 0 and (onlySpec or onlyTest) then
 	report(
 		false,
 		"<filter>",
