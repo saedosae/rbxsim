@@ -6,6 +6,9 @@ local fs = require("@lune/fs")
 local process = require("@lune/process")
 local serde = require("@lune/serde")
 
+local AgentTools = require("../src/engine/AgentTools")
+local SimWorld = require("../src/engine/SimWorld")
+
 local function normalize(path: string): string
 	return (string.gsub(path, "\\", "/"))
 end
@@ -1639,6 +1642,145 @@ end)
 			local data = runJson({ "gate", ".", "--players", "2", "--seconds", "0.1",
 				"--strict-waits", "--baseline", "base.json", "--json" }, 1, root)
 			t.eq({ data.baseline.waits.new, data.baseline.waits.fixed }, { 1, 1 })
+		end)
+	end)
+
+	t.slow("watchdog: infinite loops time out and a scenario that never resumes is not a pass", function()
+		withProject({
+			["loop/src/server/Main.server.luau"] = "while true do end",
+			["stuck.luau"] = "coroutine.yield()",
+			["empty.luau"] = "-- nothing here\n--[[ still\nnothing ]]\n",
+			["noisy.luau"] = "print('{not json')",
+		}, function(root)
+			local data = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "2", "--json" }, 1, root)
+			t.eq(data.timedOut, true)
+			t.contains(data.error, "timed out after 2s")
+			local iso = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "2", "--isolate", "--json" }, 1, root)
+			t.eq(iso.crash.timedOut, true)
+			t.contains(iso.crash.physicalPath, "loop/src/server/Main.server.luau")
+			t.contains(runJson({ "gate", ".", "--scenario", "stuck.luau", "--json" }, 1, root).error, "never resumed")
+			t.contains(run({ "test", ".", "stuck.luau" }, 1, root).stdout, "never resumed")
+			t.contains(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "empty.luau", "--json" }, 1, root).scenario.error, "empty")
+			local noisy = runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "noisy.luau", "--json" }, 0, root)
+			t.eq(noisy.scenario.ok, true)
+		end)
+	end)
+
+	t.slow("options that are mistyped or ignored by the command exit 2", function()
+		withProject({}, function(root)
+			for _, case in {
+				{ { "--seconds", "6s" }, "--seconds expects a number" },
+				{ { "--players", "abc" }, "--players expects an integer" },
+				{ { "--fps", "0" }, "--fps expects a number > 0" },
+				{ { "--exploit-remotes" }, "use --fuzz-remotes" },
+				{ { "other" }, "unexpected argument 'other'" },
+				{ { "--fuzz-remotes", "--players", "0" }, "requires at least one player" },
+			} do
+				local args = { "gate", ".", "--json" }
+				for _, arg in case[1] do table.insert(args, arg) end
+				t.contains(runJson(args, 2, root).error, case[2])
+			end
+			t.contains(runJson({ "diff", ".", "--against-flag", "exploit-remotes", "--json" }, 1, root).error, "no effect on a diff")
+			t.contains(runJson({ "gate", ".", "--resolutions", "0x0", "--json" }, 1, root).error, "invalid resolution")
+			t.eq(runJson({ "eval", ".", "--code", "1+1", "--seconds", "0", "--json" }, 0, root).result, "2")
+		end)
+	end)
+
+	t.slow("gate fails when nothing was tested or a mapped script cannot compile", function()
+		withProject({
+			["typo/src/servr/Main.server.luau"] = "error('x')",
+			["mixed/src/server/Main.server.luau"] = "print('ok')",
+			["mixed/src/servr/Extra.luau"] = "return 1",
+			["broken/src/shared/Unused.luau"] = "return {",
+			["bare/default.project.json"] = '{"name":"Bare","tree":{"$className":"DataModel"}}',
+			["bad/src/server/Main.server.luau"] = "error('from the project')",
+		}, function(root)
+			t.contains(runJson({ "gate", ".", "--overlay", "typo", "--json" }, 1, root).error, "src/servr/Main.server.luau")
+			t.contains(runJson({ "diff", ".", "--overlay", "typo", "--json" }, 1, root).error, "overlay changes nothing")
+			local mixed = runJson({ "gate", ".", "--overlay", "mixed", "--seconds", "0.1", "--json" }, 0, root)
+			t.eq(mixed.overlay.applied, 1)
+			t.eq(mixed.overlay.skipped[1], "src/servr/Extra.luau")
+			local broken = runJson({ "gate", ".", "--overlay", "broken", "--seconds", "0.1", "--json" }, 1, root)
+			t.eq(broken.failReasons[1], "syntax:1")
+			t.eq(broken.syntaxErrors[1].path, "src/shared/Unused.luau")
+			t.contains(runJson({ "diff", ".", "--overlay", "broken", "--seconds", "0.1", "--json" }, 1, root).regressions[1], "Unused.luau:1")
+			t.contains(runJson({ "gate", "bare", "--seconds", "0.1", "--json" }, 1, root).failReasons[1], "nothingTested")
+			-- Any gate option next to --probe-module asks for the full gate, not the module-only exit.
+			local probe = { "gate", ".", "--overlay", "bad", "--probe-module", "src/shared/Placeholder.luau", "--json" }
+			t.eq(runJson(probe, 0, root).ok, true)
+			table.insert(probe, "--mobile-touch")
+			t.eq(runJson(probe, 1, root).failReasons[1], "errors:1")
+		end)
+	end)
+
+	t.test("--act rejects unknown keys, off-screen points and empty scripts; Interactable=false cannot be clicked", function()
+		withProject({
+			["src/server/Main.server.luau"] = SHOP["src/server/Main.server.luau"],
+			["src/client/Main.client.luau"] = SHOP_CLIENT .. "button.Interactable = false",
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 1 })
+			local function act(text) return AgentTools.runActions(sim, { text }) end
+			for _, case in {
+				{ "key:Zork", "Unknown key" }, { "keyDown:", "Unknown key" }, { "click:9999,9999", "outside the" },
+				{ "tap:-1,5", "outside the" }, { " ; ", "no actions" }, { "eval:", "Expected Luau code" },
+				{ "clickGui:BuyButton", "noninteractive" },
+			} do
+				local res = act(case[1])
+				t.eq(res.ok, false, case[1])
+				t.contains(res.error, case[2])
+			end
+			t.eq(act("key:E; click:5,5").ok, true)
+			sim:destroy()
+		end)
+	end)
+
+	t.test("diff ignores moved lines, overlay paths and addresses but reports an extra error", function()
+		local old = "task.spawn(function() error('known') end)\ntask.spawn(function() error({}) end)\n"
+		withProject({
+			["src/server/Main.server.luau"] = old,
+			["shift/src/server/Main.server.luau"] = "-- moved\n" .. old,
+			["extra/src/server/Main.server.luau"] = old .. "task.spawn(function() error('known') end)\n",
+		}, function(root)
+			local function errorsWith(overlay)
+				local base, patched = SimWorld.boot(root, {}), SimWorld.boot(root, { overlays = { root .. "/" .. overlay } })
+				local result = AgentTools.diff(base, patched, { resolutions = "800x450" }).errors
+				base:destroy()
+				patched:destroy()
+				return result
+			end
+			local shifted = errorsWith("shift")
+			t.eq(#shifted.added, 0, tostring(shifted.added[1]))
+			t.eq(#shifted.fixed, 0)
+			t.eq(#errorsWith("extra").added, 1)
+		end)
+	end)
+
+	t.test("a require that can never return is a pending wait; one on a timer is not", function()
+		withProject({
+			["src/shared/Stuck.luau"] = "coroutine.yield() return 1",
+			["src/shared/Slow.luau"] = "task.wait(9) return 1",
+			["src/server/Main.server.luau"] = [[
+local shared = game:GetService("ReplicatedStorage")
+task.spawn(function() require(shared.Slow) end)
+require(shared.Stuck)]],
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 0 })
+			sim:advance(0.2)
+			local waits = AgentTools.pendingWaits(sim)
+			t.eq(#waits, 1)
+			t.eq(waits[1].kind, "require")
+			t.eq(waits[1].parent.Name, "Stuck")
+			sim:destroy()
+		end)
+	end)
+
+	t.test("fuzz refuses an --allow-remote pattern that matches nothing", function()
+		withProject(SHOP, function(root)
+			local sim = SimWorld.boot(root, { players = 1 })
+			t.throws(function()
+				AgentTools.fuzz(sim, { exploitRemotes = true, steps = 0, allowRemotes = { "Byu" } })
+			end, "No remote matches")
+			sim:destroy()
 		end)
 	end)
 

@@ -1636,7 +1636,7 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			["src/shared/UntouchedBroken.luau"] = "--!strict\nlocal bad: number = 'oops'\nreturn bad\n",
 		})
 		writeFiles(ov, {
-			["client/OverlayClean.client.luau"] = "--!nonstrict\nlocal x = 1\nassert(x == 1)\n",
+			["src/server/OverlayClean.server.luau"] = "--!nonstrict\nlocal x = 1\nassert(x == 1)\n",
 		})
 		local passScen = root .. "/pass.luau"
 		local failScen = root .. "/fail.luau"
