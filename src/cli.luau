@@ -2776,31 +2776,16 @@ function commands.eval(parsed): number
 	stepFor(sim, toNumber(parsed.opts.seconds, 1), toNumber(parsed.opts.fps, 30))
 	local dm = parsed.opts.dm or "server"
 	code = if pcall(luau.compile, "return " .. code) then "return " .. code else code
-	local errorsBefore = #listFrom(sim, "getErrors", "errors")
-	local ok, res
-	if dm == "client" then
-		local client = (sim.clients or {})[1]
-		if not client then
-			error("no client available (use --players 1 or more)")
-		end
-		ok, res = pcall(function()
-			return table.pack(client:eval(code))
-		end)
-	else
-		ok, res = pcall(function()
-			return table.pack(sim:evalServer(code))
-		end)
+	local client = (sim.clients or {})[1]
+	if dm == "client" and not client then
+		error("no client available (use --players 1 or more)")
 	end
-	local errors = listFrom(sim, "getErrors", "errors")
-	local err
-	if not ok then
-		err = tostring(res)
-	elseif #errors > errorsBefore then
-		err = entryText(errors[#errors])
-	end
+	local res = table.pack(pcall(loadAgentTools().evaluate, sim, if dm == "client" then client else sim,
+		if dm == "client" then client.eval else sim.evalServer, code, toNumber(parsed.opts.fps, 30)))
+	local err = if res[1] then nil else tostring(res[2])
 	if err == nil then
 		local parts = {}
-		for i = 1, res.n do
+		for i = 2, res.n do
 			table.insert(parts, tostring(res[i]))
 		end
 		if parsed.opts.json then

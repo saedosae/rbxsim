@@ -1734,6 +1734,22 @@ end)
 		end)
 	end)
 
+	t.test("--act eval and assert wait for code that yields, so late errors and results count", function()
+		withProject({}, function(root)
+			local sim = SimWorld.boot(root, { players = 1 })
+			local function act(text) return AgentTools.runActions(sim, { text }) end
+			t.contains(act("evalServer:task.wait(0.2) error('late')").error, "late")
+			t.contains(act("eval:task.wait(0.2) error('late client')").error, "late client")
+			t.eq(act("assert:task.wait(0.2) return 1 == 1").ok, true)
+			t.contains(act("assert:task.wait(0.2) return false").error, "Assertion failed")
+			t.contains(act("evalServer:while true do task.wait() end").error, "still running")
+			t.contains(act("evalServer:local x = = 1").error, "x")
+			t.eq(act("evalServer:task.spawn(function() while true do task.wait() end end)").ok, true)
+			t.eq(select(2, AgentTools.evaluate(sim, sim, sim.evalServer, "return 1, 2, nil", 30)), 2)
+			sim:destroy()
+		end)
+	end)
+
 	t.test("diff ignores moved lines, overlay paths and addresses but reports an extra error", function()
 		local old = "task.spawn(function() error('known') end)\ntask.spawn(function() error({}) end)\n"
 		withProject({

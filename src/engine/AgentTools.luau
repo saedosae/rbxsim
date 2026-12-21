@@ -14,24 +14,39 @@ local function errorMessage(entry)
 	return entry.message or entry.text
 end
 
-local function evaluate(sim, receiver, eval, code)
+local EVAL_SECONDS = 10
+
+-- Runs `code` to its end and returns what it returned, stepping the simulation while it waits.
+-- eval alone returns at the first yield, which would hide a later error or result.
+local function evaluate(sim, receiver, eval, code, fps)
 	assert(code:match("%S"), "Expected Luau code")
 	local before = #sim:getErrors()
-	local result = eval(receiver, code)
+	local slot = nil
+	if pcall(Luau.compile, code) then
+		slot = eval(receiver, "local slot = {} task.spawn(function() slot.values = table.pack((function(...) "
+			.. code .. "\nend)()) end) return slot")
+		for _ = 1, EVAL_SECONDS * fps do
+			if slot.values or #sim:getErrors() > before then break end
+			sim:step(1 / fps)
+		end
+	else
+		eval(receiver, code) -- records the syntax error
+	end
 	local errors = sim:getErrors()
 	if #errors > before then
 		error(errorMessage(errors[before + 1]), 0)
 	end
-	return result
+	assert(slot and slot.values, "Code is still running after " .. EVAL_SECONDS .. " simulated seconds (use task.spawn for background work)")
+	return table.unpack(slot.values, 1, slot.values.n)
 end
 
-local function checkAssertion(sim, receiver, eval, code)
+local function checkAssertion(sim, receiver, eval, code, fps)
 	local expression = "return (" .. code .. ")"
 	-- Check syntax before evaluating so a valid statement chunk leaves no probe error.
 	if pcall(Luau.load, expression) then
 		code = expression
 	end
-	local result = evaluate(sim, receiver, eval, code)
+	local result = evaluate(sim, receiver, eval, code, fps)
 	assert(result, "Assertion failed")
 	return result
 end
@@ -195,9 +210,9 @@ local function runAction(sim, token, opts)
 	elseif command == "removePlayer" then
 		return sim:removePlayer(tonumber(arg) or arg)
 	elseif command == "evalServer" then
-		return evaluate(sim, sim, sim.evalServer, arg)
+		return evaluate(sim, sim, sim.evalServer, arg, fps)
 	elseif command == "assert" then
-		return checkAssertion(sim, sim, sim.evalServer, arg)
+		return checkAssertion(sim, sim, sim.evalServer, arg, fps)
 	elseif command == "snap" then
 		local capture = assert(opts.capture, "No capture callback supplied")
 		local parent = arg:match("^(.*[/\\])[^/\\]+$")
@@ -330,10 +345,10 @@ local function runAction(sim, token, opts)
 		return fireRemote(client, arg)
 	elseif command == "eval" then
 		assert(client, "Client not found")
-		return evaluate(sim, client, client.eval, arg)
+		return evaluate(sim, client, client.eval, arg, fps)
 	elseif command == "assertClient" then
 		assert(client, "Client not found")
-		return checkAssertion(sim, client, client.eval, arg)
+		return checkAssertion(sim, client, client.eval, arg, fps)
 	end
 	error("Unknown action: " .. command, 0)
 end
@@ -1397,5 +1412,7 @@ function AgentTools.fuzz(sim, opts)
 		crashCount = #allCrashes, crashes = crashes, allCrashes = allCrashes,
 	}
 end
+
+AgentTools.evaluate = evaluate
 
 return AgentTools
