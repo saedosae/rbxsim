@@ -364,6 +364,26 @@ def test_specialmesh_sphere_and_cylinder_silhouettes():
         assert np.array_equal(img[corner], sky[corner]), f"{kind} mesh drew a box corner"
 
 
+def test_batched_edges_match_one_by_one():
+    def one_by_one(self):
+        for v0, v1, outline, slope in self.opaque_edges:
+            pts = self._edge_pixels_visible(v0, v1, slope)
+            if pts is not None:
+                self.rgba[pts[1], pts[0]] = (*outline, 255)
+
+    rng = np.random.default_rng(7)
+    parts = [floor(), wall()] + [
+        part(rng.uniform((-30, -2, -60), (30, 12, 4)), rng.uniform(0.05, 8, 3), rng.uniform(0, 1, 3)) for _ in range(400)
+    ]
+    _, batched = render(parts)
+    with patch.object(Renderer, "_draw_opaque_edges", one_by_one):
+        _, reference = render(parts)
+    with patch.object(Renderer, "_draw_opaque_edges", lambda self: None):
+        _, bare = render(parts)
+    assert (batched != bare).any(), "the scene must have visible edges"
+    assert (batched == reference).all()
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

@@ -920,12 +920,50 @@ class Renderer:
         return px[evis], py[evis]
 
     def _draw_opaque_edges(self):
-        rgba = self.rgba
-        for v0, v1, outline, slope in self.opaque_edges:
-            pts = self._edge_pixels_visible(v0, v1, slope)
-            if pts is not None:
-                pxv, pyv = pts
-                rgba[pyv, pxv] = (outline[0], outline[1], outline[2], 255)
+        """_edge_pixels_visible for every opaque edge at once (a big map has 100k+ edges)."""
+        if not self.opaque_edges:
+            return
+        table = np.array([(*v0, *v1, *slope, *outline) for v0, v1, outline, slope in self.opaque_edges],
+                         dtype=np.float64)
+        x0, y0, w0, x1, y1, w1 = table[:, :6].T
+        dx, dy = x1 - x0, y1 - y0
+        t0, t1 = np.zeros(len(table)), np.ones(len(table))
+        keep = np.ones(len(table), dtype=bool)
+        # Same clip as _clip_line_2d.
+        for p, q in ((-dx, x0), (dx, float(self.width - 1) - x0), (-dy, y0), (dy, float(self.height - 1) - y0)):
+            flat = np.abs(p) < 1e-9
+            keep &= ~(flat & (q < 0.0))
+            ratio = q / np.where(flat, 1.0, p)
+            t0 = np.where(~flat & (p < 0.0), np.maximum(t0, ratio), t0)
+            t1 = np.where(~flat & (p > 0.0), np.minimum(t1, ratio), t1)
+        keep &= t0 <= t1
+        xa, ya, wa = x0 + t0 * dx, y0 + t0 * dy, w0 + t0 * (w1 - w0)
+        xb, yb, wb = x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0)
+        segments = np.stack([xa, ya, wa, xb - xa, yb - ya, wb - wa], axis=1)[keep]
+        slopes = table[keep, 6:10]
+        colors = np.column_stack([table[keep, 10:13], np.full(len(segments), 255.0)]).astype(np.uint8)
+        steps = np.maximum(1, np.ceil(np.maximum(np.abs(segments[:, 3]), np.abs(segments[:, 4])) * 1.5)).astype(np.int64)
+        ends = np.cumsum(steps + 1)
+        first = 0
+        while first < len(segments):
+            done = ends[first - 1] if first else 0
+            last = max(first + 1, int(np.searchsorted(ends, done + 500_000, side="right")))
+            n = steps[first:last]
+            edge = np.repeat(np.arange(first, last), n + 1)
+            k = np.arange(len(edge)) - np.repeat(ends[first:last] - (n + 1) - done, n + 1)
+            t = k * (1.0 / steps[edge])
+            t[ends[first:last] - done - 1] = 1.0
+            sx, sy, sw, ddx, ddy, ddw = segments[edge].T
+            dw_dx, dw_dy, min_w, max_w = slopes[edge].T
+            ex, ey, ew = sx + ddx * t, sy + ddy * t, sw + ddw * t
+            px = np.clip(ex.astype(np.int32), 0, self.width - 1)
+            py = np.clip(ey.astype(np.int32), 0, self.height - 1)
+            iw_c = np.minimum(max_w, np.maximum(
+                min_w, ew + dw_dx * (px + 0.5 - ex) + dw_dy * (py + 0.5 - ey))).astype(np.float32)
+            vis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf[py, px]
+            # Where edges share a pixel the last one wins, as when they were drawn one by one.
+            self.rgba[py[vis], px[vis]] = colors[edge[vis]]
+            first = last
 
     def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False):
         if len(verts) < 3 or alpha <= 0:
