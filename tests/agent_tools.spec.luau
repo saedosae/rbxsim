@@ -1784,6 +1784,18 @@ require(shared.Stuck)]],
 		end)
 	end)
 
+	t.slow("a capture leaves the snapshot of another run in the same folder alone", function()
+		withProject({ ["_preview/desktop_1280x720.snapshot.json"] = "other run" }, function(root)
+			runJson({ "gate", ".", "--seconds", "0.1", "--capture-dir", "_preview", "--json" }, 0, root)
+			t.eq(fs.readFile(root .. "/_preview/desktop_1280x720.snapshot.json"), "other run")
+			local left = 0
+			for _, name in fs.readDir(root .. "/_preview") do
+				left += if string.match(name, "%.json$") then 1 else 0
+			end
+			t.eq(left, 1, "its own snapshots are removed")
+		end)
+	end)
+
 	t.slow("sync-stable.ps1 refuses dirty or concurrent promotions and swaps in a complete build", function()
 		local root = tempDir("sync")
 		local repo, dest = root .. "/repo", root .. "/stable"

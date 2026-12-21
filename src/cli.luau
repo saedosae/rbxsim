@@ -880,7 +880,7 @@ local function findPython(): string
 			return exe
 		end
 	end
-	error("rbxsim: python not found on PATH (needed for renderer/render.py)")
+	error("rbxsim: python not found on PATH (needed for renderer/render.py)", 0)
 end
 
 local function tempDir(): string
@@ -917,8 +917,10 @@ local function render(snapshotPath: string, opts: any): any
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
 
-local function writeSnapshot(sim: any, outPng: string, view: any): string
-	local jsonPath = string.gsub(outPng, "%.png$", "") .. ".snapshot.json"
+local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?): string
+	-- Agents share a project's _preview/ folder, so two runs may capture to the same PNG at once.
+	local unique = if keep then "" else string.format(".%08x", math.random(0, 0x7ffffffe))
+	local jsonPath = string.gsub(outPng, "%.png$", "") .. unique .. ".snapshot.json"
 	fs.writeFile(jsonPath, serde.encode("json", require("./visual/Snapshot").capture(sim, view)))
 	return jsonPath
 end
@@ -932,9 +934,9 @@ end
 -- sim's current state first.
 local function captureOne(sim: any, outPng: string, opts: any): any
 	opts = opts or {}
-	local jsonPath = opts.snapshot or string.gsub(outPng, "%.png$", "") .. ".snapshot.json"
+	local jsonPath = opts.snapshot
 	local ok, r = pcall(function()
-		if not opts.snapshot then writeSnapshot(sim, outPng, opts.view) end
+		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
 		return render(jsonPath, {
 			png = outPng,
 			width = opts.width,
@@ -943,9 +945,7 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 			noTelemetry = opts.noTelemetry,
 		})
 	end)
-	if not opts.keepSnapshot then
-		pcall(fs.removeFile, jsonPath)
-	end
+	if jsonPath and not opts.keepSnapshot then pcall(fs.removeFile, jsonPath) end
 	if not ok then
 		return { ok = false, code = -1, stdout = "", stderr = tostring(r) }
 	end
