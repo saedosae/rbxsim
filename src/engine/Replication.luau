@@ -84,7 +84,9 @@ local function materialize(client,entries)
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
 		for k,v in item.props do
 			if type(v)~="function" and not hiddenSource(k,src) then
-				dest.__props[k]=property(client,src,dest,k,v)
+				-- Plain and frozen values cross unchanged; only references and tables need work.
+				if type(v)~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then dest.__props[k]=v
+				else dest.__props[k]=property(client,src,dest,k,v) end
 			end
 		end
 		dest.__attributes=item.attrs

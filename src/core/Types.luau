@@ -157,9 +157,13 @@ for _, kind in {"Vector3","Vector2","CFrame","UDim","UDim2","Color3","BrickColor
 end
 local function enumChecker(name)
 	local prefix = "Enum." .. name .. "."
+	local accepted = {}
 	return function(value)
+		if value ~= nil and accepted[value] then return true, value end
 		if D.typeof(value) == "EnumItem" then
-			return tostring(value):sub(1, #prefix) == prefix, if tostring(value):sub(1, #prefix) == prefix then value else "EnumItem of type " .. name
+			if tostring(value):sub(1, #prefix) ~= prefix then return false, "EnumItem of type " .. name end
+			accepted[value] = true
+			return true, value
 		end
 		local item = if type(value) == "string" then E[name]:FromName(value)
 			elseif type(value) == "number" then E[name]:FromValue(value) else nil

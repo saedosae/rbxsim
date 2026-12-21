@@ -104,6 +104,7 @@ local wrappers = {CFrame=CFrame,Ray=Ray,Region3=Region3,Rect=Rect}
 local function wrapped(class,raw)
 	return table.freeze(setmetatable({__raw=raw},class))
 end
+local enumItems = {}
 function D.fromRoblox(value)
 	if type(value) ~= "userdata" then return value end
 	local kind = typeof(value)
@@ -113,8 +114,14 @@ function D.fromRoblox(value)
 	if class then return wrapped(class,value) end
 	-- Lune returns a fresh userdata per lookup; one identity makes EnumItems usable as table keys.
 	if kind == "EnumItem" then
-		local enum, name = string.match(tostring(value), "^Enum%.([%w_]+)%.([%w_]+)$")
-		return if enum then D.Enum[enum][name] else value
+		local text = tostring(value)
+		local item = enumItems[text]
+		if not item then
+			local enum, name = string.match(text, "^Enum%.([%w_]+)%.([%w_]+)$")
+			item = if enum then D.Enum[enum][name] else value
+			enumItems[text] = item
+		end
+		return item
 	end
 	return value
 end

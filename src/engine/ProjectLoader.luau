@@ -311,6 +311,8 @@ function Loader.load(projectPath, game, ctx, opts)
 			large=large,largeTopLevelTable=topTable,
 			warning=if large then "Large chunk: isolate large tables in builder functions for Lune 0.10.4 stability" else nil})
 	end
+	local function readNative(native,key) return native[key] end
+	local function writeProperty(obj,key,value) obj:_rawSet(key,value) end
 	local function hydrate(roots,parent,logical,physical,rename)
 		local mapped,ordered={},{}
 		local function build(native,dest)
@@ -341,12 +343,15 @@ function Loader.load(projectPath, game, ctx, opts)
 			local obj=mapped[native]
 			for _,key in keysFor(obj) do
 				if type(obj:_rawGet(key))=="function" then continue end
-				pcall(function()
-					local value=native[key]
-					if typeof(value)=="Instance" then
-						for origin,target in mapped do if origin==value then obj[key]=target break end end
-					elseif value~=nil then obj[key]=D.fromRoblox(value) end
-				end)
+				local ok,value=pcall(readNative,native,key)
+				if not ok or value==nil then continue end
+				if typeof(value)=="Instance" then
+					local target
+					for origin,copy in mapped do if origin==value then target=copy break end end
+					value=target
+				end
+				-- Values from a model file are already typed, so skip the script-assignment checks.
+				if value~=nil then pcall(writeProperty,obj,key,value) end
 			end
 			for k,v in native:GetAttributes() do obj:SetAttribute(k,D.fromRoblox(v)) end
 			for _,tag in native:GetTags() do obj:AddTag(tag) end
