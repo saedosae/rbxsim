@@ -143,6 +143,9 @@ local function hasText(inst: any): boolean
 end
 
 local function isInteractive(inst: any): boolean
+	if get(inst, "Interactable", true) == false then
+		return false
+	end
 	return isA(inst, "GuiButton") or isA(inst, "TextBox") or get(inst, "Active", false) == true
 end
 
@@ -284,6 +287,23 @@ local function estimateTextSize(obj: any, maxW: number, childScale: number): (nu
 	return measureText(text, ts, get(obj, "TextWrapped", false) == true, maxW)
 end
 
+-- Splits a UIListLayout with Wraps=true into lines. `room` is the main-axis space.
+local function wrapLines(sizes: { any }, vertical: boolean, room: number, gap: number): { any }
+	local lines = {}
+	local line
+	for i, size in sizes do
+		local main = if vertical then size.Y else size.X
+		if not line or line.main + gap + main > room + 1e-3 then
+			line = { main = -gap, cross = 0, items = {} }
+			table.insert(lines, line)
+		end
+		line.main += gap + main
+		line.cross = math.max(line.cross, if vertical then size.X else size.Y)
+		table.insert(line.items, i)
+	end
+	return lines
+end
+
 -- Forward declaration helper for automatic sizing on list/grid containers.
 local function measureAutoChildren(obj: any, baseW: number, baseH: number, childScale: number, depth: number): (number, number)
 	if depth > 12 then
@@ -331,6 +351,14 @@ local function measureAutoChildren(obj: any, baseW: number, baseH: number, child
 				local cr = if vertical then cs.X else cs.Y
 				total += main + (if i > 1 then gap else 0)
 				cross = math.max(cross, cr)
+			end
+			local mainAxis = if vertical then "Y" else "X"
+			if get(layout, "Wraps", false) == true and string.find(auto, mainAxis, 1, true) == nil then
+				local sizes = {}
+				for i, c in guiChildren do sizes[i] = computeSize(c, childCtx) end
+				local room = if vertical then h - pt - pb else w - pl - pr
+				cross = -gap
+				for _, line in wrapLines(sizes, vertical, room, gap) do cross += gap + line.cross end
 			end
 			local cw = (if vertical then cross else total) + pl + pr
 			local ch = (if vertical then total else cross) + pt + pb
@@ -475,6 +503,38 @@ local function applyListLayout(layout: any, items: { any }, ctx: any, result: an
 	local vAlign = enumName(get(layout, "VerticalAlignment"), "Top")
 	local padU = get(layout, "Padding")
 	local pad = udimPx(padU, if vertical then ctx.size.Y else ctx.size.X, ctx.scale)
+	if get(layout, "Wraps", false) == true then
+		local sizes = {}
+		for i, it in visible do sizes[i] = it.size end
+		local lines = wrapLines(sizes, vertical, if vertical then ctx.size.Y else ctx.size.X, pad)
+		local mainMax, crossTotal = 0, -pad
+		for _, line in lines do
+			mainMax = math.max(mainMax, line.main)
+			crossTotal += pad + line.cross
+		end
+		crossTotal = math.max(0, crossTotal)
+		local crossAt = if vertical then alignOffset(hAlign, ctx.size.X - crossTotal, "Left", "Right")
+			else alignOffset(vAlign, ctx.size.Y - crossTotal, "Top", "Bottom")
+		for _, line in lines do
+			local mainAt = if vertical then alignOffset(vAlign, ctx.size.Y - line.main, "Top", "Bottom")
+				else alignOffset(hAlign, ctx.size.X - line.main, "Left", "Right")
+			for _, i in line.items do
+				local it = visible[i]
+				if vertical then
+					local inset = alignOffset(hAlign, line.cross - it.size.X, "Left", "Right")
+					it.topLeft = ctx.pos + Vector2.new(crossAt + inset, mainAt)
+					mainAt += it.size.Y + pad
+				else
+					local inset = alignOffset(vAlign, line.cross - it.size.Y, "Top", "Bottom")
+					it.topLeft = ctx.pos + Vector2.new(mainAt, crossAt + inset)
+					mainAt += it.size.X + pad
+				end
+			end
+			crossAt += line.cross + pad
+		end
+		result.contentSizes[layout] = if vertical then Vector2.new(crossTotal, mainMax) else Vector2.new(mainMax, crossTotal)
+		return
+	end
 	local total, cross = 0, 0
 	for i, it in visible do
 		local main = if vertical then it.size.Y else it.size.X
@@ -636,6 +696,7 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			zIndex = get(obj, "ZIndex", 1),
 			effectiveZIndex = 0,
 			clipRect = ctx.clip,
+			scroll = ctx.scroll,
 			treeSeq = state.treeSeq,
 			paintSeq = 0,
 			displayOrder = state.displayOrder,
@@ -672,6 +733,14 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			contentSize = Vector2.new(if cwid > 0 then cwid else w, if chei > 0 then chei else h)
 			contentPos = contentPos - cpos
 		end
+		local scroll = ctx.scroll
+		if isScroll then
+			local auto = enumName(get(obj, "AutomaticCanvasSize"), "None")
+			scroll = if get(obj, "ScrollingEnabled", true) == false then nil else {
+				rec = rec, canvas = rect(contentPos.X, contentPos.Y, contentSize.X, contentSize.Y),
+				autoX = auto == "X" or auto == "XY", autoY = auto == "Y" or auto == "XY",
+			}
+		end
 		local padding = findChildOfClass(obj, "UIPadding")
 		if padding then
 			local l = udimPx(get(padding, "PaddingLeft"), contentSize.X, it.childScale)
@@ -692,6 +761,7 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			visible = rec.effectiveVisible,
 			rot = rec.absRot,
 			clip = clip,
+			scroll = scroll,
 			groupAlpha = rec.groupAlpha,
 		}, sg, result, state)
 	end
@@ -951,6 +1021,23 @@ local function visibleRect(rec)
 	return intersect(rect(rec.absPos.X, rec.absPos.Y, rec.absSize.X, rec.absSize.Y), rec.clipRect)
 end
 
+-- True when scrolling a visible ScrollingFrame can bring the element into view.
+local function scrollReachable(rec): boolean
+	local scroll = rec.scroll
+	if not scroll then
+		return false
+	end
+	local c, p, s = scroll.canvas, rec.absPos, rec.absSize
+	if not scroll.autoX and (p.X + s.X <= c.x or p.X >= c.x + c.w) then
+		return false
+	end
+	if not scroll.autoY and (p.Y + s.Y <= c.y or p.Y >= c.y + c.h) then
+		return false
+	end
+	local window = visibleRect(scroll.rec)
+	return (window.w > 0 and window.h > 0) or scrollReachable(scroll.rec)
+end
+
 local function screenEnabled(res, rec): boolean
 	local scr = res.screens[rec.screenGui]
 	return scr ~= nil and scr.enabled
@@ -1058,6 +1145,7 @@ local function recordToDrawItem(rec: any): any
 		yAlign = enumName(get(inst, "TextYAlignment"), "Center")
 	end
 	local clip = rec.clipRect
+	local shown = visibleRect(rec)
 	local item = {
 		id = tostring(get(inst, "__simId", "")),
 		name = tostring(get(inst, "Name", "")),
@@ -1082,7 +1170,7 @@ local function recordToDrawItem(rec: any): any
 		richText = richText,
 		textXAlign = xAlign,
 		textYAlign = yAlign,
-		interactive = isInteractive(inst),
+		interactive = shown.w > 0 and shown.h > 0 and isInteractive(inst),
 		internal = isInternal(rec.screenGui) or nil,
 		groupAlpha = rec.groupAlpha or 1,
 		gradient = gradientOf(inst),
@@ -1229,7 +1317,8 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 		local isButton = isA(inst, "GuiButton")
 		local isControl = isButton or isA(inst, "TextBox")
 
-		if isControl then
+		local reachable = scrollReachable(rec)
+		if isControl and not reachable then
 			if x + w <= 0 or y + h <= 0 or x >= vp.X or y >= vp.Y then
 				push("error", "offscreen", rec, `{get(inst, "ClassName", "Gui")} is completely off-screen`)
 			elseif x < 0 or y < 0 or x + w > vp.X or y + h > vp.Y then
@@ -1246,8 +1335,10 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 		local onScreen = vr.w > 0 and vr.h > 0
 
 		if touchCheck and isControl and onScreen and get(inst, "Interactable", true) ~= false then
-			if w > 1 and h > 1 and math.min(vr.w, vr.h) < 36 then
-				push("warning", "small_touch_target", rec, string.format("touch target %.0fx%.0f is under 36px", vr.w, vr.h))
+			-- A row cut by the edge of its ScrollingFrame scrolls into full view.
+			local tw, th = if reachable then w else vr.w, if reachable then h else vr.h
+			if w > 1 and h > 1 and math.min(tw, th) < 36 then
+				push("warning", "small_touch_target", rec, string.format("touch target %.0fx%.0f is under 36px", tw, th))
 			end
 		end
 

@@ -1421,6 +1421,57 @@ return function(t)
 		end
 	end)
 
+	t.test("controls inside a ScrollingFrame are not off-screen; outside its canvas they are", function()
+		local sim, cleanup = boot(nil, { players = 1 })
+		guard(cleanup, function()
+			local client = sim:getClient(1)
+			ui(client, [[
+local sg = new("ScreenGui", {Name = "Scroll", IgnoreGuiInset = true}, sg.Parent)
+local list = new("ScrollingFrame", {Name = "List", Position = UDim2.fromOffset(20, 60), Size = UDim2.fromOffset(300, 110),
+	CanvasSize = UDim2.fromOffset(0, 1200)}, sg)
+new("TextButton", {Name = "Cut", Text = "Cut", Position = UDim2.fromOffset(0, 80), Size = UDim2.fromOffset(200, 50)}, list)
+new("TextButton", {Name = "Below", Text = "Below", Position = UDim2.fromOffset(0, 1000), Size = UDim2.fromOffset(200, 50)}, list)
+new("TextButton", {Name = "Lost", Text = "Lost", Position = UDim2.fromOffset(0, 1300), Size = UDim2.fromOffset(200, 50)}, list)
+]])
+			local seen = {}
+			for _, issue in client.layout:audit(client.playerGui, Vector2.new(800, 450), client.guiInset) do
+				seen[issue.path:match("[^.]+$") .. ":" .. issue.kind] = true
+			end
+			t.ok(not seen["Below:offscreen"], "reachable by scrolling")
+			t.ok(not seen["Cut:small_touch_target"], "a row cut by the frame edge scrolls into view")
+			t.ok(seen["Lost:offscreen"], "outside the canvas is unreachable")
+			for _, row in client.layout:buildDrawList(client.playerGui, client.viewport, client.guiInset) do
+				if row.name == "Below" then t.eq(row.interactive, false, "a clipped row is not clickable now") end
+			end
+		end)
+	end)
+
+	t.test("UIListLayout.Wraps starts a new line and AutomaticSize follows it", function()
+		local sim, cleanup = boot(nil, { players = 1 })
+		guard(cleanup, function()
+			local client = sim:getClient(1)
+			ui(client, [[
+local sg = new("ScreenGui", {Name = "Wrap", IgnoreGuiInset = true}, sg.Parent)
+local row = new("Frame", {Name = "Row", Position = UDim2.fromOffset(400, 60), Size = UDim2.fromOffset(220, 0),
+	AutomaticSize = Enum.AutomaticSize.Y}, sg)
+new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Wraps = true, Padding = UDim.new(0, 10)}, row)
+for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fromOffset(100, 50)}, row) end
+]])
+			local function at(name)
+				local rec = client.layout:getRecord(get(client, "Wrap.Row." .. name), client.playerGui, client.viewport, client.guiInset)
+				return rec.absPos.X, rec.absPos.Y
+			end
+			-- 100 + 10 + 100 fits in 220; a third item would need 320.
+			for name, want in { W2 = { 510, 60 }, W3 = { 400, 120 }, W5 = { 400, 180 } } do
+				local x, y = at(name)
+				t.near(x, want[1], 0.01, name)
+				t.near(y, want[2], 0.01, name)
+			end
+			local rec = client.layout:getRecord(get(client, "Wrap.Row"), client.playerGui, client.viewport, client.guiInset)
+			t.near(rec.absSize.Y, 170, 0.01, "3 lines of 50 plus 2 gaps of 10")
+		end)
+	end)
+
 	t.slow("CLI proto and gate (--analyze --strict-ui --capture-dir) succeed across templates", function()
 		for _, tpl in { "basic", "arena", "tycoon" } do
 			local root = tempDir("proto_" .. tpl)
