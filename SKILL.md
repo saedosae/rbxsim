@@ -22,7 +22,7 @@ Project and overlay paths resolve from your working directory, including `.` and
    - `rbxsim gate <project> [--overlay <staged_dir>] --analyze --capture-dir <dir>/_preview`
    - Runs `luau-lsp analyze` on live or staged project files, boots two players with profiling, and audits `1280x720`, `800x450`, and `667x375` by default. It reports performance budgets and hanging `WaitForChild` counts. It captures `desktop_1280x720.png` first, then `overview.png` and `mobile_667x375.png`. `--mobile-touch` uses touch input for audits below 900 pixels wide and for the mobile capture. `--console` adds Xbox 1280x720 + PS5 1920x1080 audits/captures (`tv_overscan`, `console_small_text`); `--device-matrix` audits and captures desktop, tablet, phone notch (safe insets, `notch_unsafe`, `thumbstick_overlap`), phone SE and both consoles, with `deviceMatrix` in `--json`.
    - **Scene audits:** `--audit-map` (`--strict-map` to fail) reports `floating_prop`, `z_fighting`, `blocked_spawn`, `loose_unanchored`; `--audit-vfx` checks instance/particle budgets and `Highlight`s. `--signal-behavior deferred` matches `SignalBehavior.Deferred`.
-   - **Gameplay budgets:** `--scenario`/`--act` are measured. `--max-frame-instances N` (default 500) and more than 31 `Highlight`s per view are perf flags (fail with `--strict-perf`); more than 255 always fails. `<project>/.rbxsim/smoke.luau` runs automatically when neither `--scenario` nor `--act` is given (`--no-smoke` skips).
+   - **Gameplay budgets:** `--scenario`/`--act` are measured. `--max-frame-instances N` (default 500) and more than 31 `Highlight`s per view are perf flags (fail with `--strict-perf`); more than 255 always fails. `<project>/.rbxsim/smoke.luau` runs automatically when neither `--scenario` nor `--act` is given (`--no-smoke` skips). Never treat an idle-boot `gate PASS` as combat, VFX, or active UI verification — pair `gate` with `.rbxsim/smoke.luau`, `--scenario`, or `--act`.
    - **`SIM GAPS` / `simGaps`:** the game used a real Roblox member rbxsim lacks. Coverage is incomplete; add it to rbxsim, do not change the game.
    - `--analyze-scope touched|all` defaults to `touched` with overlays and `all` otherwise. It checks Luau files under mapped Rojo `$path` roots and reports skipped non-project overlay scripts as `skippedNonProject`. Without overlays, touched scope uses `git diff HEAD` and untracked files, falling back to all mapped roots if Git is unavailable. An empty touched list passes. Untouched diagnostics are reported under `baselineIgnored`, and `--analyze-max N` caps displayed diagnostics at 25 by default.
    - Warnings pass unless you add `--strict-analyze`. Use `--luau-lsp PATH` or `RBXSIM_LUAU_LSP` to pin the analyzer binary.
@@ -81,13 +81,14 @@ Inside `scenario.luau` (`local ctx = ...; local sim = ctx.sim`):
 
 The simulator supplies a built-in `PlayerModule` stub. It supports `Terrain:FillCylinder()`, `ReadVoxels()`, and `WriteVoxels()` along with `Lighting:GetSunDirection()` and `GetMoonDirection()`. GUI and input APIs include `GuiService.ReducedMotionEnabled`, `GuiService:IsTenFootInterface()`, `UserInputService:GetStringForKeyCode()`, and `UserInputService:GetImageForKeyCode()`. The simulator also supports `AvatarEditorService`, `MessagingService`, and `TeleportService:ReserveServer()`. The headless renderer (`renderer/render.py`) and browser viewer (`viewer/index.html`) draw `SurfaceGui` content in perspective on part faces.
 
-When a game calls a Roblox property, signal, or service method that `rbxsim` does not yet implement:
-1. **Never hack the game's `src/`.** Add the missing API in `rbxsim` instead:
+When a game calls a Roblox property, signal, or service method that `rbxsim` does not yet implement (`[rbxsim-gap]` / `SIM GAPS`):
+1. **Never hack the game's `src/`.** Add the missing API in `rbxsim` instead (keep one `rbxsim` owner thread at a time):
    - Missing class property/default -> `src/core/Types.luau`
    - Missing Instance signal -> `events` table in `src/core/Instance.luau`
    - Missing Instance method -> `Methods:<Name>` in `src/core/Instance.luau`
    - Missing Service method/property -> `src/engine/Services.luau`
-2. Re-run `rbxsim selftest` and your game scenario after updating `rbxsim`.
+2. Iterate fast with `RBXSIM_TIER=fast lune run tests/run_all.luau` (~10s), then run the full suite (`rbxsim selftest`) and your game scenario.
+3. Commit cleanly to `rbxsim`, run `powershell -ExecutionPolicy Bypass -File sync-stable.ps1` (promotes to `~/.local/rbxsim-stable` + stamps `BUILD.json`), and if `SKILL.md` changed, copy `rbxsim\SKILL.md` to `~/.agents/skills/rbxsim/SKILL.md` so all harnesses stay in sync.
 
 ## Case-by-Case: When to Use `rbxsim` vs Studio / Blender
 
@@ -99,11 +100,14 @@ When a game calls a Roblox property, signal, or service method that `rbxsim` doe
 | "Is this staged patch safe to merge?" in one command | `rbxsim gate <proj> --overlay <staged> --analyze --strict --baseline boot --fuzz-remotes --diff-overlay --json` | Analyzer, new-only UI/waits, overlay diff and remote exploit fuzz in one boot-pair with a single exit code. |
 | Remote exploit / crash hardening | `rbxsim fuzz <proj> --exploit-remotes` | Finds unguarded `OnServerEvent` handlers and button callbacks. |
 | Slow network or DataStore outage handling | `--latency <ms>` / `--fail-datastore <pattern>` | Injects the fault deterministically; Studio cannot do this repeatably. |
-| HUD / Store / Mobile layout & safe-rail QA | `rbxsim gate --strict-ui --capture-dir _preview` or `rbxsim serve` | Audits `Desktop 1280x720`, `Compact 800x450`, `Phone 667x375` (`Mobile 844x390` in viewer) in seconds without Play Solo boot. |
+| HUD / Store / Mobile / Console layout & safe-rail QA | `rbxsim gate --device-matrix --strict-ui --capture-dir _preview` or `rbxsim serve` | Audits desktop, tablet, phone notch/SE (`notch_unsafe`, `thumbstick_overlap`), Xbox 720p and PS5 1080p (`tv_overscan`, `console_small_text`) in seconds without Studio. |
+| Runtime animation (`Motor6D` / `KeyframeSequence`) QA | `rbxsim capture --anim-sheet` / `sim:auditAnimation(rig)` | Checks joint snaps, detached limbs, floor clipping, priority blending, markers, and pose progression across frames without Studio. |
+| Map detailing & 3D arena geometry QA | `rbxsim gate --audit-map` (`--strict-map`) / `capture --map-sheet` | Catches floating props, Z-fighting, blocked spawns, and loose unanchored parts, and renders a labeled 6-angle server 3D overview (`Overview`, `Top-Down`, `North/East/South/West`). |
+| Particle physics / VFX / `ParticleForge` budget QA | `rbxsim gate --audit-vfx` + `.rbxsim/smoke.luau` / `capture --vfx-sheet` | Exercises `ParticleEngine`, `BulkMoveTo`, per-frame `Instance.new` bursts, and renderable `Highlight` caps (`>31` warn, `>255` fail) before booking Studio. |
 | Gameplay loops, economy, DataStore, remotes, 403 faults | `rbxsim test` / `gate --scenario` / `--fail-assets` | Deterministic Server + N Clients replication, `RemoteEvent`/`RemoteFunction`, `Humanoid`, `PivotTo`, `WeldConstraint`/`Motor6D`, raycasts, `desktop`/`touch`/`gamepad` input. |
 | Rapid mechanic prototyping & live config balancing | `rbxsim proto <dir> --template arena\|basic\|tycoon` + `serve` | 1s Rojo scaffold + instant `--watch` reload (syntax errors keep last working frame) + live `Tune` tab (`Copy as Luau`). |
 | Coarse 3D spawn, arena layout, camera framing | `rbxsim capture --overview` or `serve` FreeCam / 3D picking | Verifies world bounds, walls/spawns/camera rays, and per-pixel part properties without waiting on Studio. |
-| Uploaded meshes, `SurfaceAppearance`, lighting, VFX look, ragdolls | **Roblox Studio (`studioctl`) / Blender** | `rbxsim` uses a software 3D preview and does not evaluate `EditableMesh`, textures, Studio Lighting shaders, or native ragdoll feel. |
+| Uploaded meshes, `SurfaceAppearance`, lighting, VFX look, ragdolls | **Roblox Studio (`studioctl`) / Blender** | `rbxsim` uses a software 3D preview and does not evaluate `EditableMesh`, textures, Studio Lighting shaders, audio, or native ragdoll feel. |
 
 ## When Studio (`studioctl`) Is Still Needed
 
