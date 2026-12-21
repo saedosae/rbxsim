@@ -1784,6 +1784,57 @@ require(shared.Stuck)]],
 		end)
 	end)
 
+	t.slow("sync-stable.ps1 refuses dirty or concurrent promotions and swaps in a complete build", function()
+		local root = tempDir("sync")
+		local repo, dest = root .. "/repo", root .. "/stable"
+		writeFiles(repo, {
+			["sync-stable.ps1"] = fs.readFile(ROOT .. "/sync-stable.ps1"),
+			["src/a.luau"] = "return 1",
+			["src/gone.luau"] = "return 1",
+		})
+		local function git(...: string)
+			local res = process.exec("git", { "-C", repo, "-c", "user.name=t", "-c", "user.email=t@localhost", ... })
+			t.ok(res.ok, res.stderr)
+		end
+		local function promote(code: number, ...: string): string
+			local args = { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", repo .. "/sync-stable.ps1", "-SkipTests" }
+			for _, arg in { "-Destination", dest, ... } do
+				table.insert(args, arg)
+			end
+			local res = process.exec("powershell", args)
+			t.eq(res.code, code, res.stdout .. res.stderr)
+			return res.stdout
+		end
+		local ok, err = pcall(function()
+			git("init", "-q")
+			git("add", "-A")
+			git("commit", "-qm", "one")
+			promote(0)
+			t.eq(serde.decode("json", fs.readFile(dest .. "/BUILD.json")).dirty, false)
+
+			fs.writeFile(repo .. "/src/a.luau", "return 2")
+			fs.removeFile(repo .. "/src/gone.luau")
+			t.contains(promote(1), "uncommitted changes")
+			t.eq(fs.readFile(dest .. "/src/a.luau"), "return 1", "a refused promotion changes nothing")
+
+			-- A promotion killed between its two renames leaves only the .old copy.
+			fs.move(dest, dest .. ".old")
+			t.contains(promote(1), "restored the build before it")
+			t.eq(fs.readFile(dest .. "/src/a.luau"), "return 1")
+
+			promote(0, "-AllowDirty")
+			t.eq(serde.decode("json", fs.readFile(dest .. "/BUILD.json")).dirty, true)
+			t.eq(fs.readFile(dest .. "/src/a.luau"), "return 2")
+			t.ok(not fs.isFile(dest .. "/src/gone.luau"), "removed files leave the stable copy")
+			t.eq(fs.readFile(dest .. ".old/src/a.luau"), "return 1", "the build before stays for a rollback")
+			t.ok(not fs.isDir(dest .. ".new") and not fs.isFile(dest .. ".lock"))
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then
+			error(err, 0)
+		end
+	end)
+
 	t.slow("BUILD.json supplies stable version and unknown builds omit dirty", function()
 		withProject({ ["src/cli.luau"] = "" }, function(root)
 			local function invoke(...)
