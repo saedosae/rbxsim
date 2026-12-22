@@ -590,6 +590,12 @@ function World:addPlayer(name,userId)
 	-- The joining player receives a complete initial snapshot, even with live latency.
 	self.replication:flushJoin(client)
 	client.player:_rawSet("GetJoinData",player.GetJoinData)
+	-- Simulated players belong to no group.
+	for _,p in {player,client.player} do
+		p:_rawSet("IsInGroup",function() return false end)
+		p:_rawSet("GetRankInGroup",function() return 0 end)
+		p:_rawSet("GetRoleInGroup",function() return "Guest" end)
+	end
 	updateDefaultCamera(client)
 	client.player.CharacterAdded:Connect(function() self.scheduler:defer(function() updateDefaultCamera(client) startLocal(client) end) end)
 	client.game.Loaded:Fire()
@@ -669,6 +675,12 @@ function World:removePlayer(key)
 	self.server.services.Players.PlayerRemoving:Fire(player)
 	if player.Character then player.CharacterRemoving:Fire(player.Character) player.Character:Destroy() end
 	player:Destroy()
+	-- The departed machine is gone: drop its connections so teardown runs none of its code.
+	for _,obj in client.game:_rawDescendants() do
+		for _,signals in {obj.__signals,obj.__propSignals,obj.__attrSignals} do
+			for _,sig in signals do sig:Destroy() end
+		end
+	end
 	client.game:Destroy()
 	self.departedGaps=self.departedGaps or {}
 	mergeGaps(self.departedGaps,client.ctx.simGaps)
@@ -804,11 +816,26 @@ samplePeaks=function(world)
 	sampleParticlePeak(world)
 end
 
+-- Instances created since the last call by the busiest VM. Server and clients are separate machines
+-- in Roblox, so their work never adds up into one frame.
+local function heaviestFrame(world)
+	local most=0
+	local function count(vm)
+		local ctx=vm.ctx
+		local created=ctx.instancesCreated or 0
+		most=math.max(most,created-(ctx.frameMark or 0))
+		ctx.frameMark=created
+	end
+	count(world.server)
+	for _,client in world.clients do count(client) end
+	return most
+end
+
 local function sampleBetweenSteps(world)
 	local p,w,mark=world.profiler,world.profiler.measured,world.measureMark
 	local delta=p.instancesCreated-mark.created
 	w.betweenFrameInstances+=delta
-	w.maxFrameInstances=math.max(w.maxFrameInstances,delta)
+	w.maxFrameInstances=math.max(w.maxFrameInstances,heaviestFrame(world))
 	w.maxFrameGetDescendants=math.max(w.maxFrameGetDescendants,p.getDescendants-mark.calls)
 	mark.created,mark.calls=p.instancesCreated,p.getDescendants
 	samplePeaks(world)
@@ -822,8 +849,8 @@ function World:step(dt)
 	-- Startup scripts run between zero-duration steps. Include their calls
 	-- in the next boot frame without charging them to measured gameplay.
 	local calls=if self.booted then p.getDescendants else self.bootCalls or 0
-	local rays,created=p.raycasts,p.instancesCreated
-	if self.measuring then sampleBetweenSteps(self) end
+	local rays=p.raycasts
+	if self.measuring then sampleBetweenSteps(self) else heaviestFrame(self) end
 	for _,client in self.clients do stepDefaultWalk(client,dt) end
 	local run=self.server.services.RunService
 	local phases,t=p.phases,os.clock()
@@ -892,10 +919,11 @@ function World:step(dt)
 	p.maxFrameGetDescendants=math.max(p.maxFrameGetDescendants,p.getDescendants-calls)
 	if not self.booted then self.bootCalls=p.getDescendants end
 	p.maxFrameRaycasts=math.max(p.maxFrameRaycasts,p.raycasts-rays)
-	p.maxFrameInstances=math.max(p.maxFrameInstances,p.instancesCreated-created)
+	local frameInstances=heaviestFrame(self)
+	p.maxFrameInstances=math.max(p.maxFrameInstances,frameInstances)
 	if self.measuring then
 		local w=p.measured
-		w.maxFrameInstances=math.max(w.maxFrameInstances,p.instancesCreated-created)
+		w.maxFrameInstances=math.max(w.maxFrameInstances,frameInstances)
 		w.maxFrameGetDescendants=math.max(w.maxFrameGetDescendants,p.getDescendants-calls)
 		self.measureMark.created,self.measureMark.calls=p.instancesCreated,p.getDescendants
 		samplePeaks(self)
@@ -1733,6 +1761,7 @@ function World:beginMeasuredWindow()
 		peakHighlightsPerView=0,bulkMoveCalls=0,bulkMoveParts=0,peakParticles=0}
 	self.measureMark={created=p.instancesCreated,calls=p.getDescendants,start=p.instancesCreated,
 		classes=table.clone(p.instancesByClass or {}),moves=p.bulkMoveCalls or 0,parts=p.bulkMoveParts or 0}
+	heaviestFrame(self)
 	self.measuring=true
 	samplePeaks(self)
 	return p.measured

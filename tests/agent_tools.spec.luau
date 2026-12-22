@@ -1406,6 +1406,21 @@ stick.Parent = gui
 		end)
 	end)
 
+	t.slow("fuzz points at the game line when an error is raised inside a simulated API", function()
+		withProject({ ["src/server/Main.server.luau"] = [[
+local r = Instance.new("RemoteEvent")
+r.Name = "Bad"
+r.Parent = game:GetService("ReplicatedStorage")
+r.OnServerEvent:Connect(function()
+	workspace.Transparency = 1
+end)
+]] }, function(root)
+			local crash = runJson({ "fuzz", ".", "--exploit-remotes", "--seed", "1", "--steps", "1", "--json" }, 1, root).crashes[1]
+			t.contains(normalize(crash.location), "src/server/Main.server")
+			t.contains(crash.location, ":5")
+		end)
+	end)
+
 	t.slow("gate --console and --device-matrix audit and capture every device preset", function()
 		withProject({ ["src/client/Main.client.luau"] = DEVICE_CLIENT .. [[
 game:GetService("UserInputService").GamepadDisconnected:Connect(function()
@@ -1652,10 +1667,10 @@ end)
 			["empty.luau"] = "-- nothing here\n--[[ still\nnothing ]]\n",
 			["noisy.luau"] = "print('{not json')",
 		}, function(root)
-			local data = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "2", "--json" }, 1, root)
+			local data = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "5", "--json" }, 1, root)
 			t.eq(data.timedOut, true)
-			t.contains(data.error, "timed out after 2s")
-			local iso = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "2", "--isolate", "--json" }, 1, root)
+			t.contains(data.error, "timed out after 5s")
+			local iso = runJson({ "gate", ".", "--overlay", "loop", "--timeout", "15", "--isolate", "--json" }, 1, root)
 			t.eq(iso.crash.timedOut, true)
 			t.contains(iso.crash.physicalPath, "loop/src/server/Main.server.luau")
 			t.contains(runJson({ "gate", ".", "--scenario", "stuck.luau", "--json" }, 1, root).error, "never resumed")

@@ -324,6 +324,43 @@ return function(t)
 		end)
 	end)
 
+	t.test("A departed client runs no code while its VM is torn down", function()
+		withGame(nil, { players = 2 }, function(sim)
+			sim.clients[2]:eval([[
+local f = Instance.new("Folder", workspace)
+f.Destroying:Connect(function() error("teardown ran") end)
+f.AncestryChanged:Connect(function() error("teardown ran") end)
+]])
+			sim:removePlayer(sim.clients[2].name)
+			sim:stepFrames(2)
+			sim:assertNoErrors()
+			t.eq(#sim:getClients(), 1)
+		end)
+	end)
+
+	t.test("maxFrameInstances is the busiest VM, not the sum over players", function()
+		withGame(nil, { players = 4 }, function(sim)
+			sim:beginMeasuredWindow()
+			for _, client in sim.clients do
+				client:eval('task.delay(0.5, function() for _ = 1, 100 do Instance.new("Folder") end end)')
+			end
+			sim:advance(1)
+			local most = sim:getProfile().measured.maxFrameInstances
+			t.ok(most >= 100 and most < 200, "got " .. most)
+		end)
+	end)
+
+	t.test("Players belong to no group", function()
+		withGame(nil, { players = 1 }, function(sim)
+			local code = [[
+local p = game:GetService("Players"):GetPlayers()[1]
+return table.concat({ tostring(p:IsInGroup(7)), p:GetRankInGroup(7), p:GetRoleInGroup(7) }, ",")
+]]
+			t.eq(sim:evalServer(code), "false,0,Guest")
+			t.eq(sim.clients[1]:eval(code), "false,0,Guest")
+		end)
+	end)
+
 	t.test("addPlayer / removePlayer fire PlayerAdded / PlayerRemoving", function()
 		withGame(nil, { players = 1 }, function(sim)
 			t.eq(serverValue(sim, "return _G.joined"), 1)

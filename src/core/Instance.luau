@@ -62,6 +62,7 @@ end
 function Instance.new(className, context)
 	nextId += 1
 	local ctx = context or {}
+	ctx.instancesCreated = (ctx.instancesCreated or 0) + 1
 	local profiler = ctx.profiler
 	if profiler then
 		profiler.instancesCreated = (profiler.instancesCreated or 0) + 1
@@ -1234,6 +1235,25 @@ function Methods:Resume()
 	self.Playing, self.IsPaused = true, false
 	fire(self.__signals, "Resumed", self.SoundId)
 end
+function Methods:CaptureFocus()
+	local ctx = self.__ctx
+	if ctx.focus == self then return end
+	if ctx.focus then ctx.focus:ReleaseFocus() end
+	ctx.focus = self
+	fire(self.__signals, "Focused")
+end
+function Methods:ReleaseFocus(submitted)
+	local ctx = self.__ctx
+	if ctx.focus ~= self then return end
+	ctx.focus = nil
+	fire(self.__signals, "FocusLost", submitted == true, nil)
+end
+function Methods:IsFocused() return self.__ctx.focus == self end
+
+-- TeleportOptions
+function Methods:SetTeleportData(data) rawset(self, "__teleportData", data) end
+function Methods:GetTeleportData() return self.__teleportData end
+
 function Methods:Emit(count)
 	local amount = count or 1
 	self.__emitted = (self.__emitted or 0) + amount

@@ -1453,6 +1453,26 @@ new("TextButton", {Name = "Lost", Text = "Lost", Position = UDim2.fromOffset(0, 
 		end)
 	end)
 
+	t.test("UIStroke outlines text by default and the box only in Border mode", function()
+		local sim, cleanup = boot(nil, { players = 1 })
+		guard(cleanup, function()
+			local client = sim:getClient(1)
+			ui(client, [[
+local sg = new("ScreenGui", {Name = "Strokes"}, sg.Parent)
+for name, mode in { Text = "Contextual", Box = "Border" } do
+	local label = new("TextLabel", {Name = name, Text = "Hi", Size = UDim2.fromOffset(100, 50)}, sg)
+	new("UIStroke", {Thickness = 3, ApplyStrokeMode = Enum.ApplyStrokeMode[mode]}, label)
+end
+new("UIStroke", {Thickness = 3}, new("Frame", {Name = "Panel", Size = UDim2.fromOffset(100, 50)}, sg))
+]])
+			local seen = {}
+			for _, g in Snapshot.capture(sim, "client:1").gui do seen[g.name] = { g.strokeThickness, g.textStrokeThickness } end
+			t.eq(seen.Text, { 0, 3 })
+			t.eq(seen.Box, { 3, 0 })
+			t.eq(seen.Panel, { 3, 0 })
+		end)
+	end)
+
 	t.test("UIListLayout.Wraps starts a new line and AutomaticSize follows it", function()
 		local sim, cleanup = boot(nil, { players = 1 })
 		guard(cleanup, function()

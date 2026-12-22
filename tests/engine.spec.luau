@@ -1024,6 +1024,32 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		cleanup()
 	end)
 
+	t.test("TextBox:CaptureFocus moves focus; TeleportOptions keeps its data", function()
+		local sim, cleanup = bootEmpty()
+		local ok, err = pcall(function()
+			t.eq(sim:evalServer([[
+				local log = {}
+				local function box(name)
+					local b = Instance.new("TextBox")
+					b.Focused:Connect(function() table.insert(log, name .. "+") end)
+					b.FocusLost:Connect(function(enter) table.insert(log, name .. "-" .. tostring(enter)) end)
+					return b
+				end
+				local a, b = box("a"), box("b")
+				a:CaptureFocus() a:CaptureFocus() b:CaptureFocus()
+				table.insert(log, tostring(a:IsFocused()) .. tostring(b:IsFocused()))
+				b:ReleaseFocus(true) b:ReleaseFocus(true)
+				local options = Instance.new("TeleportOptions")
+				options:SetTeleportData({ room = 5 })
+				table.insert(log, tostring(options:GetTeleportData().room))
+				return table.concat(log, " ")
+			]]), "a+ a-false b+ falsetrue b-true 5")
+			sim:assertNoErrors()
+		end)
+		cleanup()
+		if not ok then error(err, 0) end
+	end)
+
 	t.test("Service behaviour: HttpService, CollectionService, Debris, TweenService", function()
 		local sim, cleanup = bootEmpty()
 		local ok, err = pcall(function()

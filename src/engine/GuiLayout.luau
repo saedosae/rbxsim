@@ -1125,11 +1125,19 @@ local function recordToDrawItem(rec: any): any
 		end
 	end
 	local strokeColor, strokeThickness, strokeTransparency = { 0, 0, 0 }, 0, 1
-	local stroke = findChildOfClass(inst, "UIStroke")
-	if stroke and get(stroke, "Enabled", true) ~= false then
-		strokeColor = color3Array(get(stroke, "Color"), { 0, 0, 0 })
-		strokeThickness = get(stroke, "Thickness", 1) * sc
-		strokeTransparency = get(stroke, "Transparency", 0)
+	-- The default ApplyStrokeMode (Contextual) outlines the text of a text object, not its box.
+	local textStroke = { color = { 0, 0, 0 }, thickness = 0, transparency = 1 }
+	local isText = inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")
+	for _, stroke in inst:GetChildren() do
+		if stroke.ClassName ~= "UIStroke" or get(stroke, "Enabled", true) == false then continue end
+		local color = color3Array(get(stroke, "Color"), { 0, 0, 0 })
+		local thickness, transparency = get(stroke, "Thickness", 1) * sc, get(stroke, "Transparency", 0)
+		local mode = get(stroke, "ApplyStrokeMode")
+		if isText and not (mode and mode.Name == "Border") then
+			textStroke = { color = color, thickness = thickness, transparency = transparency }
+		else
+			strokeColor, strokeThickness, strokeTransparency = color, thickness, transparency
+		end
 	end
 	local text, textColor, textTransparency, textSize = "", { 0, 0, 0 }, 1, 0
 	local textScaled, textWrapped, richText, xAlign, yAlign = false, false, false, "Center", "Center"
@@ -1161,6 +1169,9 @@ local function recordToDrawItem(rec: any): any
 		strokeColor = strokeColor,
 		strokeThickness = strokeThickness,
 		strokeTransparency = strokeTransparency,
+		textStrokeColor = textStroke.color,
+		textStrokeThickness = textStroke.thickness,
+		textStrokeTransparency = textStroke.transparency,
 		text = text,
 		textColor = textColor,
 		textTransparency = textTransparency,

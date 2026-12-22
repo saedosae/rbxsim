@@ -10,6 +10,23 @@ local AgentTools = {}
 local Vector2 = Datatypes.Vector2
 local Vector3 = Datatypes.Vector3
 
+-- ".../rbxsim/src/": frames under it are simulator code, not the game's.
+local SIM_SOURCE = string.match(string.gsub(debug.info(1, "s"), "\\", "/"), "^(.*/)engine/[^/]*$") or "\0"
+
+-- Where the game went wrong: an error raised inside a simulated API names the simulator's own line,
+-- so take the first game frame of the trace instead.
+local function gameLocation(message, trace)
+	local at = string.match(message, "^(.-:%d+):")
+	if not at or string.find(string.gsub(at, "\\", "/"), SIM_SOURCE, 1, true) ~= 1 then return at end
+	for frame in string.gmatch(trace or "", "[^\n]+") do
+		local spot = string.match(frame, "^%s*(.-:%d+)")
+		if spot and string.sub(spot, 1, 1) ~= "[" and string.find(string.gsub(spot, "\\", "/"), SIM_SOURCE, 1, true) ~= 1 then
+			return spot
+		end
+	end
+	return at
+end
+
 local function errorMessage(entry)
 	return entry.message or entry.text
 end
@@ -1229,15 +1246,16 @@ function AgentTools.fuzz(sim, opts)
 		-- A handler can interpolate the entire payload into its error text. Group by
 		-- source location when available, preserving every raw message in allCrashes.
 		local line = message:match("^[^\n]+") or message
-		local signature = line:match("^(.-:%d+):") or line:gsub("0x%x+", "0x?")
+		local location = gameLocation(line, if type(event) == "table" then event.trace else nil)
+		local signature = location or line:gsub("0x%x+", "0x?")
 		local entry = { step = actionsRun, kind = kind, target = target, payload = payload, repro = repro,
-			error = message, message = message, vm = vm, script = scriptName, signature = signature }
+			error = message, message = message, vm = vm, script = scriptName, signature = signature, location = location }
 		table.insert(allCrashes, entry)
 		local key = table.concat({kind, target, vm or "?", scriptName or "?", signature}, "|")
 		local group = groups[key]
 		if not group then
 			group = {
-				vm = vm, script = scriptName, signature = signature,
+				vm = vm, script = scriptName, signature = signature, location = location,
 				kind = kind, target = target, errorCount = 0, payloads = Json.array(), step = actionsRun,
 				firstError = message, message = message, error = message, repro = repro, payload = payload,
 			}

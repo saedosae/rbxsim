@@ -1483,6 +1483,12 @@ function drawGui(ctx, g, w, h) {
       let ty = y0 + (bh - totalH) / 2 + i * lh + lh / 2;
       if (g.textYAlign === "Top") ty = y0 + i * lh + lh / 2;
       else if (g.textYAlign === "Bottom") ty = y1 - totalH + i * lh + lh / 2;
+      const tsW = g.textStrokeThickness || 0, tsA = 1 - (g.textStrokeTransparency ?? 1);
+      if (tsW > 0 && tsA > 0) {
+        ctx.strokeStyle = css01a(g.textStrokeColor || [0, 0, 0], tsA);
+        ctx.lineWidth = tsW * 2; ctx.lineJoin = "round";
+        ctx.strokeText(ln, tx, ty);
+      }
       ctx.fillText(ln, tx, ty);
     });
     ctx.textBaseline = "alphabetic";

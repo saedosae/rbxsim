@@ -1225,7 +1225,7 @@ class Renderer:
             g["rect"] = [v * k for v in item["rect"]]
             if item.get("clip"):
                 g["clip"] = [v * k for v in item["clip"]]
-            for key in ("cornerRadius", "strokeThickness", "textSize"):
+            for key in ("cornerRadius", "strokeThickness", "textStrokeThickness", "textSize"):
                 g[key] = float(item.get(key, 0)) * k
             tex = self.draw_gui_item(tex, g)
         z_off = float(sg.get("zOffset", 0.0))
@@ -1520,6 +1520,11 @@ class Renderer:
                     ty = y1 - total_h + i * lh
                 else:
                     ty = y0 + (h - total_h) / 2.0 + i * lh
+                ts_w = float(g.get("textStrokeThickness", 0.0))
+                ts_a = round(255 * group_alpha * clamp(1 - float(g.get("textStrokeTransparency", 1.0))))
+                if ts_w > 0 and ts_a > 0:
+                    d.text((tx, ty), ln, font=font, fill=c255(g.get("textStrokeColor", [0, 0, 0])) + (ts_a,),
+                           stroke_width=max(1, round(ts_w)))
                 d.text((tx, ty), ln, font=font, fill=tcol + (t_a,))
 
         if clip:
