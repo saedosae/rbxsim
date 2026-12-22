@@ -130,11 +130,17 @@ local function newVM(world,role,id)
 	vm.sources={}
 	local function callbackThread(fn)
 		local source=if type(fn)=="function" then debug.info(fn,"s") else nil
-		return world.scheduler:_thread(fn,{vm=vm,script=source and vm.sources[source]})
+		local obj=source and vm.sources[source]
+		return world.scheduler:_thread(fn,{vm=vm,script=obj,run=obj and vm.started[obj]})
 	end
 	ctx.scheduler=setmetatable({
 		spawn=function(_,fn,...) return world.scheduler:spawn(callbackThread(fn),...) end,
 		defer=function(_,fn,...) return world.scheduler:defer(callbackThread(fn),...) end,
+		-- The script run a handler belongs to; disabling the script silences its connections.
+		runOf=function(fn)
+			local obj=vm.sources[debug.info(fn,"s")]
+			return obj and vm.started[obj]
+		end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
 	vm.tweens._scheduler,vm.tweens._deferred=ctx.scheduler,ctx.signalBehavior=="Deferred"
 	ctx.onMutate=function(kind,obj,key,value)
@@ -170,7 +176,8 @@ local globals={math=math,string=string,table=table,bit32=bit32,utf8=utf8,buffer=
 	pairs=pairs,ipairs=ipairs,next=next,pcall=pcall,xpcall=xpcall,assert=assert,error=error,select=select,
 	tonumber=tonumber,tostring=tostring,setmetatable=setmetatable,getmetatable=getmetatable,
 	rawget=rawget,rawset=rawset,rawequal=rawequal,rawlen=rawlen,unpack=unpack,newproxy=newproxy,
-	_VERSION=_VERSION,debug={traceback=debug.traceback,info=debug.info},gcinfo=gcinfo}
+	_VERSION=_VERSION,gcinfo=gcinfo,debug={traceback=debug.traceback,info=debug.info,profilebegin=function() end,
+		profileend=function() end,setmemorycategory=function() return "" end,resetmemorycategory=function() end}}
 local function resolve(world,vm,from,path)
 	local base=(from and from.__logicalFile or ""):match("^(.*)/[^/]*$") or "."
 	local logical=Loader.normalize(base.."/"..path)
@@ -202,7 +209,7 @@ local function installBreadcrumbWriter(world)
 	world.serde=require("@lune/serde")
 	world.writingThreads={}
 	function world.scheduler:resumeThread(thread,...)
-		if coroutine.status(thread)~="suspended" then return false end
+		if coroutine.status(thread)~="suspended" or self:_stopped(thread) then return false end
 		world.writingThreads[thread]=true
 		self.running+=1
 		local ok,value,json=coroutine.resume(thread,...)
@@ -236,13 +243,14 @@ local function environment(world,vm,obj)
 	env.math=vm.math
 	env.Random={new=function(seed) return D.Random.new(seed or vm.random:NextInteger(0,4294967295)) end}
 	env.game,env.workspace,env.script,env._G,env.shared=vm.game,vm.workspace,obj,vm.globals,vm.shared
-	env.task=world.scheduler:makeTaskLib({vm=vm,script=obj})
+	env.task=world.scheduler:makeTaskLib({vm=vm,script=obj,run=obj and vm.started[obj]})
 	env.spawn,env.wait,env.delay=env.task.spawn,env.task.wait,env.task.delay
 	env.Instance={fromExisting=Instance.fromExisting,new=function(class,parent)
 		if type(class)~="string" or not Types.isCreatable(class) then
 			error(string.format('Unable to create an Instance of type "%s"',tostring(class)),2)
 		end
 		local instance=Instance.new(class,vm.ctx)
+		if Types.isNewerClass(class) then Instance.recordGap(instance,"Instance.new","Class") end
 		if parent then instance.Parent=parent end
 		return instance
 	end}
@@ -350,10 +358,11 @@ end
 
 function World:_runScript(vm,obj,code,path)
 	if obj and (vm.started[obj] or obj.Disabled or not obj.Enabled) then return end
-	if obj then vm.started[obj]=true end
+	local run=if obj then {} else nil
+	if obj then vm.started[obj]=run end
 	local fn,err=environment(self,vm,obj).loadstring(code or obj.Source,path or obj.__sourceFile or obj:GetFullName())
 	if not fn then record(self,vm,obj,"error",err,err) return end
-	return self.scheduler:spawn(self.scheduler:_thread(fn,{vm=vm,script=obj}))
+	return self.scheduler:spawn(self.scheduler:_thread(fn,{vm=vm,script=obj,run=run}))
 end
 -- Where Roblox runs a script: Legacy scripts by class and container, others by RunContext.
 local function runsHere(vm,obj)
@@ -373,13 +382,23 @@ local function runsHere(vm,obj)
 	local character=vm.player.Character
 	return obj:IsDescendantOf(s.ReplicatedFirst) or obj:IsDescendantOf(vm.player) or (character~=nil and obj:IsDescendantOf(character))
 end
--- Scripts cloned or parented in at runtime start on the next deferred pass.
+-- Scripts cloned, parented in or enabled at runtime start on the next deferred pass.
 local function startWhenParented(vm)
-	vm.ctx.onScriptParented=function(obj)
+	local function start(obj)
 		if vm.started[obj] or not runsHere(vm,obj) then return end
 		vm.world.scheduler:defer(function()
 			if not vm.removed and not vm.world.destroyed and runsHere(vm,obj) then vm.world:_runScript(vm,obj) end
 		end)
+	end
+	vm.ctx.onScriptParented=start
+	-- Disabling drops the script's threads; enabling it or changing RunContext starts a fresh run.
+	vm.ctx.onScriptToggled=function(obj)
+		local run=vm.started[obj]
+		if run then
+			vm.started[obj]=nil
+			vm.world.scheduler:stopRun(run)
+		end
+		start(obj)
 	end
 end
 
@@ -454,6 +473,13 @@ local ARRIVE_RADIUS=0.05
 local function stepWalkers(world,vm,dt)
 	local list=vm.ctx.walkers
 	if not list or #list==0 or dt<=0 then return end
+	local function isCharacter(part)
+		local model=part:FindFirstAncestorOfClass("Model")
+		for _,client in world.clients do
+			if model and (client.serverPlayer.Character==model or (client.player and client.player.Character==model)) then return true end
+		end
+		return false
+	end
 	for _,hum in table.clone(list) do
 		local walk=hum.__walk
 		local model=hum.Parent
@@ -469,26 +495,25 @@ local function stepWalkers(world,vm,dt)
 		local target=hum.WalkToPart
 		if target then goal=if target.__destroyed then nil else target.CFrame:PointToWorldSpace(goal) end
 		local arrived=false
-		local isPlayer=false
-		for _,client in world.clients do
-			if client.serverPlayer.Character==model or (client.player and client.player.Character==model) then isPlayer=true end
-		end
+		local isPlayer=root~=nil and isCharacter(root)
 		-- Simulated player rigs are anchored by the simulator; any other anchored root stays put, as in Roblox.
 		if root and goal and (isPlayer or not root.Anchored) then
 			local offset=(goal-root.Position)*V.new(1,0,1)
 			local reach=hum.WalkSpeed*dt
 			local dir=if offset.Magnitude>1e-6 then offset.Unit else V.zero
-			local params=D.RaycastParams.new()
-			params.FilterDescendantsInstances={model}
-			params.RespectCanCollide=true
 			local ws=model:FindFirstAncestorOfClass("Workspace")
-			local wall=ws and offset.Magnitude>1e-6 and ws:Raycast(root.Position,dir*math.min(offset.Magnitude,reach+root.Size.Z/2),params)
+			local wall=ws and offset.Magnitude>1e-6
+				and world.physics:walkObstacle(ws,hum,root,dir*math.min(offset.Magnitude,reach+root.Size.Z/2),isCharacter)
 			if not wall then
 				arrived=offset.Magnitude<=math.max(reach,ARRIVE_RADIUS)
 				local position=root.Position+(if arrived then offset else dir*reach)
 				if root.Anchored and ws then
 					-- An anchored rig has no gravity: keep its feet on whatever is below.
-					local height=if hum.RigType==E.HumanoidRigType.R15 then hum.HipHeight+root.Size.Y/2 else 3+hum.HipHeight
+					local height=Physics.standHeight(hum,root)
+					local params=D.RaycastParams.new()
+					params.FilterDescendantsInstances={model}
+					params.RespectCanCollide=true
+					params.CollisionGroup=root.CollisionGroup
 					local ground=ws:Raycast(position,V.new(0,-height-4,0),params)
 					if ground then position=V.new(position.X,ground.Position.Y+height,position.Z) end
 				end
@@ -1636,7 +1661,10 @@ function Client:triggerPrompt(key)
 	local server=self.clientToServer[prompt] or self.serverToClient[prompt] and prompt
 	assert(server,"Prompt is not replicated")
 	server.Triggered:Fire(self.serverPlayer)
-	self.serverToClient[server].Triggered:Fire(self.player)
+	self.world.server.game:GetService("ProximityPromptService").PromptTriggered:Fire(server,self.serverPlayer)
+	local prompt=self.serverToClient[server]
+	prompt.Triggered:Fire(self.player)
+	self.game:GetService("ProximityPromptService").PromptTriggered:Fire(prompt,self.player)
 end
 function Client:fireRemote(key,...)
 	return lookup(self.game,key,"BaseRemoteEvent"):FireServer(...)

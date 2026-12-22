@@ -124,7 +124,8 @@ end
 ---------------------------------------------------------------------------
 
 -- Slab test in local space. Returns (t, localNormal) with t in [0, 1] of dirL, or nil.
-local function rayBoxLocal(o: any, d: any, half: any): (number?, any?)
+-- slope: outward normal of an extra face through the centre, which makes the box a wedge.
+local function rayBoxLocal(o: any, d: any, half: any, slope: any?): (number?, any?)
 	local tmin, tmax = -INF, INF
 	local enterAxis, enterSign = 0, 0
 	for i = 1, 3 do
@@ -154,10 +155,22 @@ local function rayBoxLocal(o: any, d: any, half: any): (number?, any?)
 			end
 		end
 	end
+	if slope then
+		local outside, speed = slope:Dot(o), slope:Dot(d)
+		if math.abs(speed) < EPS then
+			if outside > 0 then return nil end
+		elseif speed < 0 then
+			if -outside / speed > tmin then tmin, enterAxis = -outside / speed, 4 end
+		else
+			tmax = math.min(tmax, -outside / speed)
+		end
+		if tmin > tmax then return nil end
+	end
 	if enterAxis == 0 or tmin < 0 or tmin > 1 then
 		-- origin inside box (Roblox rays don't hit a part they start inside) or out of range
 		return nil
 	end
+	if enterAxis == 4 then return tmin, slope end
 	local n = Vector3.new(
 		enterAxis == 1 and enterSign or 0,
 		enterAxis == 2 and enterSign or 0,
@@ -519,7 +532,9 @@ function Physics:_rayPart(part: any, origin: any, direction: any): (number?, any
 	elseif isA(part, "Part") and shape == "Cylinder" then
 		t, nL = rayCylinderLocal(o, d, math.min(size.Y, size.Z) / 2, size.X / 2)
 	else
-		t, nL = rayBoxLocal(o, d, size / 2)
+		-- A wedge is low at the front (-Z) and full height at the back.
+		local wedge = isA(part, "WedgePart") or (isA(part, "Part") and shape == "Wedge")
+		t, nL = rayBoxLocal(o, d, size / 2, if wedge then Vector3.new(0, size.Z, -size.Y).Unit else nil)
 	end
 	if t == nil then
 		return nil
@@ -1310,6 +1325,78 @@ function Physics:_advance(asm, index, v, dt)
 	return v
 end
 
+---------------------------------------------------------------------------
+-- Humanoids
+---------------------------------------------------------------------------
+
+-- Distance from the root's centre to the ground: R15 HipHeight counts from the root's bottom,
+-- R6 HipHeight is added to the leg length.
+function Physics.standHeight(humanoid: any, root: any): number
+	local leg = 0
+	if enumName(humanoid.RigType) ~= "R15" then
+		local part = humanoid.Parent:FindFirstChild("Left Leg") or humanoid.Parent:FindFirstChild("Right Leg")
+		if part and isA(part, "BasePart") then leg = part.Size.Y end
+	end
+	return leg + root.Size.Y / 2 + humanoid.HipHeight
+end
+
+local function humanoidParams(model, root)
+	return { FilterDescendantsInstances = { model }, RespectCanCollide = true, CollisionGroup = get(root, "CollisionGroup"),
+		__auditGeometry = true } -- CanQuery does not matter for collisions
+end
+
+local function standing(asm, index)
+	local model = asm.root:FindFirstAncestorWhichIsA("Model")
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 or humanoid.PlatformStand or humanoid.Sit then return nil end
+	local state = enumName(humanoid:GetState())
+	if state == "Physics" or state == "Ragdoll" or state == "FallingDown" or state == "Dead" then return nil end
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if not root or index.partToAsm[root] ~= asm then return nil end
+	return humanoid, root, model
+end
+
+-- A living humanoid is held at its standing height above whatever is under its root, so it
+-- steps up anything lower than the root's centre.
+function Physics:_stand(workspace, asm, index, v, before, dt)
+	if v.Y > 0 then return v end
+	local humanoid, root, model = standing(asm, index)
+	if not humanoid then return v end
+	local height = Physics.standHeight(humanoid, root)
+	local position = root.CFrame.Position
+	local from = math.max(before, position.Y)
+	local params = humanoidParams(model, root)
+	for _, p in asm.parts do
+		if not isDescendantOrSelf(p, model) then table.insert(params.FilterDescendantsInstances, p) end
+	end
+	local ground = self:raycast(workspace, Vector3.new(position.X, from, position.Z), Vector3.new(0, position.Y - from - height, 0), params)
+	if not ground then return v end
+	translateAssembly(asm, Vector3.new(0, ground.Position.Y + height - position.Y, 0))
+	return Vector3.new(v.X, 0, v.Z) * math.max(0, 1 - 8 * dt)
+end
+
+-- Collision shapes the simulator only knows as a bounding box.
+local function shapeUnknown(part)
+	if isA(part, "MeshPart") or isA(part, "PartOperation") then return enumName(get(part, "CollisionFidelity")) ~= "Box" end
+	return isA(part, "CornerWedgePart") or enumName(get(part, "Shape")) == "CornerWedge"
+end
+
+-- What stops a humanoid walking by `motion`, or nil. Only a steep face of a fixed part of known shape
+-- counts: Roblox pushes loose parts and other characters aside, and an uncertain case may pass.
+function Physics:walkObstacle(workspace: any, humanoid: any, root: any, motion: any, isCharacter: (any) -> boolean): any?
+	local index = self:_index(workspace)
+	local params = humanoidParams(humanoid.Parent, root)
+	local walkable = math.cos(math.rad(get(humanoid, "MaxSlopeAngle", 89)))
+	for _ = 1, 16 do
+		local hit = self:raycast(workspace, root.Position, motion, params)
+		if not hit then return nil end
+		local part = hit.Instance
+		if index.anchored[part] and hit.Normal.Y < walkable and not shapeUnknown(part) and not isCharacter(part) then return hit end
+		table.insert(params.FilterDescendantsInstances, part)
+	end
+	return nil
+end
+
 function Physics:step(workspace: any, dt: number)
 	if dt <= 0 then return end
 	local index = self:_index(workspace)
@@ -1359,7 +1446,9 @@ function Physics:step(workspace: any, dt: number)
 			for _, p in asm.parts do set(p, "CFrame", delta * p.CFrame) end
 			w *= math.exp(-0.15 * dt)
 		end
+		local before = root.CFrame.Position.Y
 		v = self:_advance(asm, index, v, dt)
+		v = self:_stand(workspace, asm, index, v, before, dt)
 		for _, p in asm.parts do
 			set(p, "AssemblyLinearVelocity", v)
 			set(p, "AssemblyAngularVelocity", w)

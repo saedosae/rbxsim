@@ -40,6 +40,8 @@ function Signal:Connect(fn)
 	assert(type(fn) == "function", "Connect expects a function")
 	local conn = setmetatable({Connected = not self.destroyed, signal = self, fn = fn}, Connection)
 	if conn.Connected then
+		local runOf = self.scheduler and self.scheduler.runOf
+		if runOf then conn.run = runOf(fn) end
 		table.insert(self.connections, conn)
 		if self.pending and not self.delivering then
 			self.delivering = true
@@ -85,6 +87,7 @@ function Signal:Fire(...)
 	if #self.connections == 0 then return end
 	for _, conn in table.clone(self.connections) do
 		if not conn.Connected then continue end
+		if conn.run and conn.run.stopped then detach(conn) continue end
 		local fn = conn.fn
 		if conn.once then detach(conn) end
 		if self.scheduler and self.deferred then

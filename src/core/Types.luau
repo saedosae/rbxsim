@@ -1,4 +1,5 @@
 local D = require("./Datatypes")
+local Api = require("./ApiSnapshot")
 local r = require("@lune/roblox")
 local db = r.getReflectionDatabase()
 local V, V2, CF, E = D.Vector3, D.Vector2, D.CFrame, D.Enum
@@ -9,7 +10,9 @@ local function parent(name)
 	if name == "Instance" then return nil end
 	if not parents[name] then
 		local class = db:GetClass(name)
-		parents[name] = (class and class.Superclass) or "Instance"
+		local newer = Api.classes[name]
+		local super = if class then class.Superclass else newer and newer.super
+		parents[name] = if super and super ~= "Object" then super else "Instance"
 	end
 	return parents[name]
 end
@@ -70,6 +73,7 @@ local runtime = {
 		MoveDirection=V.zero, WalkToPoint=V.zero, CameraOffset=V.zero, FloorMaterial=E.Material.Air},
 	Camera = {ViewportSize=V2.new(1280,720), NearPlaneZ=-0.5},
 	Sound = {SoundId="", IsPlaying=false, IsPaused=false, IsLoaded=true, TimeLength=0, PlaybackLoudness=0},
+	AudioPlayer = {IsPlaying=false}, VideoFrame = {Playing=false},
 	Lighting = {ClockTime=14},
 	Player = {UserId=0, DisplayName="", AccountAge=0, LocaleId="en-us", Neutral=true,
 		CameraMode=E.CameraMode.Classic, CameraMinZoomDistance=0.5, CameraMaxZoomDistance=128},
@@ -88,6 +92,43 @@ for _, name in {"TextLabel","TextButton","TextBox"} do
 	runtime[name] = props
 end
 
+-- Public properties Roblox has and Lune's older database lacks: name -> datatype.
+local newer = {}
+function Types.newerProperties(className)
+	local found = newer[className]
+	if not found then
+		found = {}
+		newer[className] = found
+		local current = className
+		while current do
+			local class = Api.classes[current]
+			for key, kind in (class and class.properties or ""):gmatch("(%S+):(%S+)") do found[key] = kind end
+			current = parent(current)
+		end
+		for current, props in runtime do
+			if Types.isA(className, current) then
+				for key in props do found[key] = nil end
+			end
+		end
+	end
+	return found
+end
+-- True for a real property rbxsim accepts but gives no behaviour; callers record it as a gap.
+function Types.isNewerProperty(className, key)
+	return Types.newerProperties(className)[key] ~= nil
+end
+-- A class the simulator can create but knows only by name.
+function Types.isNewerClass(className)
+	return Api.classes[className] ~= nil and Api.classes[className].super ~= nil
+end
+local zeros = {Bool=false, String="", Float32=0, Float64=0, Int32=0, Int64=0, Vector3=V.zero, Vector2=V2.zero,
+	CFrame=CF.identity, UDim=r.UDim.new(), UDim2=r.UDim2.new(), Color3=r.Color3.new(), NumberRange=r.NumberRange.new(0),
+	NumberSequence=r.NumberSequence.new(0), ColorSequence=r.ColorSequence.new(r.Color3.new(1, 1, 1))}
+-- The dump has no defaults, so an unset newer property reads as the zero of its type.
+function Types.newerDefault(className, key)
+	return zeros[Types.newerProperties(className)[key]]
+end
+
 local function build(name)
 	local class = db:GetClass(name)
 	local props = if class then table.clone(class.DefaultProperties) else {}
@@ -102,8 +143,11 @@ local function build(name)
 			if props[key] == nil then props[key] = value end
 			known[key] = true
 		end
+		local newerClass = Api.classes[current]
+		for key in (newerClass and newerClass.callbacks or ""):gmatch("%S+") do known[key] = true end
 		current = parent(current)
 	end
+	for key in Types.newerProperties(name) do known[key] = true end
 	for key,value in props do props[key] = D.fromRoblox(value) end
 	props.Name = name
 	if name == "RemoteFunction" then known.OnServerInvoke, known.OnClientInvoke = true, true end
@@ -184,12 +228,14 @@ function Types.coerce(className, key, value)
 	local rule = class[key]
 	if rule == nil then
 		rule = if Types.hasProperty(className, key) then true else false
-		local current = className
+		local kind = Types.newerProperties(className)[key]
+		if kind then rule = if kind:sub(1, 5) == "Enum." then enumChecker(kind:sub(6)) else checkers[kind] or true end
+		local current = if kind then nil else className
 		while rule and current do
 			local descriptor = db:GetClass(current)
 			local property = descriptor and descriptor.Properties[key]
 			if property then
-				local kind = property.Datatype
+				kind = property.Datatype
 				rule = if kind:sub(1, 5) == "Enum." then enumChecker(kind:sub(6)) else checkers[kind] or true
 				break
 			end
@@ -209,59 +255,25 @@ function Types.isCreatable(className)
 	local hit = creatable[className]
 	if hit == nil then
 		local class = db:GetClass(className)
-		hit = class ~= nil and not table.find(class.Tags, "NotCreatable") and not table.find(class.Tags, "Service")
+		local newerClass = Api.classes[className]
+		hit = if class then not table.find(class.Tags, "NotCreatable") and not table.find(class.Tags, "Service")
+			else newerClass ~= nil and not newerClass.notCreatable and not newerClass.service
 		creatable[className] = hit
 	end
 	return hit
 end
 
--- Lune's reflection database lists properties only, so real methods and events
--- the sim does not implement come from this short list of commonly used members.
-local knownMembers = {
-	Instance = {Method="ClearAllChildren Clone Destroy FindFirstAncestor FindFirstAncestorOfClass FindFirstAncestorWhichIsA FindFirstChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstDescendant GetActor GetAttribute GetAttributeChangedSignal GetAttributes GetChildren GetDebugId GetDescendants GetFullName GetPropertyChangedSignal GetStyled GetTags HasTag AddTag RemoveTag IsA IsAncestorOf IsDescendantOf IsPropertyModified ResetPropertyToDefault SetAttribute WaitForChild",
-		Event="AncestryChanged AttributeChanged Changed ChildAdded ChildRemoved DescendantAdded DescendantRemoving Destroying StyledPropertiesChanged"},
-	PVInstance = {Method="GetPivot PivotTo"},
-	BasePart = {Method="AngularAccelerationToTorque ApplyAngularImpulse ApplyImpulse ApplyImpulseAtPosition CanCollideWith CanSetNetworkOwnership GetClosestPointOnSurface GetConnectedParts GetJoints GetMass GetNetworkOwner GetNetworkOwnershipAuto GetNoCollisionConstraints GetRootPart GetTouchingParts GetVelocityAtPosition IntersectAsync IsGrounded Resize SetNetworkOwner SetNetworkOwnershipAuto SubtractAsync TorqueToAngularAcceleration UnionAsync",
-		Event="Touched TouchEnded"},
-	Model = {Method="AddPersistentPlayer GetBoundingBox GetExtentsSize GetPersistentPlayers GetScale MoveTo RemovePersistentPlayer ScaleTo"},
-	WorldRoot = {Method="ArePartsTouchingOthers Blockcast BulkMoveTo GetPartBoundsInBox GetPartBoundsInRadius GetPartsInPart IKMoveTo Raycast Shapecast Spherecast"},
-	Humanoid = {Method="AddAccessory ApplyDescription ApplyDescriptionReset BuildRigFromAttachments ChangeState EquipTool GetAccessories GetAppliedDescription GetBodyPartR15 GetLimb GetMoveVelocity GetPlayingAnimationTracks GetState GetStateEnabled LoadAnimation Move MoveTo RemoveAccessories ReplaceBodyPartR15 SetStateEnabled TakeDamage UnequipTools",
-		Event="AnimationPlayed Climbing Died FallingDown FreeFalling GettingUp HealthChanged Jumping MoveToFinished PlatformStanding Ragdoll Running Seated StateChanged StateEnabledChanged Strafing Swimming Touched"},
-	Animator = {Method="ApplyJointVelocities GetPlayingAnimationTracks LoadAnimation RegisterEvaluationParallelCallback StepAnimations", Event="AnimationPlayed"},
-	AnimationController = {Method="GetPlayingAnimationTracks LoadAnimation", Event="AnimationPlayed"},
-	KeyframeSequence = {Method="AddKeyframe GetKeyframes RemoveKeyframe"},
-	Keyframe = {Method="AddMarker AddPose GetMarkers GetPoses RemoveMarker RemovePose"},
-	PoseBase = {Method="AddSubPose GetSubPoses RemoveSubPose"},
-	ParticleEmitter = {Method="Clear Emit"},
-	Explosion = {Event="Hit"},
-	Sound = {Method="Pause Play Resume Stop", Event="DidLoop Ended Loaded Paused Played Resumed Stopped"},
-	GuiObject = {Method="TweenPosition TweenSize TweenSizeAndPosition",
-		Event="InputBegan InputChanged InputEnded MouseEnter MouseLeave MouseMoved MouseWheelBackward MouseWheelForward SelectionGained SelectionLost TouchLongPress TouchPan TouchPinch TouchRotate TouchSwipe TouchTap"},
-	GuiButton = {Event="Activated MouseButton1Click MouseButton1Down MouseButton1Up MouseButton2Click MouseButton2Down MouseButton2Up"},
-	TextBox = {Method="CaptureFocus IsFocused ReleaseFocus", Event="FocusLost Focused ReturnPressedFromOnScreenKeyboard"},
-	BasePlayerGui = {Method="GetGuiObjectsAtPosition"},
-	ScrollingFrame = {Method="ScrollToTop"},
-	Camera = {Method="GetPartsObscuringTarget GetRenderCFrame GetRoll Interpolate ScreenPointToRay SetRoll ViewportPointToRay WorldToScreenPoint WorldToViewportPoint ZoomToExtents"},
-	Player = {Method="ClearCharacterAppearance DistanceFromCharacter GetFriendsOnline GetJoinData GetMouse GetNetworkPing GetRankInGroup GetRoleInGroup IsFriendsWith IsInGroup Kick LoadCharacter Move RequestStreamAroundAsync",
-		Event="CharacterAdded CharacterAppearanceLoaded CharacterRemoving Chatted Idled OnTeleport"},
-	BindableEvent = {Method="Fire", Event="Event"}, BindableFunction = {Method="Invoke"},
-	RemoteEvent = {Method="FireAllClients FireClient FireServer", Event="OnClientEvent OnServerEvent"},
-	UnreliableRemoteEvent = {Method="FireAllClients FireClient FireServer", Event="OnClientEvent OnServerEvent"},
-	RemoteFunction = {Method="InvokeClient InvokeServer"},
-	ClickDetector = {Event="MouseClick MouseHoverEnter MouseHoverLeave RightMouseClick"},
-	ProximityPrompt = {Method="InputHoldBegin InputHoldEnd",
-		Event="PromptButtonHoldBegan PromptButtonHoldEnded PromptHidden PromptShown TriggerEnded Triggered"},
-	Tool = {Method="Activate Deactivate", Event="Activated Deactivated Equipped Unequipped"},
-	Seat = {Method="Sit"}, VehicleSeat = {Method="Sit"},
-	JointInstance = {Method="GetConnectedParts"}, Constraint = {Method="GetConnectedParts"},
-	Attachment = {Method="GetConstraints"},
-}
+function Types.isService(className)
+	local class, newerClass = db:GetClass(className), Api.classes[className]
+	return if class then table.find(class.Tags, "Service") ~= nil else newerClass ~= nil and newerClass.service == true
+end
+
 local memberCache = {}
+local memberKinds = {methods="Method", events="Event", callbacks="Callback"}
 local function knownMember(className, key)
-	local list = knownMembers[className]
-	if not list then return nil end
-	for kind, names in list do
-		if (" " .. names .. " "):find(" " .. key .. " ", 1, true) then return kind end
+	local class = Api.classes[className]
+	for field, kind in if class then memberKinds else {} do
+		if class[field] and (" " .. class[field] .. " "):find(" " .. key .. " ", 1, true) then return kind end
 	end
 	return nil
 end

@@ -4,6 +4,7 @@ local process = require("@lune/process")
 local serde = require("@lune/serde")
 local r = require("@lune/roblox")
 local Instance = require("../core/Instance")
+local Types = require("../core/Types")
 local db = r.getReflectionDatabase()
 local Loader = {}
 
@@ -238,6 +239,7 @@ local function properties(class)
 		for k,p in desc.Properties do map[k]=p.Datatype end
 		desc = desc.Superclass and db:GetClass(desc.Superclass)
 	end
+	for k,kind in Types.newerProperties(class) do map[k]=kind end
 	descriptors[class]=map
 	return map
 end
@@ -413,8 +415,7 @@ function Loader.load(projectPath, game, ctx, opts)
 		else
 			obj=if not parent then game else parent:FindFirstChild(name)
 			if not obj and parent==game then
-				local descriptor=db:GetClass(name)
-				if descriptor and table.find(descriptor.Tags,"Service") then obj=game:GetService(name) end
+				if Types.isService(name) then obj=game:GetService(name) end
 			end
 			if not obj then
 				obj=Instance.new(class,ctx)
