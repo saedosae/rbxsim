@@ -1665,6 +1665,181 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Coverage: humanoids stand at HipHeight, climb steps and ramps, ignore passable things and stop at a wall", function()
+		sandbox({ players = 0 }, function(sim)
+			local got = run(sim, [[
+				local function block(class, size, cf, group)
+					local p = Instance.new(class)
+					p.Size, p.CFrame, p.Anchored = size, cf, true
+					if group then p.CollisionGroup = group end
+					p.Parent = workspace
+					return p
+				end
+				block("Part", Vector3.new(400, 1, 400), CFrame.new(0, -0.5, 0))
+				local function npc(x, z, group)
+					local model = Instance.new("Model")
+					local root = Instance.new("Part")
+					root.Name, root.Size, root.Position = "HumanoidRootPart", Vector3.new(2, 2, 1), Vector3.new(x, 3, z)
+					if group then root.CollisionGroup = group end
+					root.Parent = model
+					local hum = Instance.new("Humanoid")
+					hum.RigType, hum.HipHeight, hum.Parent = Enum.HumanoidRigType.R15, 2, model
+					model.PrimaryPart = root
+					model.Parent = workspace
+					return hum, root
+				end
+				local physics = game:GetService("PhysicsService")
+				physics:RegisterCollisionGroup("Npc")
+				physics:CollisionGroupSetCollidable("Npc", "Npc", false)
+				local idle, idleRoot = npc(-40, 0)
+				block("Part", Vector3.new(4, 1.5, 10), CFrame.new(6, 0.75, 0)) -- step
+				block("WedgePart", Vector3.new(10, 6, 12), CFrame.new(10, 3, 40) * CFrame.Angles(0, math.pi / 2, 0)) -- ramp up to x=16
+				block("Part", Vector3.new(10, 6, 10), CFrame.new(21, 3, 40))
+				block("Part", Vector3.new(1, 10, 10), CFrame.new(6, 5, 80)) -- wall
+				block("MeshPart", Vector3.new(4, 10, 10), CFrame.new(6, 5, 120)) -- could be an arch: the shape is unknown
+				local lanes = { step = { npc(0, 0) }, ramp = { npc(0, 40) }, wall = { npc(0, 80) }, mesh = { npc(0, 120) }, group = { npc(0, 160, "Npc") } }
+				local _, other = npc(8, 160, "Npc")
+				other.Anchored = true
+				local reached, top = {}, {}
+				for name, lane in lanes do
+					top[name] = 0
+					lane[1].MoveToFinished:Connect(function(ok) reached[name] = ok end)
+					lane[1]:MoveTo(Vector3.new(20, 0, lane[2].Position.Z))
+				end
+				for _ = 1, 540 do
+					task.wait()
+					for name, lane in lanes do top[name] = math.max(top[name], lane[2].Position.Y) end
+				end
+				idle.PlatformStand = true
+				local stood = idleRoot.Position.Y
+				task.wait(1)
+				out(math.round(stood * 10), math.round(idleRoot.Position.Y), reached.step, math.round(top.step * 10), reached.ramp,
+					math.round(lanes.ramp[2].Position.Y * 10), reached.wall, reached.mesh, reached.group)
+			]], 620)
+			t.eq(got, { 30, 1, true, 45, true, 90, false, true, true })
+		end)
+	end)
+
+	t.test("Coverage: rays hit the slope of a wedge, not its bounding box", function()
+		local ctx, ws, physics = makeEnv()
+		local wedge = Instance.new("WedgePart", ctx)
+		wedge.Size, wedge.Position, wedge.Anchored, wedge.Parent = Vector3.new(4, 4, 4), Vector3.new(0, 2, 0), true, ws
+		local hit = physics:raycast(ws, Vector3.new(0, 10, 0), Vector3.new(0, -20, 0))
+		t.vec(hit.Position, 0, 2, 0)
+		t.vec(hit.Normal, 0, math.sqrt(0.5), -math.sqrt(0.5))
+		t.vec(physics:raycast(ws, Vector3.new(0, 3, -10), Vector3.new(0, 0, 20)).Position, 0, 3, 1)
+		t.vec(physics:raycast(ws, Vector3.new(0, 3, 10), Vector3.new(0, 0, -20)).Position, 0, 3, 2)
+		t.eq(physics:raycast(ws, Vector3.new(0, 3.5, -10), Vector3.new(0, 0, 10.5)), nil, "above the low front")
+	end)
+
+	t.test("Coverage: API newer than Lune's database is accepted and reported as a gap; typos and wrong types still fail", function()
+		sandbox({ players = 0 }, function(sim)
+			local got = run(sim, [[
+				local corner, emitter, frame = Instance.new("UICorner"), Instance.new("ParticleEmitter"), Instance.new("Frame")
+				local unset = corner.TopLeftRadius
+				corner.TopLeftRadius = UDim.new(0, 8)
+				emitter.FlipbookBlendFrames = true
+				frame.InputSink = Enum.InputSink.All
+				local decal = Instance.new("Decal")
+				local tween = game:GetService("TweenService"):Create(decal, TweenInfo.new(0.1), {Rotation = 90})
+				tween:Play()
+				tween.Completed:Wait()
+				game:GetService("LogService").MessageOut:Connect(function() end)
+				game:GetService("TextChatService").OnIncomingMessage = nil
+				game:GetService("DataStoreService"):GetDataStore("b"):SetAsync("k", buffer.create(4))
+				debug.profilebegin("x")
+				debug.profileend()
+				out(unset == UDim.new(), corner.TopLeftRadius.Offset, emitter.FlipbookBlendFrames, frame.InputSink.Name, decal.Rotation,
+					Enum.PreferredInput.MicroGamepad.Value, Enum.InputSink:FromName("Activate").Value,
+					Instance.new("AudioWindSynthesizer").ClassName, game:GetService("EncodingService").ClassName,
+					(pcall(function() corner.TopLeftRadius = 8 end)), select(2, pcall(function() corner.TopLeftRadius = 8 end)), (pcall(function() corner.TopLeftRadios = UDim.new() end)))
+			]], 20)
+			t.eq({ table.unpack(got, 1, 10) }, { true, 8, true, "All", 90, 3, 1, "AudioWindSynthesizer", "EncodingService", false })
+			t.ok(tostring(got[11]):find("UDim expected, got number", 1, true), tostring(got[11]))
+			t.eq(got[12], false)
+			local gaps = {}
+			for _, gap in sim:getSimGaps() do gaps[gap.className .. "." .. gap.member] = true end
+			for _, name in { "UICorner.TopLeftRadius", "ParticleEmitter.FlipbookBlendFrames", "Frame.InputSink", "Decal.Rotation", "LogService.MessageOut",
+				"AudioWindSynthesizer.Instance.new" } do
+				t.ok(gaps[name], name .. " is reported")
+			end
+			t.eq(gaps["UICorner.TopLeftRadios"], nil)
+			t.eq(#sim:getWarnings(), 0)
+		end)
+	end)
+
+	t.test("Coverage: VideoFrame and AudioPlayer play, pause and stop with their own properties", function()
+		sandbox({ players = 0 }, function(sim)
+			t.eq(run(sim, [[
+				local video, audio, log = Instance.new("VideoFrame"), Instance.new("AudioPlayer"), {}
+				video.Played:Connect(function() table.insert(log, "played") end)
+				video.Paused:Connect(function() table.insert(log, "paused") end)
+				audio:GetPropertyChangedSignal("IsPlaying"):Connect(function() table.insert(log, audio.IsPlaying) end)
+				audio.TimePosition = 2
+				video:Play()
+				local playing = video.Playing
+				video:Pause()
+				audio:Play()
+				audio:Stop()
+				out(playing, video.Playing, audio.IsPlaying, audio.TimePosition, table.unpack(log))
+			]]), { true, false, false, 2, "played", "paused", true, false })
+			t.eq(sim:getSimGaps(), {})
+		end)
+	end)
+
+	t.test("Coverage: ProximityPromptService.PromptTriggered fires on both sides", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:evalServer("local p = Instance.new('ProximityPrompt') p.Name = 'Talk' p.Parent = Instance.new('Part', workspace)")
+			sim:step()
+			local listen = "game:GetService('ProximityPromptService').PromptTriggered:Connect(function(p, who) _G.hit = {p.Name, who.Name} end)"
+			sim:evalServer(listen)
+			client:eval(listen)
+			client:triggerPrompt("Talk")
+			t.eq({ sim.server.globals.hit, client.globals.hit }, { { "Talk", client.name or client.Name }, { "Talk", client.name or client.Name } })
+			t.eq(sim:getSimGaps(), {})
+		end)
+	end)
+
+	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/shared/Local.client.luau"] = "",
+			["src/server/Late.server.luau"] = [[
+				_G.runs = (_G.runs or 0) + 1
+				workspace.Beacon:GetAttributeChangedSignal("Ping"):Connect(function() _G.pings = (_G.pings or 0) + 1 end)
+				task.spawn(function() while true do task.wait() _G.ticks = (_G.ticks or 0) + 1 end end)
+				workspace:WaitForChild("Never")
+			]],
+			["src/server/Late.meta.json"] = [[{"properties":{"Disabled":true}}]],
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 0 })
+			local ok, err = pcall(function()
+				local g = sim.server.globals
+				sim:stepFrames(3)
+				t.eq(g.runs, nil)
+				sim:evalServer("game.ServerScriptService.Late.Disabled = false")
+				sim:stepFrames(5)
+				t.eq(g.runs, 1)
+				t.ok(g.ticks >= 3)
+				sim:evalServer("game.ServerScriptService.Late.Enabled = false workspace.Beacon:SetAttribute('Ping', 1)")
+				local ticks = g.ticks
+				sim:stepFrames(5)
+				t.eq({ g.ticks, g.pings or 0, #sim:getHangingWaits() }, { ticks, 0, 0 })
+				sim:evalServer("game.ServerScriptService.Late.Enabled = true")
+				sim:stepFrames(2)
+				sim:evalServer("workspace.Beacon:SetAttribute('Ping', 2)")
+				t.eq({ g.runs, g.pings }, { 2, 1 })
+				ticks = g.ticks
+				sim:stepFrames(4)
+				t.eq(g.ticks, ticks + 4, "only the new run's loop is alive")
+				sim:assertNoErrors()
+			end)
+			sim:destroy()
+			if not ok then error(err, 0) end
+		end)
+	end)
+
 	t.test("Fidelity: context actions sink by default and the newest binding wins a priority tie", function()
 		sandbox({ players = 1 }, function(sim)
 			local client = sim:getClient(1)

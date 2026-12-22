@@ -31,12 +31,29 @@ function Scheduler:_thread(fn, label)
 			self:_error(err, debug.traceback(tostring(err), 2), label)
 		end, ...)
 	end)
+	-- A script that disables itself may still start threads before it yields; those are not stopped.
+	if type(label) == "table" and label.run and label.run.stopped then label = { vm = label.vm, script = label.script } end
 	self.contexts[thread] = label
 	return thread
 end
 
+-- Roblox drops the threads of a disabled script: whatever is waiting never resumes.
+function Scheduler:_stopped(thread)
+	local label = self.contexts[thread]
+	return type(label) == "table" and label.run ~= nil and label.run.stopped == true
+end
+
+function Scheduler:stopRun(run)
+	run.stopped = true
+	local threads = {}
+	for thread, label in self.contexts do
+		if type(label) == "table" and label.run == run and coroutine.status(thread) == "suspended" then table.insert(threads, thread) end
+	end
+	for _, thread in threads do self:cancel(thread) end
+end
+
 function Scheduler:resumeThread(thread, ...)
-	if coroutine.status(thread) ~= "suspended" then return false end
+	if coroutine.status(thread) ~= "suspended" or self:_stopped(thread) then return false end
 	self.running += 1
 	local ok, err = coroutine.resume(thread, ...)
 	self.running -= 1
@@ -57,7 +74,8 @@ function Scheduler:spawn(fn, ...)
 	return thread
 end
 
--- Roblox drops a deferred chain that keeps re-deferring itself instead of hanging the frame.
+-- Roblox drops a deferred chain that keeps re-deferring itself instead of hanging the frame. The limit
+-- covers task.defer as well as events, and is 80 (staff, devforum 1688115 and 1688124; the docs still say 10).
 local MAX_DEFER_DEPTH = 80
 
 function Scheduler:defer(fn, ...)
