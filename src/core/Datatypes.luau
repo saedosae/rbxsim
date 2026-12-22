@@ -1,5 +1,6 @@
 local roblox = require("@lune/roblox")
 local datetime = require("@lune/datetime")
+local Api = require("./ApiSnapshot")
 local D = {}
 -- Roblox stores Vector3 as three 32-bit floats compared by value, so equal vectors are the
 -- same table key. Interning on Luau's native vector gives both; weak values keep it bounded.
@@ -287,6 +288,15 @@ local function enumProxy(name)
 	if not ok then real = nil end
 	local extras, unknown = {}, {}
 	local proxy = {}
+	local function item(key, id)
+		local made = setmetatable({Name = key, Value = id, EnumType = proxy}, {
+			__type = "EnumItem", __sim = true, __tostring = function() return "Enum." .. name .. "." .. key end,
+		})
+		table.insert(extras, made)
+		return made
+	end
+	-- Items Roblox added after Lune's reflection database.
+	for key, id in (Api.enums[name] or ""):gmatch("(%w+):(%-?%d+)") do rawset(proxy, key, item(key, tonumber(id))) end
 	function proxy:GetEnumItems()
 		local items = {}
 		for _, item in if real then real:GetEnumItems() else {} do table.insert(items, self[item.Name]) end
@@ -307,18 +317,14 @@ local function enumProxy(name)
 		__index = function(self, key)
 			local found, value = pcall(lookup, real, key)
 			if not found or value == nil then
-				-- Newer than the reflection database, or a typo that errors in Roblox: never cached
-				-- on the proxy, so every VM that touches it can report it.
+				-- Newer than the API snapshot, or a typo that errors in Roblox: never cached on the
+				-- proxy, so every VM that touches it can report it.
 				if D.onUnknownEnum then D.onUnknownEnum(name, key) end
 				if unknown[key] then return unknown[key] end
 				local id = 0
 				for i = 1, #key do id = (id * 131 + string.byte(key, i)) % 2147483647 end
-				value = setmetatable({Name = key, Value = id, EnumType = self}, {
-					__type = "EnumItem", __sim = true, __tostring = function() return "Enum." .. name .. "." .. key end,
-				})
-				table.insert(extras, value)
-				unknown[key] = value
-				return value
+				unknown[key] = item(key, id)
+				return unknown[key]
 			end
 			rawset(self, key, value)
 			return value

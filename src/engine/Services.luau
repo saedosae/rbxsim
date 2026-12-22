@@ -4,6 +4,7 @@ local Json=require("../core/Json")
 local Instance=require("../core/Instance")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
+local Types=require("../core/Types")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
 local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
@@ -157,6 +158,7 @@ local function storage(s,world)
 			return key
 		end
 		local function cannotStore(value)
+			if type(value)=="buffer" then return value end
 			error("104: Cannot store "..D.scriptTypeof(value).." in data store. Data stores can only accept valid UTF-8 characters.",0)
 		end
 		local function storable(value)
@@ -619,11 +621,9 @@ function Services.build(ctx)
 	local game=Instance.new("DataModel",ctx)
 	ctx.game=game
 	local s={}
-	local db=r.getReflectionDatabase()
 	function game:GetService(name)
 		if not s[name] then
-			local class=db:GetClass(name)
-			assert(class and table.find(class.Tags,"Service"),"Unknown service "..tostring(name))
+			assert(Types.isService(name),"Unknown service "..tostring(name))
 			s[name]=create(ctx,name,self)
 		end
 		return s[name]

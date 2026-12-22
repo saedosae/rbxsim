@@ -16,11 +16,11 @@ local events = {
 	Humanoid="Died HealthChanged Running StateChanged MoveToFinished Jumping FreeFalling Seated AnimationPlayed",
 	Animator="AnimationPlayed", AnimationController="AnimationPlayed",
 	BaseRemoteEvent="OnServerEvent OnClientEvent", BindableEvent="Event",
-	Sound="Ended Stopped Played Paused Resumed DidLoop Loaded",
+	Sound="Ended Stopped Played Paused Resumed DidLoop Loaded", VideoFrame="Played Paused",
 	ClickDetector="MouseClick RightMouseClick MouseHoverEnter MouseHoverLeave",
 	ProximityPrompt="Triggered TriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 	Player="CharacterAdded CharacterRemoving Chatted Idled",
-	Explosion="Hit",
+	Explosion="Hit", ProximityPromptService="PromptTriggered",
 }
 local eventCache = {}
 local function hasEvent(class, key)
@@ -488,6 +488,25 @@ local function methodFor(className, key)
 	return hit
 end
 
+-- A real Roblox member the simulator does not cover: reported as incomplete coverage.
+local function recordGap(self, key: string, kind: string?)
+	local ctx = self.__ctx
+	local gaps = ctx.simGaps
+	if not gaps then
+		gaps = {}
+		ctx.simGaps = gaps
+	end
+	local id = self.__className .. ":" .. key
+	local gap = gaps[id]
+	if gap then
+		gap.count += 1
+	else
+		gaps[id] = {className=self.__className, member=key, kind=kind, count=1, samplePath=self:GetFullName()}
+	end
+end
+
+Instance.recordGap = recordGap
+
 function Instance:__index(key)
 	if type(key) == "string" and key:sub(1,2) == "__" then return nil end
 	local method = methodFor(self.__className, key)
@@ -530,6 +549,10 @@ function Instance:__index(key)
 	if value ~= nil then return value end
 	if self.__signals[key] or hasEvent(self.ClassName, key) then return signal(self, self.__signals, key) end
 	if Types.hasProperty(self.ClassName, key) then
+		if Types.isNewerProperty(self.__className, key) then
+			recordGap(self, key, "Property")
+			return Types.newerDefault(self.__className, key)
+		end
 		local ctx = self.__ctx
 		if ctx.trackNilProps then
 			local reads = ctx.nilPropReads
@@ -548,19 +571,9 @@ function Instance:__index(key)
 	if child then return child end
 	local real, kind = Types.isReflectedMember(self.__className, key)
 	if real then
-		local ctx = self.__ctx
-		local gaps = ctx.simGaps
-		if not gaps then
-			gaps = {}
-			ctx.simGaps = gaps
-		end
-		local id = self.__className .. ":" .. tostring(key)
-		local gap = gaps[id]
-		if gap then
-			gap.count += 1
-		else
-			gaps[id] = {className=self.__className, member=key, kind=kind, count=1, samplePath=self:GetFullName()}
-		end
+		recordGap(self, key, kind)
+		-- Connecting to an event that never fires here is harmless; calling a missing method is not.
+		if kind == "Event" then return signal(self, self.__signals, key) end
 		error(string.format('[rbxsim-gap] %s is a real Roblox %s of %s "%s" not yet implemented in rbxsim (fix rbxsim, do not patch game src)',
 			tostring(key), kind or "member", self.__className, self:GetFullName()), 2)
 	end
@@ -656,6 +669,9 @@ function Methods:_rawSet(key, value, silent)
 		for _, update in updates do changed(self, table.unpack(update)) end
 		mutate(self, "prop", key, value, old)
 	end
+	if kind == "Script" and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
+		self.__ctx.onScriptToggled(self)
+	end
 end
 
 function Instance:__newindex(key, value)
@@ -666,6 +682,7 @@ function Instance:__newindex(key, value)
 		local ok, result = Types.coerce(self.__className, key, value)
 		if ok then
 			value = result
+			if Types.isNewerProperty(self.__className, key) then recordGap(self, key, "Property") end
 		elseif result then
 			-- rbxsim has no default for this property, so the game read nil from it: writing that back
 			-- (save, change, restore) is not the game's mistake.
@@ -1222,17 +1239,23 @@ for _, method in {"FireServer","FireClient","FireAllClients","InvokeServer","Inv
 	end
 end
 
+-- Sound, VideoFrame and AudioPlayer share method names, not properties.
 function Methods:Play()
-	self.Playing, self.IsPaused = true, false
-	fire(self.__signals, "Played", self.SoundId)
+	if self:IsA("AudioPlayer") then return self:_rawSet("IsPlaying", true) end
+	self.Playing = true
+	if self:IsA("Sound") then self.IsPaused = false end
+	fire(self.__signals, "Played", self.__props.SoundId or self.__props.Video)
 end
 function Methods:Stop()
+	-- AudioPlayer keeps its TimePosition.
+	if self:IsA("AudioPlayer") then return self:_rawSet("IsPlaying", false) end
 	self.Playing, self.IsPaused, self.TimePosition = false, false, 0
 	fire(self.__signals, "Stopped", self.SoundId)
 end
 function Methods:Pause()
-	self.Playing, self.IsPaused = false, true
-	fire(self.__signals, "Paused", self.SoundId)
+	self.Playing = false
+	if self:IsA("Sound") then self.IsPaused = true end
+	fire(self.__signals, "Paused", self.__props.SoundId or self.__props.Video)
 end
 function Methods:Resume()
 	self.Playing, self.IsPaused = true, false
