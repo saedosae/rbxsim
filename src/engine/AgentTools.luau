@@ -14,23 +14,39 @@ local function errorMessage(entry)
 	return entry.message or entry.text
 end
 
-local function evaluate(sim, receiver, eval, code)
+local EVAL_SECONDS = 10
+
+-- Runs `code` to its end and returns what it returned, stepping the simulation while it waits.
+-- eval alone returns at the first yield, which would hide a later error or result.
+local function evaluate(sim, receiver, eval, code, fps)
+	assert(code:match("%S"), "Expected Luau code")
 	local before = #sim:getErrors()
-	local result = eval(receiver, code)
+	local slot = nil
+	if pcall(Luau.compile, code) then
+		slot = eval(receiver, "local slot = {} task.spawn(function() slot.values = table.pack((function(...) "
+			.. code .. "\nend)()) end) return slot")
+		for _ = 1, EVAL_SECONDS * fps do
+			if slot.values or #sim:getErrors() > before then break end
+			sim:step(1 / fps)
+		end
+	else
+		eval(receiver, code) -- records the syntax error
+	end
 	local errors = sim:getErrors()
 	if #errors > before then
 		error(errorMessage(errors[before + 1]), 0)
 	end
-	return result
+	assert(slot and slot.values, "Code is still running after " .. EVAL_SECONDS .. " simulated seconds (use task.spawn for background work)")
+	return table.unpack(slot.values, 1, slot.values.n)
 end
 
-local function checkAssertion(sim, receiver, eval, code)
+local function checkAssertion(sim, receiver, eval, code, fps)
 	local expression = "return (" .. code .. ")"
 	-- Check syntax before evaluating so a valid statement chunk leaves no probe error.
 	if pcall(Luau.load, expression) then
 		code = expression
 	end
-	local result = evaluate(sim, receiver, eval, code)
+	local result = evaluate(sim, receiver, eval, code, fps)
 	assert(result, "Assertion failed")
 	return result
 end
@@ -38,9 +54,6 @@ end
 local clientCommands = {
 	clickGui = "clickGui",
 	clickText = "clickText",
-	key = "pressKey",
-	keyDown = "keyDown",
-	keyUp = "keyUp",
 	mode = "setInputMode",
 	device = "setDevicePreset",
 	controller = "setControllerProfile",
@@ -197,9 +210,9 @@ local function runAction(sim, token, opts)
 	elseif command == "removePlayer" then
 		return sim:removePlayer(tonumber(arg) or arg)
 	elseif command == "evalServer" then
-		return evaluate(sim, sim, sim.evalServer, arg)
+		return evaluate(sim, sim, sim.evalServer, arg, fps)
 	elseif command == "assert" then
-		return checkAssertion(sim, sim, sim.evalServer, arg)
+		return checkAssertion(sim, sim, sim.evalServer, arg, fps)
 	elseif command == "snap" then
 		local capture = assert(opts.capture, "No capture callback supplied")
 		local parent = arg:match("^(.*[/\\])[^/\\]+$")
@@ -228,6 +241,14 @@ local function runAction(sim, token, opts)
 	end
 
 	local client = sim.clients[opts.clientIdx or 1]
+	if command == "key" or command == "keyDown" or command == "keyUp" then
+		assert(client, "Client not found")
+		-- An unknown name dispatches KeyCode.Unknown, which no handler listens to.
+		local down = if command == "keyUp" then client:keyUp(arg) else client:keyDown(arg)
+		assert(down.KeyCode.Name ~= "Unknown", "Unknown key: " .. arg)
+		if command == "key" then client:keyUp(arg) end
+		return
+	end
 	local method = clientCommands[command]
 	if method then
 		assert(client, "Client not found")
@@ -296,6 +317,8 @@ local function runAction(sim, token, opts)
 		local x, y = arg:match("^([^,]+),([^,]+)$")
 		x, y = tonumber(x), tonumber(y)
 		assert(x and y, "Expected coordinates x,y")
+		assert(x >= 0 and y >= 0 and x < client.viewport.X and y < client.viewport.Y,
+			string.format("Point %s,%s is outside the %dx%d viewport", tostring(x), tostring(y), client.viewport.X, client.viewport.Y))
 		if command == "click" then
 			return client:clickScreen(x, y)
 		end
@@ -322,10 +345,10 @@ local function runAction(sim, token, opts)
 		return fireRemote(client, arg)
 	elseif command == "eval" then
 		assert(client, "Client not found")
-		return evaluate(sim, client, client.eval, arg)
+		return evaluate(sim, client, client.eval, arg, fps)
 	elseif command == "assertClient" then
 		assert(client, "Client not found")
-		return checkAssertion(sim, client, client.eval, arg)
+		return checkAssertion(sim, client, client.eval, arg, fps)
 	end
 	error("Unknown action: " .. command, 0)
 end
@@ -385,6 +408,7 @@ function AgentTools.runActions(sim, actions, opts)
 			log[step] = { step = step, action = token, ok = true, result = sanitize(result) }
 		end
 	end
+	if #log == 0 then return { ok = false, stepsRun = 0, log = log, error = "--act contains no actions" } end
 	return { ok = true, stepsRun = #log, log = log }
 end
 
@@ -614,9 +638,34 @@ local function inspectDatastore(sim)
 	return { total = #entries, failedCount = failedCount, failed = failed }
 end
 
+-- Pending WaitForChild calls plus modules whose require() can never return: their owner thread is
+-- parked on something other than a timer or a WaitForChild (which is already listed).
+function AgentTools.pendingWaits(sim)
+	local waits, accounted = sim:getHangingWaits(), {}
+	for _, w in waits do
+		if w.thread then accounted[w.thread] = true end
+	end
+	for _, timer in sim.scheduler and sim.scheduler.timers or {} do accounted[timer.thread] = true end
+	local vms = { sim.server }
+	for _, client in sim.clients do table.insert(vms, client) end
+	local stuck = {}
+	for _, vm in vms do
+		for module, loading in vm.loading or {} do
+			if not accounted[loading.owner] then
+				table.insert(stuck, { vmId = vm.id, parent = module, name = "require()", kind = "require" })
+			end
+		end
+	end
+	table.sort(stuck, function(x, y)
+		return x.vmId .. x.parent:GetFullName() < y.vmId .. y.parent:GetFullName()
+	end)
+	for _, w in stuck do table.insert(waits, w) end
+	return waits
+end
+
 local function collectWaits(sim)
 	local waits = Json.array()
-	for _, w in sim:getHangingWaits() do
+	for _, w in AgentTools.pendingWaits(sim) do
 		local parentPath = nil
 		if w.parent ~= nil and type(w.parent) ~= "string" then
 			local ok, path = pcall(function() return w.parent:GetFullName() end)
@@ -624,7 +673,7 @@ local function collectWaits(sim)
 		end
 		table.insert(waits, {
 			parent = tostring(w.parent or ""), parentPath = parentPath, name = tostring(w.childName or w.name or ""),
-			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil,
+			startedAt = w.startedAt, timeout = w.timeout, vmId = w.vmId and tostring(w.vmId) or nil, kind = w.kind,
 		})
 	end
 	return Fingerprint.tagWaits(waits)
@@ -634,6 +683,10 @@ local function buildHints(sim, waits, failedAssets, datastore, latencyMs)
 	local hints = Json.array()
 	local now = sim.scheduler and sim.scheduler.now or 0
 	for _, w in waits do
+		if w.kind == "require" then
+			table.insert(hints, string.format("require of %s never returned: the module yields and nothing resumes it.", w.parentPath or w.parent))
+			continue
+		end
 		local age = if type(w.startedAt) == "number" then string.format(" for %.1fs", now - w.startedAt) else ""
 		table.insert(hints, string.format(
 			"WaitForChild(%q) on %s has been pending%s: create or replicate that child, fix the name, or pass a timeout.",
@@ -756,6 +809,36 @@ local function missing(from, other)
 	local out = Json.array()
 	for key in from do
 		if other[key] == nil then table.insert(out, key) end
+	end
+	table.sort(out)
+	return out
+end
+
+-- One entry per script + message with addresses, chunk paths and line numbers removed, then one per distinct
+-- raw position. An overlay changes the chunk path and shifts lines, so raw text would report old errors as new.
+local function errorIndex(entries)
+	local index, positions = {}, {}
+	for _, entry in entries do
+		local raw = tostring(errorMessage(entry)):gsub("0x%x+", "0x?")
+		local key = tostring(entry.script) .. "|" .. raw:gsub('%[string "[^"]*"%]:%d+', "[script]")
+		local seen = positions[key]
+		if not seen then
+			seen = { count = 0 }
+			positions[key] = seen
+		end
+		if not seen[raw] then
+			seen[raw] = true
+			seen.count += 1
+			index[key .. "#" .. seen.count] = errorMessage(entry)
+		end
+	end
+	return index
+end
+
+local function missingErrors(from, other)
+	local out = Json.array()
+	for key, message in from do
+		if other[key] == nil then table.insert(out, message) end
 	end
 	table.sort(out)
 	return out
@@ -944,16 +1027,15 @@ function AgentTools.diff(baselineSim, patchedSim, opts)
 	-- Audit first: callbacks that throw while the viewport resizes must land in the error diff.
 	local beforeAudit = auditIssues(baselineSim, resolutions, opts and opts.baseAudits)
 	local afterAudit = auditIssues(patchedSim, resolutions, opts and opts.patchedAudits)
-	local beforeErrors = indexed(baselineSim:getErrors(), errorMessage)
-	local afterErrors = indexed(patchedSim:getErrors(), errorMessage)
-	local errors = { added = missing(afterErrors, beforeErrors), fixed = missing(beforeErrors, afterErrors) }
+	local beforeErrors, afterErrors = errorIndex(baselineSim:getErrors()), errorIndex(patchedSim:getErrors())
+	local errors = { added = missingErrors(afterErrors, beforeErrors), fixed = missingErrors(beforeErrors, afterErrors) }
 	local addedFps = missing(afterAudit, beforeAudit)
 	local addedIssues = Json.array()
 	for _, fp in addedFps do table.insert(addedIssues, afterAudit[fp]) end
 	local uiAudit = { added = addedFps, fixed = missing(beforeAudit, afterAudit), addedIssues = addedIssues }
 
 	local beforeWaits, afterWaits = waitIndex(baselineSim), waitIndex(patchedSim)
-	local waits = change(#baselineSim:getHangingWaits(), #patchedSim:getHangingWaits())
+	local waits = change(#AgentTools.pendingWaits(baselineSim), #AgentTools.pendingWaits(patchedSim))
 	waits.baseline, waits.patched = waits.before, waits.after
 	waits.added, waits.removed = missing(afterWaits, beforeWaits), missing(beforeWaits, afterWaits)
 
@@ -1254,6 +1336,8 @@ function AgentTools.fuzz(sim, opts)
 			if deny and globMatch(deny, desc, path) then continue end
 			table.insert(remotes, desc)
 		end
+		assert(#remotes > 0 or not (allow and #allow > 0), "No remote matches --allow-remote " .. table.concat(
+			if type(opts.allowRemotes) == "table" then opts.allowRemotes else { tostring(opts.allowRemotes) }, ", "))
 		table.sort(remotes, function(a, b)
 			return a:GetFullName() < b:GetFullName()
 		end)
@@ -1328,5 +1412,7 @@ function AgentTools.fuzz(sim, opts)
 		crashCount = #allCrashes, crashes = crashes, allCrashes = allCrashes,
 	}
 end
+
+AgentTools.evaluate = evaluate
 
 return AgentTools
