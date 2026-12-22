@@ -82,6 +82,18 @@ return function(t)
 		t.ok(Types.isA("MeshPart", "FormFactorPart"))
 	end)
 
+	t.test("Trail:Clear works, and restoring a property rbxsim has no default for is harmless", function()
+		local trail = Instance.new("Trail", {})
+		trail:Clear()
+		local player = Instance.new("Player", {})
+		t.eq(player.CameraMinZoomDistance, 0.5)
+		t.throws(function() player.CameraMinZoomDistance = nil end, "number expected, got nil")
+		local label = Instance.new("TextLabel", {})
+		local missing = label.MaxVisibleGraphemes
+		if missing == nil then label.MaxVisibleGraphemes = missing end
+		t.throws(function() label.TextSize = nil end, "number expected, got nil")
+	end)
+
 	t.test("Types.defaultsFor returns independent copies with runtime defaults", function()
 		local a = Types.defaultsFor("Humanoid")
 		t.eq(a.Health, 100)

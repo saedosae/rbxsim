@@ -463,9 +463,9 @@ end
 -- Methods whose names are also likely child names ("Play", "Clear", "Move") exist only on the
 -- classes that have them, so menu.Play still finds the button.
 local methodClasses = {
-	Play="Sound VideoFrame", Stop="Sound", Pause="Sound VideoFrame", Resume="Sound", Fire="BindableEvent", Invoke="BindableFunction",
+	Play="Sound VideoFrame AudioPlayer", Stop="Sound AudioPlayer", Pause="Sound VideoFrame", Resume="Sound", Fire="BindableEvent", Invoke="BindableFunction",
 	FireServer="BaseRemoteEvent", FireClient="BaseRemoteEvent", FireAllClients="BaseRemoteEvent",
-	InvokeServer="RemoteFunction", InvokeClient="RemoteFunction", Emit="ParticleEmitter", Clear="ParticleEmitter",
+	InvokeServer="RemoteFunction", InvokeClient="RemoteFunction", Emit="ParticleEmitter", Clear="ParticleEmitter Trail",
 	Move="Humanoid Player", MoveTo="Humanoid Model", GetState="Humanoid", ChangeState="Humanoid", TakeDamage="Humanoid",
 }
 local methodCache = {}
@@ -667,6 +667,9 @@ function Instance:__newindex(key, value)
 		if ok then
 			value = result
 		elseif result then
+			-- rbxsim has no default for this property, so the game read nil from it: writing that back
+			-- (save, change, restore) is not the game's mistake.
+			if value == nil and self.__props[key] == nil then return end
 			error(result, 2)
 		elseif self.__props[key] == nil and type(value) ~= "function" then
 			error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.__className, self:GetFullName()), 2)
