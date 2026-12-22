@@ -1759,9 +1759,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(got[12], false)
 			local gaps = {}
 			for _, gap in sim:getSimGaps() do gaps[gap.className .. "." .. gap.member] = true end
-			for _, name in { "UICorner.TopLeftRadius", "ParticleEmitter.FlipbookBlendFrames", "Frame.InputSink", "Decal.Rotation", "LogService.MessageOut",
-				"AudioWindSynthesizer.Instance.new" } do
+			for _, name in { "UICorner.TopLeftRadius", "LogService.MessageOut", "AudioWindSynthesizer.Instance.new" } do
 				t.ok(gaps[name], name .. " is reported")
+			end
+			-- Stored and read back like any other property rbxsim does not simulate: nothing to report.
+			for _, name in { "ParticleEmitter.FlipbookBlendFrames", "Frame.InputSink" } do
+				t.eq(gaps[name], nil, name)
 			end
 			t.eq(gaps["UICorner.TopLeftRadios"], nil)
 			t.eq(#sim:getWarnings(), 0)

@@ -682,7 +682,6 @@ function Instance:__newindex(key, value)
 		local ok, result = Types.coerce(self.__className, key, value)
 		if ok then
 			value = result
-			if Types.isNewerProperty(self.__className, key) then recordGap(self, key, "Property") end
 		elseif result then
 			-- rbxsim has no default for this property, so the game read nil from it: writing that back
 			-- (save, change, restore) is not the game's mistake.
