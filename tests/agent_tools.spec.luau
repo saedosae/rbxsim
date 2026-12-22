@@ -5,6 +5,7 @@
 local fs = require("@lune/fs")
 local process = require("@lune/process")
 local serde = require("@lune/serde")
+local task = require("@lune/task")
 
 local AgentTools = require("../src/engine/AgentTools")
 local SimWorld = require("../src/engine/SimWorld")
@@ -1678,6 +1679,29 @@ end)
 			t.contains(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "empty.luau", "--json" }, 1, root).scenario.error, "empty")
 			local noisy = runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "noisy.luau", "--json" }, 0, root)
 			t.eq(noisy.scenario.ok, true)
+		end)
+	end)
+
+	t.slow("killing the supervisor does not leave a looping child behind", function()
+		if process.os ~= "windows" then return end
+		withProject({ ["src/server/Main.server.luau"] = "while true do end" }, function(root)
+			local supervisor = process.create(luneExecutable(), { "run", ROOT .. "/src/cli.luau", "--", "gate", root, "--timeout", "90" },
+				{ env = { RBXSIM_ROOT = ROOT } })
+			local function children()
+				local res = process.exec("powershell", { "-NoProfile", "-Command", string.format(
+					"@(Get-CimInstance Win32_Process -Filter \"Name='lune.exe'\" | Where-Object { $_.CommandLine -like '*%s*--_supervised*' }).Count", root) })
+				return tonumber(string.match(res.stdout, "%d+"))
+			end
+			task.wait(5) -- past REAPER_DELAY
+			local before = children()
+			supervisor:kill()
+			local left = before
+			for _ = 1, 15 do
+				task.wait(1)
+				left = children()
+				if left == 0 then break end
+			end
+			t.eq({ before, left }, { 1, 0 })
 		end)
 	end)
 

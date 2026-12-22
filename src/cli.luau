@@ -20,11 +20,31 @@ local task = require("@lune/task")
 -- simulation commands run in a child that must finish through `process.exit(code + DONE)`.
 local DONE = 64
 local DEFAULT_TIMEOUT = 600
+local CAPTURE_TIMEOUT = 3600 -- rendering a long MP4 is slow, not stuck
 local SUPERVISED = { gate = true, diff = true, fuzz = true, inspect = true, boot = true, test = true, capture = true, eval = true }
 
--- Runs a child process, killing it after `seconds` (0 = never). Launch failures raise.
+-- If this supervisor is killed (by an agent's own time limit, say), nobody is left to stop a child
+-- stuck in a loop. src/reaper.luau waits on a pipe that closes when we die, then ends that child.
+local REAPER_DELAY = 2 -- most runs are over by then and never pay for it
+local function startReaper(program: string, tag: string): any
+	local source = string.gsub(string.gsub(debug.info(1, "s"), "\\", "/"), "[^/]*$", "")
+	local reaper = process.create(program, { "run", source .. "reaper.luau" })
+	reaper.stdin:write(tag .. "\n")
+	return reaper
+end
+
+-- Runs a CLI child process, killing it after `seconds` (0 = never). Launch failures raise.
 local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, onChunk: ((string, boolean) -> ())?): any
+	local tag = string.format("rbxsim-run-%d-%d-%d", os.time(), math.random(1, 1e9), math.floor(os.clock() * 1e6) % 1e9)
+	args = table.clone(args)
+	table.insert(args, "--_run")
+	table.insert(args, tag)
 	local child = process.create(program, args, { env = extraEnv })
+	local reaper = nil
+	local reaperTimer = task.delay(REAPER_DELAY, function()
+		local ok, started = pcall(startReaper, program, tag)
+		reaper = if ok then started else nil
+	end)
 	local out = { stdout = {}, stderr = {} }
 	local open, timedOut = 2, false
 	for name, parts in out do
@@ -44,6 +64,8 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	end) else nil
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
+	pcall(task.cancel, reaperTimer)
+	if reaper then pcall(function() reaper:kill() end) end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
@@ -52,9 +74,10 @@ end
 
 local function timeoutSeconds(): number
 	local at = table.find(process.args, "--timeout")
-	local seconds = tonumber(if at then process.args[at + 1] else DEFAULT_TIMEOUT)
+	local default = if process.args[if process.args[1] == "--" then 2 else 1] == "capture" then CAPTURE_TIMEOUT else DEFAULT_TIMEOUT
+	local seconds = tonumber(if at then process.args[at + 1] else default)
 	-- Bad values are reported by parseArgs in the child.
-	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else DEFAULT_TIMEOUT
+	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else default
 end
 
 local function supervise()
@@ -283,6 +306,7 @@ local VALUE_OPTS = {
 	["chunk-warn-lines"] = true,
 	["chunk-warn-kb"] = true,
 	["_diag-dir"] = true,
+	_run = true,
 	timeout = true,
 	["against-flag"] = true,
 	["allow-remote"] = true,
@@ -331,7 +355,7 @@ local function optionSet(...: string): { [string]: boolean }
 end
 
 local COMMON = "players seconds fps overlay fail-assets fail-datastore latency no-studio prod seed signal-behavior "
-	.. "trace-loads chunk-warn-lines chunk-warn-kb profile resolution json help version timeout _supervised"
+	.. "trace-loads chunk-warn-lines chunk-warn-kb profile resolution json help version timeout _supervised _run"
 -- Options each command reads. Any other known option is an error: `gate --exploit-remotes` used to
 -- pass without fuzzing anything. `test` is absent because scenarios may read any option from ctx.args.
 local COMMAND_OPTIONS = {
@@ -353,7 +377,7 @@ local COMMAND_OPTIONS = {
 }
 -- Options that only shape how --probe-module loads the module; anything else asks for a real gate run.
 local PROBE_ONLY = optionSet("probe-module json overlay no-studio prod seed signal-behavior trace-loads chunk-warn-lines",
-	"chunk-warn-kb profile isolate timeout _supervised _isolated-worker _diag-dir")
+	"chunk-warn-kb profile isolate timeout _supervised _run _isolated-worker _diag-dir")
 local MAX_POSITIONAL = { gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, proto = 2, selftest = 1 }
 
 local function checkCommandArgs(name: string, parsed: any)
@@ -460,7 +484,7 @@ Usage:
   rbxsim --version
   rbxsim --help | rbxsim <command> --help
 
-gate, diff, fuzz, inspect, boot, test, capture and eval stop after --timeout S (default 600, 0 = never) and exit 1.
+gate, diff, fuzz, inspect, boot, test, capture and eval stop after --timeout S (default 600, capture 3600, 0 = never) and exit 1.
 
 gate --analyze defaults to "touched" with --overlay, otherwise "all". It checks Luau files under Rojo $path roots.
   "touched" checks overlay files or git-changed/untracked files and ignores untouched diagnostics.

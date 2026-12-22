@@ -91,7 +91,7 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 
 ### Active-gameplay budgets
 
-`gate` measures the window after boot, including `--scenario` and `--act`. `--max-frame-instances N` (default 500) and `Highlight`s above 31 per view report as perf flags (fail with `--strict-perf`); above 255 the gate always fails. If `<project>/.rbxsim/smoke.luau` exists and neither `--scenario` nor `--act` is given, `gate` runs it as the gameplay scenario (`--no-smoke` skips it).
+`gate` measures the window after boot, including `--scenario` and `--act`. `--max-frame-instances N` (default 500, for the busiest single VM) and `Highlight`s above 31 per view report as perf flags (fail with `--strict-perf`); above 255 the gate always fails. If `<project>/.rbxsim/smoke.luau` exists and neither `--scenario` nor `--act` is given, `gate` runs it as the gameplay scenario (`--no-smoke` skips it).
 
 ### Baseline-aware gate
 
@@ -132,7 +132,7 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 
 **Exit codes.** `gate` exits 1 on analyze errors, a failed scenario or `--act` step, runtime errors, new UI issues under `--strict-ui`, new hanging waits under `--strict-waits`, perf breaches under `--strict-perf`, diff regressions under `--diff-overlay`, fuzz crashes under `--fuzz-remotes`, or an `--isolate` crash; performance budgets and hanging `WaitForChild` counts only report without the matching `--strict-*` flag. `inspect` exits 1 when an `--act` step or assertion fails. `diff` exits 1 when the patch introduces errors or UI issues. `fuzz` exits 1 when a remote handler or button crashes. Unknown commands and options exit 2, and `gate --baseline boot` / `--diff-overlay` without `--overlay` exit 2; a missing `--overlay` directory, a missing baseline file, or a bad baseline version exits 1.
 
-`gate` also exits 1 when nothing was really tested: no script ran, a mapped `.luau` file does not compile even if nobody requires it (`syntaxErrors`), an overlay maps no file into the project, a scenario is empty or never resumes, or the run takes longer than `--timeout S` (default 600 seconds of real time, `0` = never). A mistyped number, an extra argument and an option the command does not read exit 2.
+`gate` also exits 1 when nothing was really tested: no script ran, a mapped `.luau` file does not compile even if nobody requires it (`syntaxErrors`), an overlay maps no file into the project, a scenario is empty or never resumes, or the run takes longer than `--timeout S` (default 600 seconds of real time, 3600 for `capture`, `0` = never). A mistyped number, an extra argument and an option the command does not read exit 2.
 
 ## `--act` DSL
 
@@ -175,7 +175,8 @@ rbxsim inspect MyGame --act "clickText:Buy; wait:0.5; assert:workspace:GetAttrib
 ## Testing
 
 ```sh
-rbxsim selftest                       # everything, including the renderer z-buffer regression (a few minutes)
+lune run tests/run_parallel.luau 6    # everything in 6 processes (about a minute on a free machine)
+rbxsim selftest                       # the same tests one by one (several minutes)
 RBXSIM_TIER=fast rbxsim selftest      # about 10s inner loop: skips CLI subprocess and renderer tests
 RBXSIM_SPEC=agent_tools rbxsim selftest   # subset: core, engine, multiplayer, gui_and_visual, agent_tools
 RBXSIM_TEST=Highlight rbxsim selftest     # tests whose name contains the text
