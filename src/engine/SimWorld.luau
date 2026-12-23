@@ -978,15 +978,16 @@ local function promptInSight(client,prompt,at,here)
 	-- Roblox looks from the camera. Nobody turns the simulated one, so a clear view from the character counts too.
 	return clear(here+V.new(0,1.5,0)) or (camera~=nil and clear(camera.CFrame.Position))
 end
-local function promptUser(client)
-	local char=client.player.Character
+-- The part a player uses prompts from, or nil while they can use none.
+local function promptUser(vm,player)
+	local char=player.Character
 	local root=char and char:FindFirstChild("HumanoidRootPart")
-	return if client.game:GetService("ProximityPromptService").Enabled~=false then root else nil
+	return if vm.game:GetService("ProximityPromptService").Enabled~=false then root else nil
 end
 -- keyProperty: the input the prompts share or compete for, KeyboardKeyCode or GamepadKeyCode.
 local function promptsShown(client,keyProperty)
 	local ctx,out,near=client.ctx,{},{}
-	local root=next(ctx.prompts) and promptUser(client)
+	local root=next(ctx.prompts) and promptUser(client,client.player)
 	if not root then return out end
 	local here,camera=root.Position,client.workspace.CurrentCamera
 	local view=if camera then camera.CFrame else root.CFrame
@@ -1016,20 +1017,19 @@ local function promptsShown(client,keyProperty)
 	end
 	return out
 end
--- The player can use the prompt now. The server checks reach too: it may have moved the player, or
--- moved or disabled the prompt, since this client last heard. A client owns its character in Roblox, so
+-- The player can use the prompt now. The server checks too: it may have moved or replaced the player's
+-- root, moved or disabled the prompt, or turned all prompts off, since this client last heard. A client owns its character in Roblox, so
 -- where a local script put it counts for the server, until the server moves it again.
 local function promptUsable(client,prompt)
-	local root=promptUser(client)
+	local root=promptUser(client,client.player)
 	if not root or prompt.__destroyed then return false end
 	local here,original=root.Position,client.clientToServer[prompt]
 	local at=promptInReach(client,prompt,here)
 	if not at then return false end
 	if original then
-		local char=client.serverPlayer.Character
-		local serverRoot=client.clientToServer[root]
-		-- Another character: the server respawned the player.
-		if not char or char~=client.clientToServer[client.player.Character] or not serverRoot or serverRoot.__destroyed then return false end
+		local serverRoot=promptUser(client.world.server,client.serverPlayer)
+		-- Another root: the server respawned the player or replaced the part.
+		if not serverRoot or serverRoot~=client.clientToServer[root] then return false end
 		local there=if rawget(root,"__movedAfter")==(rawget(serverRoot,"__moves") or 0) then here else serverRoot.Position
 		if not promptInReach(client.world.server,original,there) then return false end
 	end
@@ -1053,6 +1053,8 @@ local function holdPrompts(client,index,prompts)
 	local holds={}
 	client.ctx.promptHolds[index]=holds
 	for _,prompt in prompts do
+		-- The key stays with a prompt the server already refuses, but no hold begins.
+		if not promptUsable(client,prompt) then continue end
 		local held={prompt=prompt,char=client.player.Character,timed=prompt.HoldDuration>0,triggered=false}
 		table.insert(holds,held)
 		local function trigger()
@@ -1081,13 +1083,16 @@ local function stepPrompts(client)
 	local service=client.game:GetService("ProximityPromptService")
 	for index,holds in table.clone(ctx.promptHolds) do
 		for _,held in table.clone(holds) do
+			-- A listener may have ended this hold already, or begun a new one in its place.
+			if ctx.promptHolds[index]~=holds or not table.find(holds,held) then continue end
+			local prompt=held.prompt
 			-- The prompt may have been pressed before it was ever shown. A new character does not go on holding.
-			if client.player.Character~=held.char or not promptUsable(client,held.prompt) then releasePrompts(client,index,held.prompt) end
+			local hidden=table.find(before,prompt) and not table.find(now,prompt)
+			if hidden or client.player.Character~=held.char or not promptUsable(client,prompt) then releasePrompts(client,index,prompt) end
 		end
 	end
 	for _,prompt in before do
 		if table.find(now,prompt) then continue end
-		for index in table.clone(ctx.promptHolds) do releasePrompts(client,index,prompt) end
 		if prompt.__destroyed then continue end
 		prompt.PromptHidden:Fire()
 		service.PromptHidden:Fire(prompt)

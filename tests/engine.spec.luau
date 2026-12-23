@@ -2401,6 +2401,19 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:stepFrames(4, 60)
 			client:keyUp("E")
 			t.eq(log(), "", "a new character does not finish the old one's hold")
+			client:eval([[
+				local prompt = workspace.Long.ProximityPrompt
+				prompt.PromptButtonHoldEnded:Once(function()
+					prompt.Enabled = true
+					prompt:InputHoldBegin()
+				end)
+				prompt:InputHoldBegin()
+			]])
+			sim:step()
+			client:eval("workspace.Long.ProximityPrompt.Enabled = false")
+			sim:advance(0.3, 60)
+			t.eq(log(), "Long", "a hold begun when another is cancelled goes on")
+			client:eval("workspace.Long.ProximityPrompt:InputHoldEnd()")
 			-- A trigger pull that a prompt takes stays hidden from actions, press to release.
 			sim:evalServer("workspace.Long.ProximityPrompt.GamepadKeyCode = Enum.KeyCode.ButtonR2")
 			client:connectGamepad(1)
@@ -2437,6 +2450,81 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Coverage: a prompt does not fire when the server took it away and the client has not heard yet", function()
+		sandbox({ players = 1, latency = 0.1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:advance(0.4, 60)
+			sim:evalServer([[
+				local part = Instance.new("Part")
+				part.Name, part.Anchored, part.CanCollide = "Prize", true, false
+				part.Position = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position + Vector3.new(0, 0, -6)
+				part.Parent = workspace
+				local prompt = Instance.new("ProximityPrompt")
+				prompt.HoldDuration, prompt.Parent = 0.2, part
+				_G.fired = 0
+				prompt.Triggered:Connect(function() _G.fired += 1 end)
+			]])
+			local function fires(source)
+				sim:advance(0.3, 60)
+				client:keyDown("E")
+				sim:stepFrames(11, 60)
+				sim:evalServer(source)
+				sim:stepFrames(4, 60)
+				client:keyUp("E")
+				return sim:evalServer("local n = _G.fired _G.fired = 0 return n")
+			end
+			t.eq(fires(""), 1, "nothing changed")
+			t.eq(fires("game:GetService('ProximityPromptService').Enabled = false"), 0, "all prompts turned off")
+			sim:evalServer("game:GetService('ProximityPromptService').Enabled = true")
+			t.eq(fires([[
+				local char = game.Players:GetPlayers()[1].Character
+				local old = char.HumanoidRootPart
+				local new = Instance.new("Part")
+				new.Name, new.Anchored, new.Position = old.Name, true, old.Position + Vector3.new(100, 0, 0)
+				old.Parent, new.Parent = game:GetService("ReplicatedStorage"), char
+			]]), 0, "the root replaced")
+		end)
+	end)
+	t.test("Coverage: a value a server listener corrects reaches clients corrected", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.2, 30)
+			sim:evalServer([[
+				for _, name in { "First", "Second" } do
+					local folder = Instance.new("Folder")
+					folder.Name, folder.Parent = name, workspace
+				end
+				local part = Instance.new("Part")
+				part.Name, part.Anchored, part.Parent = "Fixed", true, workspace
+				local ref = Instance.new("ObjectValue")
+				ref.Name, ref.Parent = "Ref", workspace
+			]])
+			sim:step()
+			sim:evalServer([[
+				local part, ref = workspace.Fixed, workspace.Ref
+				part:GetPropertyChangedSignal("Position"):Once(function() part.Position = Vector3.new(0, 5, 0) end)
+				part.Position = Vector3.new(0, 50, 0)
+				part:GetPropertyChangedSignal("Orientation"):Once(function() part.Orientation = Vector3.zero end)
+				part.Orientation = Vector3.new(0, 90, 0)
+				part:GetAttributeChangedSignal("Coins"):Once(function() part:SetAttribute("Coins", 5) end)
+				part:SetAttribute("Coins", 9)
+				game:GetService("CollectionService"):GetInstanceAddedSignal("Hot"):Once(function() part:RemoveTag("Hot") end)
+				part:AddTag("Hot")
+				ref.Changed:Once(function() ref.Value = nil end)
+				ref.Value = part
+				workspace.First.ChildAdded:Connect(function(child) child.Parent = workspace.Second end)
+				Instance.new("IntValue", workspace.First).Name = "New"
+				ref.Parent = workspace.First
+			]])
+			sim:step()
+			local read = [[
+				local part, second = workspace.Fixed, workspace.Second
+				return table.concat({ part.Position.Y, part.Orientation.Y, part:GetAttribute("Coins"), tostring(part:HasTag("Hot")),
+					tostring(second.Ref.Value), second.New.Parent.Name, #workspace.First:GetChildren() }, " ")
+			]]
+			t.eq(sim:evalServer(read), "5 0 5 false nil Second 0")
+			t.eq(sim:getClient(1):eval(read), "5 0 5 false nil Second 0")
+		end)
+	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
 		withProject({
 			["default.project.json"] = ROJO_PROJECT,
