@@ -2741,6 +2741,31 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				local gem, round = workspace.Gem, workspace.Rounds.Round
 				return table.concat({ tostring(gem:GetAttribute("Stored")), gem.Owner:GetAttribute("Name"), #round.Bag:GetChildren(), #round.Lamp:GetChildren() }, " ")
 			]]), "false Floor 0 1", "what leaves a moved object keeps its latest values, and what stays inside is not lost")
+			sim:evalServer([[
+				local chest = Instance.new("Folder", workspace)
+				chest.Name = "Chest"
+				Instance.new("Folder", chest).Name = "Coin"
+				Instance.new("Folder", chest).Name = "Lid"
+				Instance.new("Folder", workspace).Name = "Loot"
+				Instance.new("Folder", workspace).Name = "Vaults"
+				workspace.Vaults.ChildAdded:Connect(function(round)
+					local coin, lid = chest.Coin, chest.Lid
+					chest.Parent = round
+					Instance.new("Folder", coin).Name = "Collect"
+					lid.Parent = coin
+					coin.Parent = workspace.Loot
+					coin:AddTag("Loose")
+				end)
+			]])
+			sim:step()
+			client:eval([[
+				game:GetService("CollectionService"):GetInstanceAddedSignal("Loose"):Connect(function(coin)
+					_G.loose = coin.Parent.Name .. #coin:GetChildren()
+				end)
+			]])
+			sim:evalServer("local round = Instance.new('Folder') round.Parent = workspace.Vaults")
+			sim:step()
+			t.eq(client:eval("return _G.loose"), "Loot2", "what leaves takes along what was put into it")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()

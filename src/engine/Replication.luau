@@ -88,48 +88,6 @@ local function settle(client,entries)
 		if item.changed then capture(item) end
 	end
 end
--- What a listener takes out of an unfinished object again was never part of it.
-function Replication:_withdraw(client,obj)
-	local own=client.placing[obj]
-	if not own or own==own.all[1] or own.back or own.all[1].change.queued then return end
-	local out={own}
-	for _,node in obj:_rawDescendants() do
-		local item=client.placing[node]
-		if item and (item.moved or own.moved) then return end
-		if item then table.insert(out,item) end
-	end
-	for _,item in out do
-		item.gone=true
-		client.placing[item.obj]=nil
-		if not item.moved then client.sent[item.obj]=nil end
-	end
-end
--- What leaves an unfinished object takes its waiting changes along, ahead of later ones.
-function Replication:_release(client,obj)
-	for _,open in self.open do
-		local writes=open.entries[1].writes
-		if open.client~=client or open.queued or not writes then continue end
-		local out={}
-		local function take(node)
-			if client.placing[node] then return end
-			if writes[node] then table.move(writes[node],1,#writes[node],#out+1,out) end
-			writes[node]=nil
-			for _,child in node:GetChildren() do take(child) end
-		end
-		take(obj)
-		table.sort(out,function(a,b) return a.n<b.n end)
-		for _,change in out do
-			change.at=self.world.scheduler.now+self.latency
-			table.insert(self.queue,change)
-		end
-	end
-end
--- Changes that wait for an object the client already has. Replayed in the order they were made.
-function Replication:_wait(lists,client,kind,obj,key,value)
-	self.waits=(self.waits or 0)+1
-	lists[obj]=lists[obj] or {}
-	table.insert(lists[obj],{n=self.waits,client=client,kind=kind,obj=obj,key=key,value=value,moves=rawget(obj,"__moves")})
-end
 -- Capture the tree at send time. Allocate all replicas before resolving cross references.
 local function snapshot(client,root)
 	local entries={}
@@ -147,6 +105,70 @@ local function snapshot(client,root)
 	end
 	add(root)
 	return entries
+end
+-- What a listener takes out of an unfinished object again was never part of it.
+function Replication:_withdraw(client,obj)
+	local own=client.placing[obj]
+	if not own or own==own.all[1] or own.back or own.all[1].change.queued then return end
+	local out={own}
+	for _,node in if own.moved then {} else obj:_rawDescendants() do
+		local item=client.placing[node]
+		if item and item.moved then return end
+		if item then table.insert(out,item) end
+	end
+	for _,item in out do
+		item.gone=true
+		client.placing[item.obj]=nil
+		if not item.moved then client.sent[item.obj]=nil end
+	end
+	return true
+end
+-- What leaves an unfinished object takes along what waits with it: things put into it, then its changes.
+function Replication:_release(client,obj,host)
+	if #self.open==0 or client.placing[obj] then return end
+	local nodes,items={},{}
+	local function take(node)
+		local item=client.placing[node]
+		if item and item.all[1].change.queued then item=nil end
+		-- It only moves about inside the same one.
+		if item and host and item.all==host.all then return end
+		if item then
+			-- Too tangled to take apart: the unfinished object goes first, as it is.
+			if item.back or not (item.moved or self:_withdraw(client,node)) then return self:_sendFirst(client,node) end
+			table.insert(items,item)
+			if not item.moved then return end
+			self:_withdraw(client,node)
+		end
+		table.insert(nodes,node)
+		for _,child in node:GetChildren() do take(child) end
+	end
+	take(obj)
+	local at=self.world.scheduler.now+self.latency
+	for _,item in items do
+		local change={client=client,kind="reparent",obj=item.obj,key=item.obj.Parent,at=at}
+		if not item.moved then change.kind,change.entries="parent",snapshot(client,item.obj) end
+		table.insert(self.queue,change)
+	end
+	for _,open in self.open do
+		local writes=open.entries[1].writes
+		if open.client~=client or open.queued or not writes or (host and open.entries==host.all) then continue end
+		local out={}
+		for _,node in nodes do
+			if writes[node] then table.move(writes[node],1,#writes[node],#out+1,out) end
+			writes[node]=nil
+		end
+		table.sort(out,function(a,b) return a.n<b.n end)
+		for _,change in out do
+			change.at=at
+			table.insert(self.queue,change)
+		end
+	end
+end
+-- Changes that wait for an object the client already has. Replayed in the order they were made.
+function Replication:_wait(lists,client,kind,obj,key,value)
+	self.waits=(self.waits or 0)+1
+	lists[obj]=lists[obj] or {}
+	table.insert(lists[obj],{n=self.waits,client=client,kind=kind,obj=obj,key=key,value=value,moves=rawget(obj,"__moves")})
 end
 local apply
 local function materialize(client,entries)
@@ -200,19 +222,9 @@ local function materialize(client,entries)
 			table.insert(children[item.parent],map[item.obj])
 		end
 	end
-	-- What goes into a moved object must not be seen at its old place.
-	for _,item in entries do
-		local dest=map[item.obj]
-		if item.moved and children[item.obj] and dest.Parent~=map[item.parent] and not dest.__destroyed then dest.Parent=nil end
-	end
 	local function attach(parent)
 		local home=map[parent]
 		for _,dest in children[parent] or {} do
-			if home and dest.Parent==home and moved[dest] then
-				-- It left and came back meanwhile: it is the last child now.
-				table.remove(home.__children,table.find(home.__children,dest))
-				table.insert(home.__children,dest)
-			end
 			-- A client listener may have destroyed either by now.
 			if dest.__destroyed or dest.Parent==home or (home and home.__destroyed) then continue end
 			-- Its new parent can still be inside it, below something else that moved: take that out first.
@@ -285,7 +297,10 @@ function Replication:_send(change)
 end
 function Replication:_sendFirst(client,obj)
 	local item=client.placing[obj]
-	if item then self:_send(item.all[1].change) end
+	if not item then return end
+	self:_send(item.all[1].change)
+	-- It goes as it is now; what changes from here on follows in order.
+	settle(client,item.all)
 end
 function Replication:_sendOpen()
 	local open=self.open
@@ -310,8 +325,10 @@ function Replication:mutate(kind,obj,key,value)
 		local entries,away,host
 		if kind=="parent" or kind=="destroy" then
 			local own,at=client.placing[obj],if kind=="parent" and visible(client,obj) then key else nil
-			while at and not host do host,at=client.placing[at],at.Parent end
-			if host and host.all[1].change.queued then host=nil end
+			while at and not host do
+				host,at=client.placing[at],at.Parent
+				if host and host.all[1].change.queued then host=nil end
+			end
 			if host and own and own.all==host.all then
 				-- It moved again inside the new object.
 				local again=table.clone(own)
@@ -326,14 +343,16 @@ function Replication:mutate(kind,obj,key,value)
 			local replica=client.serverToClient[obj]
 			if client.sent[obj] and not (replica and replica.__destroyed) then
 				self:_sendFirst(client,obj)
-				self:_release(client,obj)
-				if host then
+				self:_release(client,obj,host)
+				if host and not host.all[1].change.queued then
 					if client.placing[obj] then settle(client,{client.placing[obj]}) end
 					-- Its state is for a client that lost its replica; settle takes it.
 					local item={obj=obj,parent=key,all=host.all,moved=true,changed=true}
 					capture(item)
 					client.placing[obj]=item
 					table.insert(host.all,item)
+					-- It leaves its old place now, and turns up again with the new object.
+					table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="out",obj=obj})
 					continue
 				end
 				self:_sendFirst(client,key)
@@ -363,6 +382,8 @@ function Replication:mutate(kind,obj,key,value)
 			continue
 		elseif kind=="parent" or kind=="destroy" then
 			away={}
+			self:_sendFirst(client,obj)
+			self:_release(client,obj)
 			local nodes=obj:_rawDescendants()
 			table.insert(nodes,obj)
 			for _,node in nodes do
@@ -370,7 +391,6 @@ function Replication:mutate(kind,obj,key,value)
 				if client.placing[node] then settle(client,{client.placing[node]}) end
 				client.sent[node],client.away[node]=nil,away
 			end
-			self:_release(client,obj)
 		elseif #self.open>0 then
 			local at,item=obj,nil
 			while at and not item do item,at=client.placing[at],at.Parent end
@@ -408,8 +428,18 @@ function apply(change)
 		change.away.applied=true
 	end
 	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
-	if kind=="reparent" then
-		if not dest.__destroyed then dest.Parent=map[key] end
+	if kind=="out" then
+		if not dest.__destroyed then dest.Parent=nil end
+	elseif kind=="reparent" then
+		local home=map[key]
+		local at=if home and home:IsDescendantOf(dest) then home else nil
+		while at and at~=dest do
+			-- Its new parent is still inside it, below something that is on its way out: take that out first.
+			local original,up=client.clientToServer[at],at.Parent
+			if original and client.clientToServer[up]~=original.Parent then at.Parent=nil break end
+			at=up
+		end
+		if not dest.__destroyed then dest.Parent=home end
 	elseif kind=="parent" or kind=="destroy" then
 		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
 		local nodes=dest:_rawDescendants()
