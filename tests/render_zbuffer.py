@@ -403,6 +403,8 @@ def test_line_breaks_in_unwrapped_text():
     assert ys.max() - ys.min() > 20 and xs.min() >= 130 and xs.max() <= 200, "two centred lines"
     assert abs((xs.min() + xs.max()) / 2 - 165) < 4
     assert np.array_equal(rows("abc<br />abc", richText=True), broken)
+    ys, xs = np.where((rows("one two three four five six seven", textScaled=True) != blank).any(axis=2))
+    assert xs.min() >= 100 and xs.max() < 230 and ys.min() >= 100 and ys.max() < 190, "TextScaled wraps to fit"
 
 
 def test_max_visible_graphemes_hides_glyphs_without_moving_them():

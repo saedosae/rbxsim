@@ -839,8 +839,8 @@ function Physics:_buildAssemblies(parts: { any }, joints: { any })
 	return assemblies, partToAsm
 end
 
--- `sent` maps a client's instances to the server's. A script may have moved a welded part before this
--- client first looks, so a weld the server made takes the server's offset.
+-- `sent` maps a client's instances to the server's. A weld the server made takes the server's offset: a
+-- script here may have moved a part, or the server may have used the weld again, since this client looked.
 function Physics:_jointGraph(joints: { any }, sent: any)
 	local adj = {}
 	for _, j in joints do
@@ -850,13 +850,16 @@ function Physics:_jointGraph(joints: { any }, sent: any)
 		table.insert(adj[j.p1], j)
 		if j.kind == "WeldConstraint" then
 			local rec = self._weldConstraintOffsets[j.inst]
-			if rec == nil or rec.p0 ~= j.p0 or rec.p1 ~= j.p1 then
-				local c0, c1 = get(j.p0, "CFrame"), get(j.p1, "CFrame")
-				local original = sent and sent[j.inst]
-				local theirs = original and self._weldConstraintOffsets[original]
-				if theirs and theirs.p0 == sent[j.p0] and theirs.p1 == sent[j.p1] then
+			local same = rec ~= nil and rec.p0 == j.p0 and rec.p1 == j.p1
+			local original = sent and sent[j.inst]
+			local theirs = original and self._weldConstraintOffsets[original]
+			if theirs and theirs.p0 == sent[j.p0] and theirs.p1 == sent[j.p1] then
+				if not same or rec.offset ~= theirs.offset then
 					self._weldConstraintOffsets[j.inst] = { p0 = j.p0, p1 = j.p1, offset = theirs.offset }
-				elseif c0 and c1 then
+				end
+			elseif not same then
+				local c0, c1 = get(j.p0, "CFrame"), get(j.p1, "CFrame")
+				if c0 and c1 then
 					self._weldConstraintOffsets[j.inst] = { p0 = j.p0, p1 = j.p1, offset = c0:Inverse() * c1 }
 				end
 			end
@@ -1097,7 +1100,7 @@ local function observe(ws)
 					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
 						-- A velocity set on any part belongs to its whole assembly.
 						local asm = index.partToAsm[obj]
-						if not index.stepping and index.pendingCount > 0 then
+						if asm and not index.stepping and index.pendingCount > 0 then
 							asm = index.owner:_jointIndex(root).partToAsm[obj]
 						end
 						if asm and asm.root ~= obj and not index.stepping then
@@ -1232,6 +1235,8 @@ function Physics:_rejoin(index)
 		local p0, p1 = get(inst,"Part0"), get(inst,"Part1")
 		if p0 then linked[p0] = true end
 		if p1 then linked[p1] = true end
+		-- An untied weld takes a new offset when it is tied again, even to the same part.
+		if not (p0 and p1) then self._weldConstraintOffsets[inst] = nil end
 		-- Ignore dangling endpoints, including parts stored outside this workspace.
 		if get(inst,"Enabled",true) and p0 and p1 and p0 ~= p1 and index.isPart[p0] and index.isPart[p1] then
 			table.insert(joints,{kind=kindOf(inst),inst=inst,p0=p0,p1=p1})

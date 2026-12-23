@@ -1539,7 +1539,7 @@ class Renderer:
             rows = text.split("\n")
             text_w = max(text_width(font, row) for row in rows)
             half_w = max(half_w, min(text_w, canvas.width))
-            half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") else 0)))
+            half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") or g.get("textScaled") else 0)))
         reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
                           + float(g.get("textStrokeThickness", 0))) + 4
         reach = min(reach, 2048)  # bounds the tile's memory for absurdly large objects
@@ -1584,7 +1584,7 @@ class Renderer:
         t_a = round(255 * group_alpha * clamp(1 - float(g.get("textTransparency", 0.0))))
         tsize = float(g.get("textSize", 14.0))
         tscaled = bool(g.get("textScaled", False))
-        twrap = bool(g.get("textWrapped", False))
+        twrap = bool(g.get("textWrapped", False)) or tscaled  # as in Roblox, TextScaled wraps
         txalign = g.get("textXAlign", "Center")
         tyalign = g.get("textYAlign", "Center")
 

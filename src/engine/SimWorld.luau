@@ -179,11 +179,11 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
-			elseif kind=="prop" and (placed[key] or jointInputs[key]) and arriving(ctx,obj,key,value) then
-				if ctx.selfMoved==obj then ctx.selfMoved=nil end
-			elseif kind=="prop" and (placed[key] or jointInputs[key]) then
+			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
 				if placed[key] then
-					if obj.__props.Name=="HumanoidRootPart" and vm.player and obj.Parent==vm.player.Character then ctx.selfMoved=obj end
+					if obj.__props.Name=="HumanoidRootPart" and vm.player and obj.Parent==vm.player.Character and vm.clientToServer[obj] then
+						ctx.selfMoved={root=obj,from=vm.clientToServer[obj].Position}
+					end
 					local index=rawget(ctx.workspace,"__physicsIndex")
 					if not index then ctx.moved[obj]=true
 					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
@@ -1017,15 +1017,23 @@ local function promptsShown(client,keyProperty)
 end
 -- The player can use the prompt now. The server checks reach too: it may have moved the player, or
 -- moved or disabled the prompt, since this client last heard. A client owns its character in Roblox, so
--- where a local script put it counts for the server.
+-- where a local script put it counts for the server, until the server moves it again.
 local function promptUsable(client,prompt)
 	local root=promptUser(client)
 	if not root or prompt.__destroyed then return false end
 	local here,original=root.Position,client.clientToServer[prompt]
 	local at=promptInReach(client,prompt,here)
-	local serverRoot=client.clientToServer[root]
-	local there=if serverRoot and client.ctx.selfMoved~=root then serverRoot.Position else here
-	return at~=nil and (not original or promptInReach(client.world.server,original,there)~=nil) and promptInSight(client,prompt,at,here)
+	if not at then return false end
+	if original then
+		local char=client.serverPlayer.Character
+		local serverRoot=char and char:FindFirstChild("HumanoidRootPart")
+		-- Another character: the server respawned the player.
+		if not serverRoot or serverRoot~=client.clientToServer[root] then return false end
+		local own=client.ctx.selfMoved
+		local there=if own and own.root==root and own.from==serverRoot.Position then here else serverRoot.Position
+		if not promptInReach(client.world.server,original,there) then return false end
+	end
+	return promptInSight(client,prompt,at,here)
 end
 -- Ends the holds of one key, or of one prompt on it.
 local function releasePrompts(client,index,only)
@@ -1037,17 +1045,19 @@ local function releasePrompts(client,index,only)
 		if held.timed then firePrompt(client,held.prompt,"PromptButtonHoldEnded") end
 		if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
 	end
+	-- A key stays with its prompts until release; InputHoldBegin has no key.
+	if index==only then client.ctx.promptHolds[index]=nil end
 end
 local function holdPrompts(client,index,prompts)
 	releasePrompts(client,index)
 	local holds={}
 	client.ctx.promptHolds[index]=holds
 	for _,prompt in prompts do
-		local held={prompt=prompt,timed=prompt.HoldDuration>0,triggered=false}
+		local held={prompt=prompt,root=promptUser(client),timed=prompt.HoldDuration>0,triggered=false}
 		table.insert(holds,held)
 		local function trigger()
 			if client.removed or client.ctx.promptHolds[index]~=holds or not table.find(holds,held) then return end
-			if not promptUsable(client,prompt) then return end
+			if promptUser(client)~=held.root or not promptUsable(client,prompt) then return end
 			held.triggered=true
 			firePrompt(client,prompt,"Triggered")
 		end
@@ -1063,12 +1073,18 @@ function promptInput(client,prompt,down)
 end
 local function stepPrompts(client)
 	local ctx=client.ctx
-	if not next(ctx.prompts) and #ctx.promptsShown==0 then return end
+	if not next(ctx.prompts) and #ctx.promptsShown==0 and not next(ctx.promptHolds) then return end
 	local mode=ctx.inputMode
 	local before,now=ctx.promptsShown,promptsShown(client,if mode=="gamepad" then "GamepadKeyCode" else "KeyboardKeyCode")
 	ctx.promptsShown=now
 	local input=E.ProximityPromptInputType[if mode=="gamepad" then "Gamepad" elseif mode=="touch" then "Touch" else "Keyboard"]
 	local service=client.game:GetService("ProximityPromptService")
+	for index,holds in table.clone(ctx.promptHolds) do
+		for _,held in table.clone(holds) do
+			-- The prompt may have been pressed before it was ever shown. A new character does not go on holding.
+			if promptUser(client)~=held.root or not promptUsable(client,held.prompt) then releasePrompts(client,index,held.prompt) end
+		end
+	end
 	for _,prompt in before do
 		if table.find(now,prompt) then continue end
 		for index in table.clone(ctx.promptHolds) do releasePrompts(client,index,prompt) end
@@ -1737,10 +1753,10 @@ function Client:setGamepadTrigger(triggerName,z,padNum)
 	local old=st.triggers[key]
 	st.triggers[key]=z
 	local kind,kc,pos=gamepadType(n),E.KeyCode[key],V.new(0,0,z)
+	-- The press comes first, so a prompt that takes the key takes this change too.
+	if old<0.5 and z>=0.5 then st.buttons[key]=dispatch(self,kind,kc,E.UserInputState.Begin,false,{position=pos}) end
 	local changed=dispatch(self,kind,kc,E.UserInputState.Change,false,{position=pos,delta=V.new(0,0,z-old)})
-	if old<0.5 and z>=0.5 then
-		st.buttons[key]=dispatch(self,kind,kc,E.UserInputState.Begin,false,{position=pos})
-	elseif old>=0.5 and z<0.5 then
+	if old>=0.5 and z<0.5 then
 		local held=st.buttons[key]
 		st.buttons[key]=nil
 		dispatch(self,kind,kc,E.UserInputState.End,false,{obj=held,position=pos})

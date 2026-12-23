@@ -2234,6 +2234,18 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client:eval("workspace.Door.Position = Vector3.new(0, 30, 0)")
 			sim:step()
 			t.vec(client:eval("return workspace.Door.Knob.Position"), 2, 30, 0)
+			-- The server ties the same weld elsewhere and back with a new offset before the client looks again.
+			sim:evalServer([[
+				local weld, knob = workspace.Door.WeldConstraint, workspace.Door.Knob
+				weld.Part1 = nil
+				task.wait()
+				knob.Position = workspace.Door.Position + Vector3.new(5, 0, 0)
+				weld.Part1 = knob
+			]])
+			sim:advance(0.2, 30)
+			client:eval("workspace.Door.Position = Vector3.new(0, 40, 0)")
+			sim:step()
+			t.vec(client:eval("return workspace.Door.Knob.Position"), 5, 40, 0)
 		end)
 	end)
 
@@ -2318,6 +2330,34 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(log(), "Long", "a client owns its character, so its own move counts")
 			move(sim.evalServer, sim, -100)
 			sim:step()
+			client:eval("game.Players.LocalPlayer.Character.HumanoidRootPart.CFrame *= CFrame.Angles(0, 1, 0)")
+			client:keyDown("E")
+			sim:stepFrames(11, 60)
+			move(sim.evalServer, sim, 100)
+			sim:stepFrames(4, 60)
+			client:keyUp("E")
+			t.eq(log(), "", "a local move from before the server's does not count")
+			move(sim.evalServer, sim, -100)
+			sim:step()
+			client:keyDown("E")
+			sim:stepFrames(11, 60)
+			sim:evalServer("game.Players:GetPlayers()[1]:LoadCharacter()")
+			sim:stepFrames(4, 60)
+			client:keyUp("E")
+			t.eq(log(), "", "a new character does not finish the old one's hold")
+			-- A trigger pull that a prompt takes stays hidden from actions, press to release.
+			sim:evalServer("workspace.Long.ProximityPrompt.GamepadKeyCode = Enum.KeyCode.ButtonR2")
+			client:connectGamepad(1)
+			client:eval([[
+				_G.pulls = 0
+				game:GetService("ContextActionService"):BindAction("Shoot", function() _G.pulls += 1 end, false, Enum.KeyCode.ButtonR2)
+			]])
+			sim:step()
+			client:setGamepadTrigger("R2", 1)
+			sim:advance(0.3, 60)
+			client:setGamepadTrigger("R2", 0)
+			t.eq(log(), "Long")
+			t.eq(client:eval("return _G.pulls"), 0)
 			-- A pickup that destroys itself keeps the key until its release.
 			client:eval([[
 				_G.states = {}
