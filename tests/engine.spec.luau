@@ -2775,6 +2775,72 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:step()
 			t.eq(client:eval("return _G.loose"), "Loot2", "what leaves takes along what was put into it")
 			t.eq(client:eval("return _G.stops"), "Lid>Coin Key>Coin Key>Chest ", "clients follow each move between objects they have")
+			sim:evalServer([[
+				local hero = Instance.new("Folder", workspace)
+				hero.Name = "Hero"
+				Instance.new("Folder", hero).Name = "Pack"
+				Instance.new("Folder", hero.Pack).Name = "Blade"
+				Instance.new("Folder", workspace).Name = "Halls"
+				workspace.Halls.ChildAdded:Once(function(hall)
+					local blade = hero.Pack.Blade
+					hero.Parent = hall
+					hero:SetAttribute("Class", "Knight")
+					blade:SetAttribute("Ready", true)
+					blade.Parent = hero
+					local shield = Instance.new("Folder")
+					shield.Name = "Shield"
+					shield.Parent = hero
+					hero:SetAttribute("Gear", "Shield")
+				end)
+			]])
+			sim:step()
+			client:eval([[
+				local hero, log = workspace.Hero, {}
+				_G.log = log
+				hero.AttributeChanged:Connect(function(name)
+					table.insert(log, name .. "=" .. tostring(hero:FindFirstChild(hero:GetAttribute(name)) ~= nil))
+				end)
+				hero.ChildAdded:Connect(function(item) table.insert(log, item.Name .. ":" .. tostring(item:GetAttribute("Ready"))) end)
+			]])
+			sim:evalServer("local hall = Instance.new('Folder') hall.Parent = workspace.Halls")
+			sim:step()
+			t.eq(client:eval("return table.concat(_G.log, ' ')"), "Class=false Blade:true Shield:nil Gear=true", "changes to an object that moves arrive in the order they were made")
+			client:eval("workspace.Loot:Destroy()")
+			sim:evalServer("workspace.Loot.Parent = game:GetService('ReplicatedStorage')")
+			sim:step()
+			t.eq(client:eval("local coin = game:GetService('ReplicatedStorage').Loot:FindFirstChild('Coin') return coin and #coin:GetChildren()"), 2, "what a client destroyed comes back whole when the server moves it")
+			sim:evalServer([[
+				Instance.new("Folder", workspace).Name = "Gem"
+				workspace.Halls.ChildAdded:Connect(function(hall)
+					if hall.Name == "Crate" then workspace.Gem.Parent = hall end
+				end)
+				local crate = Instance.new("Folder")
+				crate.Name = "Crate"
+				Instance.new("ObjectValue", crate).Name = "Owner"
+				crate.Parent = workspace
+			]])
+			sim:step()
+			client:eval("local crate = workspace.Crate crate.ChildAdded:Connect(function() _G.phase = crate:GetAttribute('Phase') end)")
+			sim:evalServer([[
+				local crate = workspace.Crate
+				crate.Parent = game:GetService("ServerStorage")
+				crate:SetAttribute("Phase", 2)
+				crate.Owner.Value = Instance.new("Folder", crate)
+				crate.Owner.Value = workspace.Halls
+				crate.Parent = workspace.Halls
+			]])
+			sim:step()
+			t.eq(client:eval("return _G.phase"), 2, "what moves into an object on its way back finds it up to date")
+			t.eq(client:eval("return workspace.Halls.Crate.Owner.Value.Name"), "Halls", "the last of several references wins")
+			client:eval("workspace.Halls.Crate:Destroy()")
+			sim:evalServer([[
+				local crate = workspace.Halls.Crate
+				workspace.Halls.ChildAdded:Once(function() crate:SetAttribute("Phase", 3) end)
+				crate.Parent = game:GetService("ServerStorage")
+				crate.Parent = workspace.Halls
+			]])
+			sim:step()
+			t.eq(client:eval("return workspace.Halls.Crate:GetAttribute('Phase')"), 3, "a new copy has what listeners changed meanwhile")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
