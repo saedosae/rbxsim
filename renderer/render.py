@@ -224,6 +224,8 @@ def line_height(font):
 
 
 def wrap_text(text, font, max_width):
+    if "\n" in text:
+        return [line for row in text.split("\n") for line in wrap_text(row, font, max_width)]
     words = text.split(" ")
     lines = []
     cur = ""
@@ -1645,9 +1647,7 @@ class Renderer:
             fs = self._gui_font_size(tsize, tscaled, text, w, h)
             font = load_font(fs)
             max_w = max(10.0, w - 4.0)
-            lines = []
-            for paragraph in text.split("\n"):
-                lines += wrap_text(paragraph, font, max_w) if twrap else [paragraph]
+            lines = wrap_text(text, font, max_w) if twrap else text.split("\n")
             lh = line_height(font)
             total_h = lh * len(lines)
             limit, end = g.get("maxGraphemes"), 0

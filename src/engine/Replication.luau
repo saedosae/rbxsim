@@ -100,6 +100,7 @@ local function materialize(client,entries)
 				else dest.__props[k]=property(client,src,dest,k,v) end
 			end
 		end
+		if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
 		dest.__attributes=item.attrs
 		for _,tag in item.tags do dest:AddTag(tag) end
 	end
@@ -203,7 +204,8 @@ local function apply(change)
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
 	elseif kind=="emit" then dest:Emit(key)
 	elseif kind=="pose" then
-		-- A track this client plays on the same joint wins.
+		-- A track this client plays on the same joint wins until it stops.
+		rawset(dest,"__serverPose",value)
 		for _,driven in client.ctx._animatedMotors or {} do
 			if driven[dest] then return end
 		end

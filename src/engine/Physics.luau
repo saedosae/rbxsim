@@ -839,7 +839,9 @@ function Physics:_buildAssemblies(parts: { any }, joints: { any })
 	return assemblies, partToAsm
 end
 
-function Physics:_jointGraph(joints: { any })
+-- `sent` maps a client's instances to the server's. A script may have moved a welded part before this
+-- client first looks, so a weld the server made takes the server's offset.
+function Physics:_jointGraph(joints: { any }, sent: any)
 	local adj = {}
 	for _, j in joints do
 		adj[j.p0] = adj[j.p0] or {}
@@ -850,7 +852,11 @@ function Physics:_jointGraph(joints: { any })
 			local rec = self._weldConstraintOffsets[j.inst]
 			if rec == nil or rec.p0 ~= j.p0 or rec.p1 ~= j.p1 then
 				local c0, c1 = get(j.p0, "CFrame"), get(j.p1, "CFrame")
-				if c0 and c1 then
+				local original = sent and sent[j.inst]
+				local theirs = original and self._weldConstraintOffsets[original]
+				if theirs and theirs.p0 == sent[j.p0] and theirs.p1 == sent[j.p1] then
+					self._weldConstraintOffsets[j.inst] = { p0 = j.p0, p1 = j.p1, offset = theirs.offset }
+				elseif c0 and c1 then
 					self._weldConstraintOffsets[j.inst] = { p0 = j.p0, p1 = j.p1, offset = c0:Inverse() * c1 }
 				end
 			end
@@ -870,7 +876,7 @@ end
 -- Compile a deterministic root-to-leaf spanning tree once per topology.
 -- Mark on enqueue so a cycle or redundant weld cannot drive a part twice.
 function Physics:_jointOrder(index)
-	local adj = self:_jointGraph(index.joints)
+	local adj = self:_jointGraph(index.joints, index.vm and index.vm.clientToServer)
 	local visited, order = {}, {}
 	for part in index.jointed do
 		if fixed(index, part) then visited[part] = true end
@@ -1091,7 +1097,7 @@ local function observe(ws)
 					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
 						-- A velocity set on any part belongs to its whole assembly.
 						local asm = index.partToAsm[obj]
-						if asm and not index.stepping and index.pendingCount > 0 then
+						if not index.stepping and index.pendingCount > 0 then
 							asm = index.owner:_jointIndex(root).partToAsm[obj]
 						end
 						if asm and asm.root ~= obj and not index.stepping then

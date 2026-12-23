@@ -1131,7 +1131,8 @@ local function clickableButtons(client)
 	for _, record in layout:computeAll(root, viewport, inset).order do
 		local button = record.inst
 		if not record.effectiveVisible or not button:IsA("GuiButton") then continue end
-		local p, s, clip = record.absPos, record.absSize, record.clipRect
+		local s, clip = record.absSize, record.clipRect
+		local p = layout:drawnCenter(record) - s / 2
 		local left, top = math.max(p.X, clip.x), math.max(p.Y, clip.y)
 		local right, bottom = math.min(p.X + s.X, clip.x + clip.w), math.min(p.Y + s.Y, clip.y + clip.h)
 		if right <= left or bottom <= top then continue end

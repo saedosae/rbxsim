@@ -2170,6 +2170,23 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:step()
 			t.vec(client:eval("return workspace.Pet.Body.Position"), 70, 70, 0)
 			t.vec(client:eval("return workspace.Pet.Tail.Position"), 70, 70, 2)
+			-- The server's pose returns when a track this client played on the joint stops.
+			client:eval([[
+				local clip = Instance.new("KeyframeSequence")
+				for _, time in { 0, 1 } do
+					local frame, root, arm = Instance.new("Keyframe"), Instance.new("Pose"), Instance.new("Pose")
+					frame.Time, root.Name, arm.Name, arm.CFrame = time, "Root", "Arm", CFrame.new(9, 0, 0)
+					arm.Parent, root.Parent, frame.Parent = root, frame, clip
+				end
+				_G.wave = workspace.Npc.AnimationController:LoadAnimation(clip)
+				_G.wave.Looped = true
+				_G.wave:Play(0)
+			]])
+			sim:advance(0.2, 30)
+			t.near(client:eval("return workspace.Npc.Arm.Position.X"), 59, 1e-3, "the client's own track")
+			client:eval("_G.wave:Stop(0)")
+			sim:advance(0.2, 30)
+			t.near(client:eval("return workspace.Npc.Arm.Position.X"), 55, 1e-3, "the server's pose again")
 			-- A listener that answers the server's write makes a local change.
 			client:eval([[
 				local joint = workspace.Npc.Root.Head
@@ -2205,6 +2222,17 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.vec(client:eval("return workspace.Lead.Tail.Position"), 100, 22, 0)
+			-- A server's WeldConstraint keeps the server's offset, even when this client moves the part first.
+			sim:evalServer([[
+				local door, knob, weld = Instance.new("Part"), Instance.new("Part"), Instance.new("WeldConstraint")
+				door.Name, door.Anchored, door.Position = "Door", true, Vector3.new(0, 10, 0)
+				knob.Name, knob.Position, knob.Parent = "Knob", Vector3.new(2, 10, 0), door
+				weld.Part0, weld.Part1, weld.Parent, door.Parent = door, knob, door, workspace
+			]])
+			sim:advance(0.1, 30)
+			client:eval("workspace.Door.Position = Vector3.new(0, 30, 0)")
+			sim:step()
+			t.vec(client:eval("return workspace.Door.Knob.Position"), 2, 30, 0)
 		end)
 	end)
 
@@ -2270,6 +2298,43 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(log(), "", "moved away on the server just before the hold ended")
 			client:pressKey("E")
 			t.eq(client:eval("return _G.dash"), 1, "out of reach, the action has the key")
+			local function move(eval, vm, x)
+				eval(vm, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame += Vector3.new(" .. x .. ", 0, 0)")
+			end
+			client:keyDown("E")
+			client:keyUp("E")
+			sim:evalServer("workspace.Long.Position -= Vector3.new(100, 0, 0)")
+			sim:step()
+			client:keyDown("E")
+			sim:stepFrames(11, 60)
+			move(sim.evalServer, sim, 100)
+			sim:stepFrames(4, 60)
+			client:keyUp("E")
+			t.eq(log(), "", "the server moved the player away just before the hold ended")
+			move(client.eval, client, -100)
+			client:pressKey("E", 0.3)
+			sim:advance(0.4, 60)
+			t.eq(log(), "Long", "a client owns its character, so its own move counts")
+			move(sim.evalServer, sim, -100)
+			sim:step()
+			-- A pickup that destroys itself keeps the key until its release.
+			client:eval([[
+				_G.states = {}
+				game:GetService("ContextActionService"):BindAction("Charge", function(_, state)
+					table.insert(_G.states, state.Name)
+				end, false, Enum.KeyCode.E)
+			]])
+			sim:evalServer([[
+				workspace.Tap:Destroy()
+				workspace.Long.ProximityPrompt.HoldDuration = 0
+				workspace.Long.ProximityPrompt.Triggered:Connect(function() workspace.Long:Destroy() end)
+			]])
+			sim:step()
+			client:pressKey("E", 0.2)
+			sim:advance(0.3, 60)
+			t.eq(client:eval("return #_G.states"), 0, "no release without its press")
+			client:pressKey("E")
+			t.eq(client:eval("return table.concat(_G.states, ',')"), "Begin,End")
 			client:eval("workspace.CurrentCamera = nil")
 			sim:step()
 		end)

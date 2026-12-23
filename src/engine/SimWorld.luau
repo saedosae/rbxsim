@@ -101,9 +101,7 @@ local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=
 local placed={CFrame=true,Position=true,Orientation=true,Rotation=true}
 -- True for a write the server sent. A listener on the same instance may write inside it: that is local.
 local function arriving(ctx,obj,key,value)
-	if ctx.receiving~=obj then return false end
-	local sent=ctx.receivingKey
-	return if key==sent then value==ctx.receivingValue else placed[key]==true and placed[sent]==true
+	return ctx.receiving==obj and key==ctx.receivingKey and value==ctx.receivingValue
 end
 local effectClass={ParticleEmitter=true,Smoke=true,Fire=true,Sparkles=true,Trail=true,Explosion=true}
 local CAMERA_ZOOM=V.new(0,4,14).Magnitude
@@ -181,8 +179,11 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
-			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
+			elseif kind=="prop" and (placed[key] or jointInputs[key]) and arriving(ctx,obj,key,value) then
+				if ctx.selfMoved==obj then ctx.selfMoved=nil end
+			elseif kind=="prop" and (placed[key] or jointInputs[key]) then
 				if placed[key] then
+					if obj.__props.Name=="HumanoidRootPart" and vm.player and obj.Parent==vm.player.Character then ctx.selfMoved=obj end
 					local index=rawget(ctx.workspace,"__physicsIndex")
 					if not index then ctx.moved[obj]=true
 					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
@@ -1014,14 +1015,17 @@ local function promptsShown(client,keyProperty)
 	end
 	return out
 end
--- The player can use the prompt now. The server checks reach too: it may have moved or disabled the
--- prompt since this client last heard.
+-- The player can use the prompt now. The server checks reach too: it may have moved the player, or
+-- moved or disabled the prompt, since this client last heard. A client owns its character in Roblox, so
+-- where a local script put it counts for the server.
 local function promptUsable(client,prompt)
 	local root=promptUser(client)
 	if not root or prompt.__destroyed then return false end
 	local here,original=root.Position,client.clientToServer[prompt]
 	local at=promptInReach(client,prompt,here)
-	return at~=nil and (not original or promptInReach(client.world.server,original,here)~=nil) and promptInSight(client,prompt,at,here)
+	local serverRoot=client.clientToServer[root]
+	local there=if serverRoot and client.ctx.selfMoved~=root then serverRoot.Position else here
+	return at~=nil and (not original or promptInReach(client.world.server,original,there)~=nil) and promptInSight(client,prompt,at,here)
 end
 -- Ends the holds of one key, or of one prompt on it.
 local function releasePrompts(client,index,only)
@@ -1271,8 +1275,9 @@ local function dispatch(client,kind,key,state,processed,opts)
 	elseif state==E.UserInputState.End then event="InputEnded" if ctx.keys[index]==obj or not opts.obj then ctx.keys[index]=nil end
 	else event="InputChanged" end
 	-- A prompt in reach takes its key from ContextActionService; UserInputService still hears it, as processed.
-	local prompted=false
-	if state~=E.UserInputState.Change and not opts.skipActions and next(ctx.prompts) then
+	-- The prompt keeps the key until its release, even when it is gone by then.
+	local prompted=ctx.promptHolds[index]~=nil
+	if state~=E.UserInputState.Change and not opts.skipActions and (prompted or next(ctx.prompts)) then
 		local down=state==E.UserInputState.Begin
 		if kind==E.UserInputType.Keyboard then prompted=promptKey(client,index,"KeyboardKeyCode",key,down)
 		elseif isGamepadType(kind) then prompted=promptKey(client,index,"GamepadKeyCode",key,down) end

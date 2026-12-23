@@ -1158,7 +1158,7 @@ local function applyRig(ctx, rig)
 	end
 	for joint in previous do
 		if not driven[joint] and not joint.__destroyed then
-			pose(joint, CF.identity)
+			pose(joint, rawget(joint, "__serverPose") or CF.identity)
 			ctx._animDirty = true
 		end
 	end
