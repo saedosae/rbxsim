@@ -726,7 +726,7 @@ return function(t)
 			t.eq(sim:getProfile().getDescendants, descendantsBefore, "capture never calls GetDescendants")
 			t.eq(sim:getProfile().raycasts, raysBefore, "capture never raycasts")
 
-			t.eq(snap.version, 1)
+			t.eq(snap.version, 2)
 			local meta = snap.meta
 			t.eq(meta.view, "client:1")
 			t.eq(type(meta.project), "string")
@@ -886,6 +886,14 @@ return function(t)
 				end
 				bb.Parent = model.P1
 				model.P1.Position = Vector3.new(0, 0, 0)
+				-- 20 studs from the camera, but 15 where StudsOffset draws it.
+				local near = bb:Clone()
+				near.Name, near.StudsOffset, near.MaxDistance, near.Parent = "Offset", Vector3.new(0, 0, 5), 17, model.P1
+				for i = 1, 40 do
+					local extra = Instance.new("Part")
+					extra.Anchored, extra.Parent = true, workspace
+					Instance.new("Highlight", extra)
+				end
 			]])
 			sim:setCamera(Vector3.new(0, 0, 20), Vector3.zero, 70)
 			local snap = Snapshot.capture(sim, "client:1")
@@ -905,12 +913,16 @@ return function(t)
 			t.eq(#rows.Preview.viewport3d.parts, 1)
 			t.eq(rows.Blind.viewport3d, nil, "no CurrentCamera draws nothing")
 
-			t.eq(#snap.fx.highlights, 1)
-			local h = snap.fx.highlights[1]
+			t.eq(#snap.fx.highlights, 41, "not cut off at 31")
+			local h
+			for _, entry in snap.fx.highlights do
+				if #entry.parts == 2 then h = entry end
+			end
 			t.eq(#h.parts, 2)
 			t.eq(h.fillTransparency, 1)
 			t.eq(h.alwaysOnTop, false)
 
+			t.eq(#snap.fx.billboards, 2, "MaxDistance is measured with StudsOffset applied")
 			local bb = snap.fx.billboards[1]
 			local studPixels = 720 / (2 * math.tan(math.rad(35))) / 20
 			t.eq(bb.canvasSize, { math.round(10 + 2 * studPixels), math.round(4 + studPixels) })
@@ -1066,7 +1078,7 @@ return function(t)
 
 			-- snapshot / tree / inspect / logs / audit
 			local _, snap = request("GET", url .. "/api/snapshot?view=client:1")
-			t.eq(snap.version, 1)
+			t.eq(snap.version, 2)
 			t.eq(snap.meta.view, "client:1")
 			t.eq(snap.meta.viewport, { 1280, 720 })
 			local _, serverSnap = request("GET", url .. "/api/snapshot?view=server")

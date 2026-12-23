@@ -38,8 +38,8 @@ local guiObjectClassCache: { [string]: boolean } = {}
 local surfaceGuiClassCache: { [string]: boolean } = {}
 local surfaceLayout = GuiLayout.new() -- buildSurfaceDrawList is stateless
 
--- Cost bounds. Roblox itself renders at most 31 Highlights.
-local MAX_BILLBOARDS, MAX_HIGHLIGHTS = 64, 31
+-- Cost bounds. Roblox itself displays at most 255 Highlights.
+local MAX_BILLBOARDS, MAX_HIGHLIGHTS = 64, 255
 local MAX_VIEWPORTS, MAX_VIEWPORT_PARTS, MAX_PARTS_IN_ALL_VIEWPORTS = 32, 256, 2048
 
 local function cachedIsA(cache: { [string]: boolean }, className: string, target: string): boolean
@@ -626,6 +626,8 @@ local function collectBillboards(descendants, playerDescendants, camera: any, vi
 	local out = {}
 	local eye = Vector3.new(table.unpack(camera.pos))
 	local look = Vector3.new(table.unpack(camera.look))
+	local right = Vector3.new(table.unpack(camera.right))
+	local up = Vector3.new(table.unpack(camera.up))
 	local studPixels = viewportHeight / (2 * math.tan(math.rad(camera.fov) / 2)) -- at depth 1
 	for _, list in { descendants, playerDescendants } do
 		for _, inst in list do
@@ -639,9 +641,11 @@ local function collectBillboards(descendants, playerDescendants, camera: any, vi
 			end
 			pos += field(inst, "StudsOffsetWorldSpace") or Vector3.zero
 			local studsOffset = field(inst, "StudsOffset") or Vector3.zero
-			local depth = (pos - eye):Dot(look) - studsOffset.Z
+			-- Where it is drawn: StudsOffset is relative to the camera. MaxDistance measures to here too.
+			local drawn = pos + right * studsOffset.X + up * studsOffset.Y - look * studsOffset.Z - eye
+			local depth = drawn:Dot(look)
 			local maxDistance = num(field(inst, "MaxDistance"), 0)
-			if depth < 0.1 or (maxDistance > 0 and (pos - eye).Magnitude > maxDistance) then
+			if depth < 0.1 or (maxDistance > 0 and drawn.Magnitude > maxDistance) then
 				continue
 			end
 			local scale = studPixels / depth
@@ -1102,7 +1106,7 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	attachViewports(itemLists, { ws, playerGui })
 	local live = liveParticleData(particleEngineOf(sim, vm))
 	return {
-		version = 1,
+		version = 2,
 		meta = {
 			project = tostring(field(sim, "projectName") or field(sim, "project") or "rbxsim"),
 			view = view,

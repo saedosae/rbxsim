@@ -1268,7 +1268,13 @@ function render(canvas, snap, cam, w, h) {
     ctx.restore();
   }
 
+  const onTopFx = [];
   for (const bb of arr(fx.billboards)) {
+    if (!bb.canvasSize) {
+      if (!App.warnedOldBillboards) console.warn("Skipping BillboardGuis from an older rbxsim snapshot; capture again.");
+      App.warnedOldBillboards = true;
+      continue;
+    }
     const [ox, oy, oz] = bb.studsOffset || [0, 0, 0];
     const pos = add3(bb.pos, add3(mul3(cam.right, ox), add3(mul3(cam.up, oy), mul3(cam.look, -oz))));
     if (bb.maxDistance && Math.hypot(...sub(pos, cam.pos)) > bb.maxDistance) continue;
@@ -1279,8 +1285,9 @@ function render(canvas, snap, cam, w, h) {
         1.001 / pr.depth < zbuf[Math.floor(pr.y) * w + Math.floor(pr.x)]) continue;
     const [bw, bh] = bb.canvasSize;
     const [sx, sy] = bb.sizeOffset || [0, 0];
-    fxItems.push({
-      depth: bb.alwaysOnTop ? 0 : pr.depth,
+    // AlwaysOnTop ones join the on-top pass, which also runs far to near.
+    (bb.alwaysOnTop ? onTopFx : fxItems).push({
+      depth: pr.depth,
       draw: function (c) {
         c.save();
         c.translate(Math.round(pr.x + (sx - 0.5) * bw), Math.round(pr.y - (sy + 0.5) * bh));
@@ -1293,7 +1300,6 @@ function render(canvas, snap, cam, w, h) {
     });
   }
 
-  const onTopFx = [];
   for (const sg of arr(fx.surfaceGuis)) {
     const items = arr(sg.items);
     if (!items.length) continue;
@@ -1480,14 +1486,15 @@ function drawGui(ctx, g, w, h) {
     const wrap = g.textWrapped ? wrapText(ctx, text, bw - 4) : [text];
     const lh = fs * 1.2;
     const totalH = lh * wrap.length;
-    let position = 0;
+    let end = 0;
     wrap.forEach((full, i) => {
       let ln = full;
       const tw = ctx.measureText(ln).width;
       if (g.maxGraphemes != null) {
         const split = (s) => Array.from(new Intl.Segmenter().segment(s), (part) => part.segment);
-        position = Math.max(position, text.indexOf(full, position));
-        ln = split(full).slice(0, Math.max(0, g.maxGraphemes - split(text.slice(0, position)).length)).join("");
+        const start = text.indexOf(full, end); // wrapped lines are consecutive slices of the text
+        end = start + full.length;
+        ln = split(full).slice(0, Math.max(0, g.maxGraphemes - split(text.slice(0, start)).length)).join("");
       }
       let tx = x0;
       if (g.textXAlign === "Center") tx = x0 + (bw - tw) / 2;
