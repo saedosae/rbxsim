@@ -125,6 +125,7 @@ local ProjectLoader = require("./engine/ProjectLoader")
 
 local VERSION = "0.9.0"
 local runEpoch = os.time()
+local bootedWorld = false
 local scenarioExercised = false
 local Vector2 = Datatypes.Vector2
 
@@ -297,6 +298,7 @@ local VALUE_OPTS = {
 	filter = true,
 	steps = true,
 	seed = true,
+	epoch = true,
 	["max-gui"] = true,
 	baseline = true,
 	["write-baseline"] = true,
@@ -329,7 +331,7 @@ local FREE_VALUE_OPTS = {
 local NUMERIC = {
 	players = { 0, true }, fps = { 0, false, true }, seconds = { 0 }, port = { 0, true }, frames = { 1, true },
 	step = { 0, false, true }, cols = { 1, true }, latency = { 0 }, steps = { 0, true }, ["fuzz-steps"] = { 0, true },
-	seed = { -math.huge, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
+	seed = { -math.huge, true }, epoch = { 0, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
 	["max-frame-instances"] = { 0, true }, ["max-frame-descendants"] = { 0 }, ["max-avg-step-ms"] = { 0 },
 	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 },
 }
@@ -354,7 +356,7 @@ local function optionSet(...: string): { [string]: boolean }
 	return out
 end
 
-local COMMON = "players seconds fps overlay fail-assets fail-datastore latency no-studio prod seed signal-behavior "
+local COMMON = "players seconds fps overlay fail-assets fail-datastore latency no-studio prod seed epoch signal-behavior "
 	.. "trace-loads chunk-warn-lines chunk-warn-kb profile resolution json help version timeout _supervised _run"
 -- Options each command reads. Any other known option is an error: `gate --exploit-remotes` used to
 -- pass without fuzzing anything. `test` is absent because scenarios may read any option from ctx.args.
@@ -376,7 +378,7 @@ local COMMAND_OPTIONS = {
 	selftest = optionSet("help version"),
 }
 -- Options that only shape how --probe-module loads the module; anything else asks for a real gate run.
-local PROBE_ONLY = optionSet("probe-module json overlay no-studio prod seed signal-behavior trace-loads chunk-warn-lines",
+local PROBE_ONLY = optionSet("probe-module json overlay no-studio prod seed epoch signal-behavior trace-loads chunk-warn-lines",
 	"chunk-warn-kb profile isolate timeout _supervised _run _isolated-worker _diag-dir")
 local MAX_POSITIONAL = { gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, proto = 2, selftest = 1 }
 
@@ -483,6 +485,9 @@ Usage:
   rbxsim eval    <project> [--dm server|client] [--code "..." | -f file.luau] [--seconds S]
   rbxsim --version
   rbxsim --help | rbxsim <command> --help
+
+--epoch N starts the simulated clock (os.time, DateTime.now, GetServerTimeNow) at that unix time instead of now, so a
+run can be repeated exactly. A failed run prints the value it used; --json results carry it as meta.epoch.
 
 gate, diff, fuzz, inspect, boot, test, capture and eval stop after --timeout S (default 600, capture 3600, 0 = never) and exit 1.
 
@@ -630,8 +635,9 @@ end
 local function bootOptions(parsed, extra: any?): any
 	local behavior = (parsed.opts["signal-behavior"] or "immediate"):lower()
 	assert(behavior == "immediate" or behavior == "deferred", "Expected --signal-behavior immediate|deferred")
+	bootedWorld = true
 	local opts = {
-		epoch = runEpoch,
+		epoch = toNumber(parsed.opts.epoch, runEpoch),
 		signalBehavior = if behavior == "deferred" then "Deferred" else "Immediate",
 		players = math.floor(toNumber(parsed.opts.players, 1)),
 		overlays = parsed.lists.overlay or {},
@@ -878,6 +884,7 @@ end
 local function emitJson(value: any)
 	value.meta = table.clone(buildInfo())
 	value.meta.scenarioExercised = scenarioExercised
+	value.meta.epoch = runEpoch
 	print(Json.encode(value, true))
 end
 
@@ -2122,6 +2129,10 @@ function commands.gate(parsed): number
 				i += 1
 			end
 		end
+		if not parsed.opts.epoch then
+			table.insert(workerArgs, "--epoch")
+			table.insert(workerArgs, tostring(runEpoch))
+		end
 		table.insert(workerArgs, "--_isolated-worker")
 		table.insert(workerArgs, "--_diag-dir")
 		table.insert(workerArgs, runDir)
@@ -2933,7 +2944,7 @@ local function cloneParsed(parsed)
 	}
 end
 
-local AGAINST_FLAGS = optionSet("players seconds fps overlay fail-assets fail-datastore latency no-studio prod seed",
+local AGAINST_FLAGS = optionSet("players seconds fps overlay fail-assets fail-datastore latency no-studio prod seed epoch",
 	"signal-behavior resolution scenario act")
 
 -- Applies --against-flag "<opt> [val]" strings to a cloned parsed table.
@@ -3261,6 +3272,7 @@ local function main(): number
 		end
 		return 0
 	end
+	runEpoch = toNumber(parsed.opts.epoch, runEpoch)
 	local command = commands[name]
 	if not command then
 		reportError("unknown command '" .. tostring(name) .. "'")
@@ -3277,11 +3289,11 @@ local function main(): number
 	if parsed.opts["_isolated-worker"] == true and diagDir and diagDir ~= "" then
 		pcall(fs.writeFile, diagDir .. "/done.marker", if success then "ok" else "error")
 	end
-	if not success then
-		reportError(code)
-		return 1
+	if not success then reportError(code) end
+	if bootedWorld and not parsed.opts.json and not (success and code <= 0) then
+		print(string.format("replay with the same clock: --epoch %d", runEpoch))
 	end
-	return code
+	return if success then code else 1
 end
 
 local exitCode = main()
