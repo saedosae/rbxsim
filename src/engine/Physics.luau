@@ -859,6 +859,7 @@ function Physics:_jointGraph(joints: { any })
 	return adj
 end
 
+local function isHumanoid(node) return rawget(node,"__className") == "Humanoid" end
 -- A joint never moves an anchored part. Humanoid rigs are the exception: the simulator anchors players'.
 local function fixed(index, part)
 	if index.loose[part] then return false end
@@ -939,7 +940,7 @@ end
 local function chooseRoots(assemblies: any, joints: { any }, sent: any)
 	local isChild = {}
 	for _, j in joints do
-		if not sent or sent[j.inst] then isChild[j.p1] = true end
+		if not sent or sent[j.inst] or not sent[j.p1] then isChild[j.p1] = true end
 	end
 	for _, asm in assemblies do
 		if asm.anchoredPart then
@@ -1090,8 +1091,8 @@ local function observe(ws)
 					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
 						-- A velocity set on any part belongs to its whole assembly.
 						local asm = index.partToAsm[obj]
-						if asm and asm.root ~= obj and not index.stepping and index.pendingCount > 0 then
-							asm = index.owner:_index(root).partToAsm[obj]
+						if asm and not index.stepping and index.pendingCount > 0 then
+							asm = index.owner:_jointIndex(root).partToAsm[obj]
 						end
 						if asm and asm.root ~= obj and not index.stepping then
 							asm.root:_rawSet(key, obj.__props[key], true)
@@ -1300,6 +1301,8 @@ function Physics:_update(index,ws)
 	for _, nodes in pending do
 		for _, node in nodes do
 			local kind = kindOf(node)
+			-- A Humanoid decides whether joints may move anchored parts.
+			if isHumanoid(node) then index.rejoin = true end
 			if not kind or seen[node] or node == ws then continue end
 			seen[node] = true
 			if index.order[node] then
@@ -1344,7 +1347,7 @@ function Physics:_jointIndex(ws)
 	for i = index.checked+1, #index.pending do
 		for _, node in index.pending[i] do
 			local kind = kindOf(node)
-			if kind == "WeldConstraint" or kind == "Rigid" or index.linked[node] then return self:_index(ws) end
+			if kind == "WeldConstraint" or kind == "Rigid" or index.linked[node] or isHumanoid(node) then return self:_index(ws) end
 		end
 	end
 	index.checked = #index.pending

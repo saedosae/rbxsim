@@ -392,6 +392,19 @@ def test_rotated_gui_turns_about_its_centre():
     assert np.array_equal(turned[240, 280], plain[240, 280]), "the unrotated box must be empty"
 
 
+def test_line_breaks_in_unwrapped_text():
+    def rows(text, **more):
+        label = gui_item([100, 100, 130, 90], bgTransparency=1, text=text, textColor=[0, 0, 0], textSize=20,
+                         textXAlign="Center", textYAlign="Center", **more)
+        return shot(gui=[label])[1]
+
+    broken, blank = rows("abc\nabc"), shot()[1]
+    ys, xs = np.where((broken != blank).any(axis=2))
+    assert ys.max() - ys.min() > 20 and xs.min() >= 130 and xs.max() <= 200, "two centred lines"
+    assert abs((xs.min() + xs.max()) / 2 - 165) < 4
+    assert np.array_equal(rows("abc<br />abc", richText=True), broken)
+
+
 def test_max_visible_graphemes_hides_glyphs_without_moving_them():
     def draw(limit):
         label = gui_item([100, 100, 130, 90], bgTransparency=1, text="ab cd ef", textColor=[0, 0, 0],
@@ -472,6 +485,11 @@ def test_highlight_outline_fill_and_depth_mode():
     assert tuple(occluded[240, 320]) != (255, 0, 0), "Occluded hides behind a wall"
     _, on_top = shot([box, wall(10.0)], fx={"highlights": [dict(mark, alwaysOnTop=True)]})
     assert tuple(on_top[240, 320]) == (255, 0, 0)
+
+    # An AlwaysOnTop Highlight covers a nearer Occluded one.
+    near = dict(part((0, 2, -10), (4, 4, 1), (0.2, 0.2, 0.2)), id="near")
+    _, both = shot([box, near], fx={"highlights": [dict(mark, alwaysOnTop=True), dict(mark, parts=["near"], fill=[0, 0, 1])]})
+    assert tuple(both[240, 320]) == (255, 0, 0)
 
     # A nearer Highlight's outline survives a farther one, whichever comes first in the list.
     front = dict(part((0, 2, -10), (3, 3, 1), (0.2, 0.2, 0.2)), id="n")

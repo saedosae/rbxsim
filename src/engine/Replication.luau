@@ -30,6 +30,12 @@ local function hiddenSource(key,obj)
 	return key=="Source" and obj.ClassName=="Script" and obj.RunContext~=D.Enum.RunContext.Client
 end
 
+-- Marks the write as the server's, so it does not count as a local change. Listeners run inside it.
+local function receive(ctx,dest,key,value,assign)
+	ctx.receiving,ctx.receivingKey,ctx.receivingValue=dest,key,value
+	if assign then dest[key]=value else dest:_rawSet(key,value) end
+	ctx.receiving,ctx.receivingKey,ctx.receivingValue=nil,nil,nil
+end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
@@ -39,7 +45,7 @@ local function pair(client,a,b)
 		client.pendingRefs[a]=nil
 		for _,ref in waiting do
 			if not ref.dest.__destroyed and ref.src.__props[ref.key]==a and ref.dest.__props[ref.key]==nil then
-				ref.dest:_rawSet(ref.key,b)
+				receive(client.ctx,ref.dest,ref.key,b)
 			end
 		end
 	end
@@ -76,7 +82,12 @@ local function materialize(client,entries)
 			client.clientToServer[map[src]]=nil
 			map[src]=nil
 		end
-		if not map[src] then pair(client,src,Instance.new(src.ClassName,client.ctx)) end
+		if not map[src] then
+			client.ctx.receiving=true
+			local copy=Instance.new(src.ClassName,client.ctx)
+			client.ctx.receiving=nil
+			pair(client,src,copy)
+		end
 	end
 	for _,item in entries do
 		local src=item.obj
@@ -185,18 +196,19 @@ local function apply(change)
 			dest[key]=mapped
 			if mapped then dest.CharacterAdded:Fire(mapped) end
 		elseif type(mapped)=="string" and mapped:match("^rbxassetid://") then
-			client.ctx.receiving=dest
-			dest[key]=mapped
-			client.ctx.receiving=nil
-		else
-			client.ctx.receiving=dest
-			dest:_rawSet(key,mapped)
-			client.ctx.receiving=nil
-		end
+			receive(client.ctx,dest,key,mapped,true)
+		else receive(client.ctx,dest,key,mapped) end
 	elseif kind=="attr" then dest:SetAttribute(key,transfer(value,map))
 	elseif kind=="tag" then
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
-	elseif kind=="emit" then dest:Emit(key) end
+	elseif kind=="emit" then dest:Emit(key)
+	elseif kind=="pose" then
+		-- A track this client plays on the same joint wins.
+		for _,driven in client.ctx._animatedMotors or {} do
+			if driven[dest] then return end
+		end
+		dest:_rawSet(key,value,true)
+	end
 end
 -- A joining player bypasses latency without advancing earlier clients' writes.
 function Replication:flushJoin(client)

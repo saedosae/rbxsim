@@ -47,7 +47,7 @@ _warned_old_billboards = False  # once per run, not once per frame
 
 
 def strip_richtext(text):
-    return html.unescape(_RICH_TAG_RE.sub("", text))
+    return html.unescape(_RICH_TAG_RE.sub("", re.sub(r"(?i)<br\s*/?>", "\n", text)))
 
 
 def graphemes(text):
@@ -1173,7 +1173,8 @@ class Renderer:
             return sum(invz) / len(invz)
 
         drawn = [entry for entry in zip(self.highlights, self.highlight_shapes) if entry[1]]
-        for highlight, shapes in sorted(drawn, key=nearness):
+        # AlwaysOnTop ones cover the Occluded ones, whatever their distance.
+        for highlight, shapes in sorted(drawn, key=lambda e: (bool(e[0].get("alwaysOnTop", True)), nearness(e))):
             bounds = [self._shape_bounds(shape) for shape in shapes]
             left, top, right, bottom = zip(*bounds)
             x0, x1 = max(0, math.floor(min(left)) - 2), min(self.width, math.ceil(max(right)) + 3)
@@ -1533,9 +1534,10 @@ class Renderer:
             if g.get("richText"):
                 text = strip_richtext(text)
             font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
-            text_w = text_width(font, text.replace("\n", " "))
+            rows = text.split("\n")
+            text_w = max(text_width(font, row) for row in rows)
             half_w = max(half_w, min(text_w, canvas.width))
-            half_h = max(half_h, line_height(font) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") else 0)))
+            half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") else 0)))
         reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
                           + float(g.get("textStrokeThickness", 0))) + 4
         reach = min(reach, 2048)  # bounds the tile's memory for absurdly large objects
@@ -1643,7 +1645,9 @@ class Renderer:
             fs = self._gui_font_size(tsize, tscaled, text, w, h)
             font = load_font(fs)
             max_w = max(10.0, w - 4.0)
-            lines = wrap_text(text, font, max_w) if twrap else [text]
+            lines = []
+            for paragraph in text.split("\n"):
+                lines += wrap_text(paragraph, font, max_w) if twrap else [paragraph]
             lh = line_height(font)
             total_h = lh * len(lines)
             limit, end = g.get("maxGraphemes"), 0

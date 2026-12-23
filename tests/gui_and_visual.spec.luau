@@ -840,6 +840,35 @@ return function(t)
 		end)
 	end)
 
+	t.test("Clicks land where rotated GUI is drawn", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			client:eval([[
+				local gui = Instance.new("ScreenGui")
+				gui.Name, gui.IgnoreGuiInset = "Turned", true
+				local card = Instance.new("Frame")
+				card.Position, card.Size, card.Rotation = UDim2.fromOffset(600, 300), UDim2.fromOffset(200, 40), 90
+				card.Parent = gui
+				local button = Instance.new("TextButton")
+				button.Name, button.Size, button.Parent = "Tip", UDim2.fromOffset(40, 40), card
+				_G.hits = 0
+				button.Activated:Connect(function() _G.hits += 1 end)
+				gui.Parent = game.Players.LocalPlayer.PlayerGui
+			]])
+			sim:step()
+			local function click(x, y)
+				local before = client:eval("return _G.hits")
+				client:clickScreen(x, y)
+				return client:eval("return _G.hits") - before
+			end
+			t.eq(click(700, 240), 1, "drawn here")
+			t.eq(click(620, 320), 0, "laid out here before the turn")
+			client:clickGui("Turned.Frame.Tip")
+			t.eq(client:eval("return _G.hits"), 2)
+		end)
+	end)
+
 	t.test("Snapshot exports rotation, grapheme limits, billboard layout, highlights and viewports", function()
 		local sim, cleanup = boot()
 		guard(cleanup, function()

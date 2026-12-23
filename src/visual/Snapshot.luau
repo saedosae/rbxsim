@@ -622,7 +622,7 @@ end
 
 -- Each billboard's descendants are laid out by the real GUI layout in a canvas of the
 -- billboard's on-screen pixel size (Size scale = studs, offset = pixels).
-local function collectBillboards(descendants, playerDescendants, camera: any, viewportHeight: number)
+local function collectBillboards(ws: any, descendants, playerDescendants, camera: any, viewportHeight: number)
 	local out = {}
 	local eye = Vector3.new(table.unpack(camera.pos))
 	local look = Vector3.new(table.unpack(camera.look))
@@ -634,7 +634,8 @@ local function collectBillboards(descendants, playerDescendants, camera: any, vi
 			if not fastIsA(inst, billboardClassCache, "BillboardGui") or field(inst, "Enabled") == false then
 				continue
 			end
-			local pos = worldPosOf(field(inst, "Adornee") or rawget(inst, "__parent"))
+			local adornee = field(inst, "Adornee") or rawget(inst, "__parent")
+			local pos = adornee and callMethod(adornee, "IsDescendantOf", ws) and worldPosOf(adornee)
 			local size = field(inst, "Size")
 			if not pos or not size then
 				continue
@@ -1094,7 +1095,7 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	local frame = scheduler and field(scheduler, "frame") or 0
 	local fx, highlightCount = collectFx(wsDescendants)
 	local guiDescendants = rawDescendants(playerGui)
-	fx.billboards = collectBillboards(wsDescendants, guiDescendants, camera, vh)
+	fx.billboards = collectBillboards(ws, wsDescendants, guiDescendants, camera, vh)
 	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, playerGui)
 	fx.highlights = collectHighlights(wsDescendants, guiDescendants)
 	local itemLists = { gui }

@@ -99,6 +99,12 @@ local promptInput
 -- What moves a rig's other parts when a local script writes it.
 local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=true}
 local placed={CFrame=true,Position=true,Orientation=true,Rotation=true}
+-- True for a write the server sent. A listener on the same instance may write inside it: that is local.
+local function arriving(ctx,obj,key,value)
+	if ctx.receiving~=obj then return false end
+	local sent=ctx.receivingKey
+	return if key==sent then value==ctx.receivingValue else placed[key]==true and placed[sent]==true
+end
 local effectClass={ParticleEmitter=true,Smoke=true,Fire=true,Sparkles=true,Trail=true,Explosion=true}
 local CAMERA_ZOOM=V.new(0,4,14).Magnitude
 local function newVM(world,role,id)
@@ -159,6 +165,7 @@ local function newVM(world,role,id)
 		end
 		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
 		if role=="client" then
+			if kind=="create" and not ctx.receiving and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then ctx.jointsChanged=true end
 			if kind=="prop" and obj.__className=="Camera" then
 				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
 				-- pins the camera until CameraType or CameraSubject is set.
@@ -171,10 +178,16 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
-			elseif kind=="prop" and ctx.receiving~=obj then
-				local index=placed[key] and rawget(ctx.workspace,"__physicsIndex")
-				if index and index.jointed[obj] then ctx._animDirty=true
-				elseif jointInputs[key] and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
+			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
+				if placed[key] then
+					local index=rawget(ctx.workspace,"__physicsIndex")
+					if index and index.pendingCount==0 then
+						if index.jointed[obj] then ctx._animDirty=true end
+					elseif not ctx._animDirty and obj:IsA("BasePart") and obj:IsDescendantOf(ctx.workspace) then
+						-- The index does not know yet whether this part is jointed.
+						ctx._animDirty=true
+					end
+				elseif (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
 					-- The server keeps sending its own pose for these parts, so solve from now on.
 					ctx.jointsChanged=true
 				end
@@ -184,7 +197,7 @@ local function newVM(world,role,id)
 			samplePeaks(world)
 		end
 		if role=="server" and #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
-		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and ctx.receiving~=obj then
+		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and not arriving(ctx,obj,key,value) then
 			local ok,err=pcall(Services.asset,ctx,obj.ClassName.."."..key,value)
 			if not ok then
 				if world.project then error(err,2) else record(world,vm,nil,"error",err,err) end
@@ -914,17 +927,6 @@ local function sampleBetweenSteps(world)
 	samplePeaks(world)
 end
 
-local function ownsJoints(client)
-	local joints=client.physics:_jointIndex(client.workspace).joints
-	if client.jointsSeen~=joints then
-		client.jointsSeen,client.jointsOwned=joints,false
-		for _,joint in joints do
-			if not client.clientToServer[joint.inst] then client.jointsOwned=true break end
-		end
-	end
-	return client.jointsOwned
-end
-
 -- ProximityPrompt: which prompts a player sees, and holding their key or button.
 local PROMPT_SERVICE_EVENT={Triggered="PromptTriggered",TriggerEnded="PromptTriggerEnded"}
 local function firePrompt(client,prompt,event)
@@ -945,12 +947,21 @@ local function promptPosition(prompt)
 	return parent:IsA("Model") and parent.PrimaryPart and parent.PrimaryPart.Position or nil
 end
 -- Where an enabled prompt is, if the player's character is close enough to use it.
-local function promptInReach(client,prompt,here)
+local function promptInReach(vm,prompt,here)
 	-- Runs for every prompt in the game, every frame: read raw and leave the ancestor walk for last.
 	local props=prompt.__props
 	local at=props.Enabled and promptPosition(prompt)
-	if at and (at-here).Magnitude<=props.MaxActivationDistance and prompt:IsDescendantOf(client.workspace) then return at end
+	if at and (at-here).Magnitude<=props.MaxActivationDistance and prompt:IsDescendantOf(vm.workspace) then return at end
 	return nil
+end
+local function promptInSight(client,prompt,at,here)
+	if not prompt.RequiresLineOfSight then return true end
+	local parent,camera=prompt.Parent,client.workspace.CurrentCamera
+	local params=D.RaycastParams.new()
+	params.FilterDescendantsInstances={client.player.Character,if parent:IsA("Attachment") then parent.Parent else parent}
+	local function clear(from) return client.physics:raycast(client.workspace,from,at-from,params)==nil end
+	-- Roblox looks from the camera. Nobody turns the simulated one, so a clear view from the character counts too.
+	return clear(here+V.new(0,1.5,0)) or (camera~=nil and clear(camera.CFrame.Position))
 end
 local function promptUser(client)
 	local char=client.player.Character
@@ -962,7 +973,8 @@ local function promptsShown(client,keyProperty)
 	local ctx,out,near=client.ctx,{},{}
 	local root=next(ctx.prompts) and promptUser(client)
 	if not root then return out end
-	local here,view=root.Position,client.workspace.CurrentCamera.CFrame
+	local here,camera=root.Position,client.workspace.CurrentCamera
+	local view=if camera then camera.CFrame else root.CFrame
 	for prompt in ctx.prompts do
 		if prompt.__destroyed then ctx.prompts[prompt]=nil continue end
 		local at=promptInReach(client,prompt,here)
@@ -976,29 +988,35 @@ local function promptsShown(client,keyProperty)
 		if a.facing==b.facing then return a.prompt.__simId<b.prompt.__simId end
 		return a.facing>b.facing
 	end)
-	local params=D.RaycastParams.new()
-	-- Roblox looks from the camera. Nobody turns the simulated one, so a clear view from the character counts too.
-	local function clear(from,entry) return client.physics:raycast(client.workspace,from,entry.at-from,params)==nil end
 	local X=E.ProximityPromptExclusivity
 	local limit,usedKeys,competing,global=client.game:GetService("ProximityPromptService").MaxPromptsVisible,{},false,false
 	for _,entry in near do
 		if #out>=limit then break end
 		local prompt=entry.prompt
-		local how,key,parent=prompt.Exclusivity,tostring(prompt[keyProperty]),prompt.Parent
+		local how,key=prompt.Exclusivity,tostring(prompt[keyProperty])
 		if how~=X.AlwaysShow and (global or usedKeys[key] or (how==X.OneGlobally and competing)) then continue end
-		if prompt.RequiresLineOfSight then
-			params.FilterDescendantsInstances={client.player.Character,if parent:IsA("Attachment") then parent.Parent else parent}
-			if not clear(here+V.new(0,1.5,0),entry) and not clear(view.Position,entry) then continue end
-		end
+		if not promptInSight(client,prompt,entry.at,here) then continue end
 		if how~=X.AlwaysShow then usedKeys[key],competing,global=true,true,how==X.OneGlobally end
 		table.insert(out,prompt)
 	end
 	return out
 end
-local function releasePrompts(client,index)
+-- The player can use the prompt now. The server checks reach too: it may have moved or disabled the
+-- prompt since this client last heard.
+local function promptUsable(client,prompt)
+	local root=promptUser(client)
+	if not root or prompt.__destroyed then return false end
+	local here,original=root.Position,client.clientToServer[prompt]
+	local at=promptInReach(client,prompt,here)
+	return at~=nil and (not original or promptInReach(client.world.server,original,here)~=nil) and promptInSight(client,prompt,at,here)
+end
+-- Ends the holds of one key, or of one prompt on it.
+local function releasePrompts(client,index,only)
 	local holds=client.ctx.promptHolds[index]
-	client.ctx.promptHolds[index]=nil
-	for _,held in holds or {} do
+	if not only then client.ctx.promptHolds[index]=nil end
+	for _,held in table.clone(holds or {}) do
+		if only and held.prompt~=only then continue end
+		table.remove(holds,table.find(holds,held))
 		if held.timed then firePrompt(client,held.prompt,"PromptButtonHoldEnded") end
 		if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
 	end
@@ -1012,9 +1030,7 @@ local function holdPrompts(client,index,prompts)
 		table.insert(holds,held)
 		local function trigger()
 			if client.removed or client.ctx.promptHolds[index]~=holds or not table.find(holds,held) then return end
-			-- It may have been disabled or left behind during the hold.
-			local root=promptUser(client)
-			if prompt.__destroyed or not root or not promptInReach(client,prompt,root.Position) then return end
+			if not promptUsable(client,prompt) then return end
 			held.triggered=true
 			firePrompt(client,prompt,"Triggered")
 		end
@@ -1026,8 +1042,7 @@ local function holdPrompts(client,index,prompts)
 end
 function promptInput(client,prompt,down)
 	if not down then return releasePrompts(client,prompt) end
-	local root=promptUser(client)
-	if root and promptInReach(client,prompt,root.Position) then holdPrompts(client,prompt,{prompt}) end
+	if promptUsable(client,prompt) then holdPrompts(client,prompt,{prompt}) end
 end
 local function stepPrompts(client)
 	local ctx=client.ctx
@@ -1039,9 +1054,7 @@ local function stepPrompts(client)
 	local service=client.game:GetService("ProximityPromptService")
 	for _,prompt in before do
 		if table.find(now,prompt) then continue end
-		for index,holds in ctx.promptHolds do
-			for _,held in holds do if held.prompt==prompt then releasePrompts(client,index) break end end
-		end
+		for index in table.clone(ctx.promptHolds) do releasePrompts(client,index,prompt) end
 		if prompt.__destroyed then continue end
 		prompt.PromptHidden:Fire()
 		service.PromptHidden:Fire(prompt)
@@ -1053,14 +1066,20 @@ local function stepPrompts(client)
 	end
 end
 -- A press reaches the prompts in reach right now, so a scenario may move the character and press at once.
+-- True when a prompt took the key.
 local function promptKey(client,index,keyProperty,key,down)
-	if not down then return releasePrompts(client,index) end
-	if client.ctx.focus then return end
+	if not down then
+		local held=client.ctx.promptHolds[index]~=nil
+		releasePrompts(client,index)
+		return held
+	end
+	if client.ctx.focus then return false end
 	local prompts={}
 	for _,prompt in promptsShown(client,keyProperty) do
 		if prompt[keyProperty]==key then table.insert(prompts,prompt) end
 	end
 	if #prompts>0 then holdPrompts(client,index,prompts) end
+	return #prompts>0
 end
 
 function World:step(dt)
@@ -1110,7 +1129,7 @@ function World:step(dt)
 	-- always for joints this client made or changed. Replicated rigs at rest are already in place.
 	for _,client in self.clients do
 		local ctx=client.ctx
-		if ctx._animDirty or ctx.jointsChanged or ownsJoints(client) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
+		if ctx._animDirty or ctx.jointsChanged or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
 			client.physics:_solveJoints(client.physics:_jointIndex(client.workspace))
 			ctx._animDirty=false
 		end
@@ -1238,7 +1257,15 @@ local function dispatch(client,kind,key,state,processed,opts)
 	if state==E.UserInputState.Begin then event="InputBegan" ctx.keys[index]=obj
 	elseif state==E.UserInputState.End then event="InputEnded" if ctx.keys[index]==obj or not opts.obj then ctx.keys[index]=nil end
 	else event="InputChanged" end
-	if not opts.skipActions then
+	-- A prompt in reach takes its key from ContextActionService; UserInputService still hears it, as processed.
+	local prompted=false
+	if state~=E.UserInputState.Change and not opts.skipActions and next(ctx.prompts) then
+		local down=state==E.UserInputState.Begin
+		if kind==E.UserInputType.Keyboard then prompted=promptKey(client,index,"KeyboardKeyCode",key,down)
+		elseif isGamepadType(kind) then prompted=promptKey(client,index,"GamepadKeyCode",key,down) end
+	end
+	if prompted then processed=true
+	elseif not opts.skipActions then
 		local actions={}
 		for _,binding in ctx.actions do
 			if table.find(binding.inputTypes,key) or table.find(binding.inputTypes,kind) then table.insert(actions,binding) end
@@ -1258,10 +1285,6 @@ local function dispatch(client,kind,key,state,processed,opts)
 		end
 	end
 	input[event]:Fire(obj,processed or false)
-	if state~=E.UserInputState.Change and next(ctx.prompts) then
-		if kind==E.UserInputType.Keyboard then promptKey(client,index,"KeyboardKeyCode",key,state==E.UserInputState.Begin)
-		elseif isGamepadType(kind) then promptKey(client,index,"GamepadKeyCode",key,state==E.UserInputState.Begin) end
-	end
 	return obj
 end
 local KEY_ALIASES={
@@ -1363,7 +1386,7 @@ end
 local function center(client,obj)
 	local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
 	if not rec or not rec.effectiveVisible or rec.absSize.X<=0 or rec.absSize.Y<=0 then return end
-	local pos=rec.absPos+rec.absSize*.5
+	local pos=client.layout:drawnCenter(rec)
 	if pos.X<0 or pos.Y<0 or pos.X>=client.viewport.X or pos.Y>=client.viewport.Y then return end
 	local hit=client.layout:hitTest(client.playerGui,pos.X,pos.Y,client.viewport,client.guiInset)
 	if hit==obj or (hit and obj:IsDescendantOf(hit)) then return pos end
@@ -1384,7 +1407,7 @@ local function visibleButtons(client)
 		if obj:IsA("GuiButton") and selectable(obj) and not isInternalGui(obj) then
 			local rec=client.layout:getRecord(obj,client.playerGui,client.viewport,client.guiInset)
 			if rec and rec.effectiveVisible and rec.absSize.X>0 and rec.absSize.Y>0 then
-				local p=rec.absPos+rec.absSize*.5
+				local p=client.layout:drawnCenter(rec)
 				if p.X>=0 and p.Y>=0 and p.X<client.viewport.X and p.Y<client.viewport.Y then
 					local hit=client.layout:hitTest(client.playerGui,p.X,p.Y,client.viewport,client.guiInset)
 					if hit==obj or (hit and obj:IsDescendantOf(hit)) then table.insert(out,obj) end

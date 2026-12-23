@@ -193,7 +193,7 @@ local function invalidate(self, key)
 end
 
 -- Classes whose membership changes what physics and spatial queries see.
-local spatialClasses = {"BasePart", "JointInstance", "WeldConstraint", "Constraint", "BodyMover", "Attachment"}
+local spatialClasses = {"BasePart", "JointInstance", "WeldConstraint", "Constraint", "BodyMover", "Attachment", "Humanoid"}
 local spatialCache, guiCache = {}, {}
 local function isSpatial(className)
 	local hit = spatialCache[className]
@@ -1110,7 +1110,13 @@ function Track:_samplePoses()
 end
 
 -- Blend every active track on a rig: the highest priority with weight wins per joint,
--- same-priority tracks mix by weight. Written silently: Transform never replicates.
+-- same-priority tracks mix by weight. Written silently: Transform fires no signal. The server's
+-- pose reaches clients, as a server animation does in Roblox.
+local function pose(joint, value)
+	local old = joint.__props.Transform
+	Methods._rawSet(joint, "Transform", value, true)
+	if old ~= value then mutate(joint, "pose", "Transform", value) end
+end
 local function applyRig(ctx, rig)
 	if not rig then return end
 	ctx._animatedMotors = ctx._animatedMotors or {}
@@ -1148,11 +1154,11 @@ local function applyRig(ctx, rig)
 	for partName, entry in best do
 		local joint = joints[partName]
 		driven[joint] = true
-		Methods._rawSet(joint, "Transform", CF.identity:Lerp(entry.cf, math.min(1, entry.weight)), true)
+		pose(joint, CF.identity:Lerp(entry.cf, math.min(1, entry.weight)))
 	end
 	for joint in previous do
 		if not driven[joint] and not joint.__destroyed then
-			Methods._rawSet(joint, "Transform", CF.identity, true)
+			pose(joint, CF.identity)
 			ctx._animDirty = true
 		end
 	end

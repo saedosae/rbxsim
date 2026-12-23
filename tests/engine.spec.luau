@@ -1273,7 +1273,8 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		folder.Parent = ws
 		physics:_index(ws)
 		local extra
-		local link = ws.DescendantRemoving:Connect(function()
+		local link = ws.DescendantRemoving:Connect(function(gone)
+			if gone ~= folder then return end
 			extra = part(ctx, ws, "Extra", Vector3.new(0, 5, 0))
 			extra.Parent = folder
 			physics:_index(ws)
@@ -2088,6 +2089,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			local value, problem = sim:evalServer("error('boom')")
 			t.eq(value, nil)
 			t.contains(problem, "boom")
+			t.eq(select("#", sim:evalServer("error(nil)")), 2, "an error without a message is still reported")
 		end)
 	end)
 
@@ -2119,6 +2121,131 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client.physics._solveJoints = solve
 			t.near(client:eval("return workspace.B.Position.Y"), 26, 1e-3, "a local change outlasts later server updates")
 			t.near(client:eval("return workspace.B.Position.X - workspace.A.Position.X"), 0, 1e-3)
+		end)
+	end)
+
+	t.test("Coverage: a client's own joints do not disturb server animation, and its own rigs follow Part0", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:evalServer([[
+				local model = Instance.new("Model")
+				model.Name = "Npc"
+				for i, name in { "Root", "Arm", "Head" } do
+					local p = Instance.new("Part")
+					p.Name, p.Anchored, p.Position, p.Parent = name, i == 1, Vector3.new(50, 5, 0), model
+				end
+				for _, name in { "Arm", "Head" } do
+					local joint = Instance.new("Motor6D")
+					joint.Name, joint.Part0, joint.Part1, joint.Parent = name, model.Root, model[name], model.Root
+				end
+				model.PrimaryPart, model.Parent = model.Root, workspace
+				local clip = Instance.new("KeyframeSequence")
+				for _, time in { 0, 1 } do
+					local frame, root, arm = Instance.new("Keyframe"), Instance.new("Pose"), Instance.new("Pose")
+					frame.Time, root.Name, arm.Name, arm.CFrame = time, "Root", "Arm", CFrame.new(5, 0, 0)
+					arm.Parent, root.Parent, frame.Parent = root, frame, clip
+				end
+				local track = Instance.new("AnimationController", model):LoadAnimation(clip)
+				track.Looped = true
+				track:Play(0)
+				game:GetService("RunService").Heartbeat:Connect(function() model.Root.Position += Vector3.new(0, 0, 0.1) end)
+			]])
+			sim:advance(0.3, 30)
+			client:eval([[
+				workspace.Npc.Root.Head.C0 = CFrame.new(0, 3, 0)
+				local model = Instance.new("Model")
+				model.Name = "Pet"
+				for _, name in { "Tail", "Body" } do
+					local p = Instance.new("Part")
+					p.Name, p.CanCollide, p.Position, p.Parent = name, false, Vector3.new(0, 50, 0), model
+				end
+				local weld = Instance.new("Weld")
+				weld.Part0, weld.Part1, weld.C0, weld.Parent = model.Body, model.Tail, CFrame.new(0, 0, 2), model.Body
+				model.Parent = workspace
+			]])
+			sim:advance(0.3, 30)
+			t.near(client:eval("return workspace.Npc.Arm.Position.X"), 55, 1e-3, "the server's pose")
+			t.near(client:eval("return workspace.Npc.Head.Position.Y"), 8, 1e-3, "the client's C0")
+			client:eval("workspace.Pet.Body.CFrame = CFrame.new(70, 70, 0)")
+			sim:step()
+			t.vec(client:eval("return workspace.Pet.Body.Position"), 70, 70, 0)
+			t.vec(client:eval("return workspace.Pet.Tail.Position"), 70, 70, 2)
+			-- A listener that answers the server's write makes a local change.
+			client:eval([[
+				local joint = workspace.Npc.Root.Head
+				joint:GetPropertyChangedSignal("C0"):Connect(function() joint.C0 = CFrame.new(0, 9, 0) end)
+			]])
+			client.ctx.jointsChanged = nil
+			sim:evalServer("workspace.Npc.Root.Head.C0 = CFrame.new(0, 4, 0)")
+			sim:advance(0.1, 30)
+			t.near(client:eval("return workspace.Npc.Head.Position.Y"), 14, 1e-3)
+		end)
+	end)
+
+	t.test("Coverage: a Humanoid coming or going changes whether joints move anchored parts", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:evalServer([[
+				local model = Instance.new("Model")
+				model.Name = "Rig"
+				for i, name in { "Base", "Limb" } do
+					local p = Instance.new("Part")
+					p.Name, p.Anchored, p.Position, p.Parent = name, true, Vector3.new(50, 3 + i, 0), model
+				end
+				local joint = Instance.new("Motor6D")
+				joint.Part0, joint.Part1, joint.C0, joint.Parent = model.Base, model.Limb, CFrame.new(0, 2, 0), model.Base
+				model.Parent = workspace
+			]])
+			sim:step()
+			sim:evalServer("Instance.new('Humanoid').Parent = workspace.Rig workspace.Rig.Base.Position = Vector3.new(90, 5, 0)")
+			sim:step()
+			t.near(sim:evalServer("return workspace.Rig.Limb.Position.Y"), 7, 1e-3)
+			sim:evalServer("workspace.Rig.Humanoid:Destroy() workspace.Rig.Limb.Position = Vector3.new(90, 37, 0)")
+			sim:step()
+			t.near(sim:evalServer("return workspace.Rig.Limb.Position.Y"), 37, 1e-3)
+		end)
+	end)
+
+	t.test("Coverage: a prompt takes its key from an action, holds end one by one, and the server checks reach", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:advance(0.2, 30)
+			sim:evalServer([[
+				local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+				_G.log = {}
+				for name, hold in { Tap = 0, Long = 0.2 } do
+					local part = Instance.new("Part")
+					part.Name, part.Anchored, part.CanCollide, part.Size = name, true, false, Vector3.one
+					part.Position, part.Parent = root.Position + Vector3.new(if name == "Tap" then -2 else 2, 0, -5), workspace
+					local prompt = Instance.new("ProximityPrompt")
+					prompt.Exclusivity, prompt.HoldDuration = Enum.ProximityPromptExclusivity.AlwaysShow, hold
+					prompt.Parent = part
+					prompt.Triggered:Connect(function() table.insert(_G.log, name) prompt.Enabled = name ~= "Tap" end)
+				end
+			]])
+			client:eval([[
+				_G.dash, _G.keys = 0, {}
+				game:GetService("ContextActionService"):BindAction("Dash", function(_, state)
+					if state == Enum.UserInputState.Begin then _G.dash += 1 end
+				end, false, Enum.KeyCode.E)
+				game:GetService("UserInputService").InputBegan:Connect(function(_, processed) table.insert(_G.keys, processed) end)
+			]])
+			sim:step()
+			local function log() return sim:evalServer("local s = table.concat(_G.log, ',') table.clear(_G.log) return s") end
+			client:pressKey("E", 0.3)
+			sim:advance(0.4, 60)
+			t.eq(log(), "Tap,Long", "one prompt hiding leaves the other's hold alone")
+			t.eq(client:eval("return _G.dash"), 0, "the prompt took the key")
+			t.eq(client:eval("return _G.keys[1]"), true, "UserInputService hears it as processed")
+			client:keyDown("E")
+			sim:stepFrames(11, 60)
+			sim:evalServer("workspace.Long.Position += Vector3.new(100, 0, 0)")
+			sim:stepFrames(4, 60)
+			client:keyUp("E")
+			t.eq(log(), "", "moved away on the server just before the hold ended")
+			client:pressKey("E")
+			t.eq(client:eval("return _G.dash"), 1, "out of reach, the action has the key")
+			client:eval("workspace.CurrentCamera = nil")
+			sim:step()
 		end)
 	end)
 

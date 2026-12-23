@@ -1029,6 +1029,40 @@ local function visibleRect(rec)
 	return intersect(rect(rec.absPos.X, rec.absPos.Y, rec.absSize.X, rec.absSize.Y), rec.clipRect)
 end
 
+-- Where rotated ancestors put the centre of an element.
+local function turnedCenter(rec): (number, number)
+	local x, y = rec.absPos.X + rec.absSize.X / 2, rec.absPos.Y + rec.absSize.Y / 2
+	local node = rec.spin
+	while node do
+		local cos, sin = math.cos(math.rad(node.deg)), math.sin(math.rad(node.deg))
+		local dx, dy = x - node.x, y - node.y
+		x, y = node.x + dx * cos - dy * sin, node.y + dx * sin + dy * cos
+		node = node.up
+	end
+	return x, y
+end
+
+function GuiLayout:drawnCenter(rec: any)
+	return Vector2.new(turnedCenter(rec))
+end
+
+-- Is the point on the visible part of the element, as it is drawn?
+local function covers(rec, x: number, y: number): boolean
+	local clip = rec.clipRect
+	if x < clip.x or x >= clip.x + clip.w or y < clip.y or y >= clip.y + clip.h then
+		return false
+	end
+	if rec.spin or rec.absRot % 360 ~= 0 then
+		local cx, cy = turnedCenter(rec)
+		local cos, sin = math.cos(math.rad(rec.absRot)), math.sin(math.rad(rec.absRot))
+		local dx, dy = x - cx, y - cy
+		x = rec.absPos.X + rec.absSize.X / 2 + dx * cos + dy * sin
+		y = rec.absPos.Y + rec.absSize.Y / 2 - dx * sin + dy * cos
+	end
+	local p, s = rec.absPos, rec.absSize
+	return x >= p.X and x < p.X + s.X and y >= p.Y and y < p.Y + s.Y
+end
+
 -- True when scrolling a visible ScrollingFrame can bring the element into view.
 local function scrollReachable(rec): boolean
 	local scroll = rec.scroll
@@ -1060,8 +1094,7 @@ function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number,
 	for i = #res.order, 1, -1 do
 		local rec = res.order[i]
 		if rec.effectiveVisible and screenEnabled(res, rec) then
-			local r = visibleRect(rec)
-			if r.w > 0 and r.h > 0 and sx >= r.x and sx < r.x + r.w and sy >= r.y and sy < r.y + r.h then
+			if covers(rec, sx, sy) then
 				table.insert(out, rec.inst)
 			end
 		end
@@ -1074,8 +1107,7 @@ function GuiLayout:hitTest(playerGui: any, x: number, y: number, viewport: any?,
 	for i = #res.order, 1, -1 do
 		local rec = res.order[i]
 		if rec.effectiveVisible and screenEnabled(res, rec) and isInteractive(rec.inst) then
-			local r = visibleRect(rec)
-			if r.w > 0 and r.h > 0 and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h then
+			if covers(rec, x, y) then
 				return rec.inst
 			end
 		end
@@ -1196,14 +1228,7 @@ local function recordToDrawItem(rec: any): any
 	}
 	if rec.spin or rec.absRot % 360 ~= 0 then
 		-- `rect` stays the unrotated layout box; `center` is where rotation puts it.
-		local x, y = rec.absPos.X + w / 2, rec.absPos.Y + h / 2
-		local node = rec.spin
-		while node do
-			local cos, sin = math.cos(math.rad(node.deg)), math.sin(math.rad(node.deg))
-			local dx, dy = x - node.x, y - node.y
-			x, y = node.x + dx * cos - dy * sin, node.y + dx * sin + dy * cos
-			node = node.up
-		end
+		local x, y = turnedCenter(rec)
 		item.rotation, item.center = rec.absRot, { x, y }
 	end
 	if hasText(inst) then
