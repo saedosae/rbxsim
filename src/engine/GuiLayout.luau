@@ -180,7 +180,7 @@ for name in
 			.. "TextStrokeTransparency ImageColor3 ImageTransparency Image Color Transparency GroupColor3 Active "
 			.. "AutoButtonColor Selectable NextSelectionUp NextSelectionDown NextSelectionLeft NextSelectionRight "
 			.. "SelectionOrder SelectionBehaviorUp SelectionBehaviorDown SelectionBehaviorLeft SelectionBehaviorRight "
-			.. "SelectionGroup",
+			.. "SelectionGroup MaxVisibleGraphemes",
 		"%S+"
 	)
 do
@@ -702,6 +702,7 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			displayOrder = state.displayOrder,
 			sgIndex = state.sgIndex,
 			childScale = it.childScale,
+			spin = ctx.spin, -- rotated ancestors, nearest first: { x, y, deg, up }
 		}
 		it.rec = rec
 		result.records[obj] = rec
@@ -751,7 +752,13 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			contentSize = Vector2.new(math.max(0, contentSize.X - l - r), math.max(0, contentSize.Y - t - b))
 		end
 		local clip = ctx.clip
-		if isScroll or get(obj, "ClipsDescendants", false) == true then
+		local spin = ctx.spin
+		local turn = (get(obj, "Rotation", 0) or 0) % 360
+		if turn ~= 0 then
+			spin = { x = rec.absPos.X + w / 2, y = rec.absPos.Y + h / 2, deg = turn, up = spin }
+		end
+		-- Roblox ignores ClipsDescendants when the object or an ancestor is rotated.
+		if not spin and (isScroll or get(obj, "ClipsDescendants", false) == true) then
 			clip = intersect(clip, myRect)
 		end
 		self:_processContainer(obj, {
@@ -761,6 +768,7 @@ function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: 
 			visible = rec.effectiveVisible,
 			rot = rec.absRot,
 			clip = clip,
+			spin = spin,
 			scroll = scroll,
 			groupAlpha = rec.groupAlpha,
 		}, sg, result, state)
@@ -1186,6 +1194,24 @@ local function recordToDrawItem(rec: any): any
 		groupAlpha = rec.groupAlpha or 1,
 		gradient = gradientOf(inst),
 	}
+	if rec.spin or rec.absRot % 360 ~= 0 then
+		-- `rect` stays the unrotated layout box; `center` is where rotation puts it.
+		local x, y = rec.absPos.X + w / 2, rec.absPos.Y + h / 2
+		local node = rec.spin
+		while node do
+			local cos, sin = math.cos(math.rad(node.deg)), math.sin(math.rad(node.deg))
+			local dx, dy = x - node.x, y - node.y
+			x, y = node.x + dx * cos - dy * sin, node.y + dx * sin + dy * cos
+			node = node.up
+		end
+		item.rotation, item.center = rec.absRot, { x, y }
+	end
+	if hasText(inst) then
+		local graphemes = get(inst, "MaxVisibleGraphemes", -1)
+		if graphemes >= 0 then
+			item.maxGraphemes = graphemes
+		end
+	end
 	if isA(inst, "ImageLabel") or isA(inst, "ImageButton") then
 		local image = tostring(get(inst, "Image", ""))
 		if image ~= "" then
