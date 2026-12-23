@@ -2638,7 +2638,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				end
 			]])
 			sim:step()
-			t.eq(client:eval("return _G.seen"), "Workspace.Ref.Backup")
+			t.eq(client:eval("return _G.seen"), "Ref.Backup")
 			sim:evalServer("for _, gone in game:GetService('CollectionService'):GetTagged('Gone') do gone:Destroy() end")
 			sim:step()
 			for _, away in client.away do
@@ -2660,6 +2660,58 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:step()
 			t.eq(client:eval("return tostring(workspace:FindFirstChild('Trophy')) .. workspace.Tiles.Tile:GetAttribute('Cost')"), "nil5",
 				"a client that destroys what is coming back still gets later changes")
+			sim:evalServer([[
+				local rig = Instance.new("Folder", workspace)
+				rig.Name = "Rig"
+				Instance.new("Folder", rig).Name = "Old"
+				Instance.new("Folder", rig.Old).Name = "Slot"
+				Instance.new("Folder", workspace).Name = "Racks"
+				for _, name in { "Owner", "Target" } do
+					local ref = Instance.new("ObjectValue", rig)
+					ref.Name, ref.Value = name, workspace.Tiles
+				end
+				Instance.new("Folder", workspace).Name = "Guard"
+			]])
+			sim:step()
+			client:eval([[
+				workspace.Racks.ChildAdded:Connect(function(rack)
+					local names = {}
+					for _, item in rack:GetDescendants() do table.insert(names, item.Name) end
+					_G.rack = table.concat(names, " ") .. tostring(rack.Old.Slot.Rig.Target.Value == rack and workspace.Ref.Value == rack)
+				end)
+				game:GetService("CollectionService"):GetInstanceAddedSignal("Racked"):Connect(function(rig)
+					_G.racked = (_G.racked or "") .. rig.Parent.Name
+				end)
+				workspace.ChildAdded:Connect(function(item)
+					if item.Name == "Rig" then _G.owner = item.Owner.Value.Name .. tostring(item.Target.Value) end
+				end)
+			]])
+			sim:evalServer([[
+				local rig = workspace.Rig
+				rig.Parent = nil
+				rig.Owner.Value = workspace.Racks
+				rig.Target.Value = workspace.Guard
+				rig.Target.Value = nil
+				rig.Parent = workspace
+			]])
+			sim:step()
+			t.eq(client:eval("return _G.owner .. tostring(workspace.Rig.Target.Value)"), "Racksnilnil", "it returns with the references it has now")
+			sim:evalServer([[
+				workspace.Racks.ChildAdded:Connect(function(rack)
+					local rig = workspace.Rig
+					rig.Old.Parent = rack
+					workspace.Guard.Parent = game:GetService("ServerStorage")
+					rack.Spare:Destroy()
+					rig.Parent = rack.Old.Slot
+					rig:AddTag("Racked")
+					rig.Target.Value, workspace.Ref.Value = rack, rack
+				end)
+				local rack = Instance.new("Folder")
+				Instance.new("Folder", rack).Name = "Spare"
+				rack.Parent = workspace.Racks
+			]])
+			sim:step()
+			t.eq(client:eval("return _G.rack .. _G.racked"), "Old Slot Rig Owner TargettrueSlot", "what moves into a new object arrives with it, as changed there")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
