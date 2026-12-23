@@ -2182,6 +2182,32 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Coverage: a client indexes its map only when a script moves a jointed part", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			client:eval([[
+				local spark = Instance.new("Part")
+				spark.Name, spark.Anchored, spark.Parent = "Spark", true, workspace
+				workspace.ChildAdded:Connect(function(child)
+					if child.Name == "Lead" then child.CFrame = CFrame.new(100, 20, 0) end
+				end)
+			]])
+			sim:advance(0.1, 30)
+			client:eval("workspace.Spark.CFrame = CFrame.new(0, 90, 0)")
+			sim:step()
+			t.eq(rawget(client.workspace, "__physicsIndex"), nil, "an effect without joints needs no index")
+			sim:evalServer([[
+				local lead, tail = Instance.new("Part"), Instance.new("Part")
+				lead.Name, lead.Anchored, tail.Name, tail.Parent = "Lead", true, "Tail", lead
+				local weld = Instance.new("Weld")
+				weld.Part0, weld.Part1, weld.C0, weld.Parent = lead, tail, CFrame.new(0, 2, 0), lead
+				lead.Parent = workspace
+			]])
+			sim:step()
+			t.vec(client:eval("return workspace.Lead.Tail.Position"), 100, 22, 0)
+		end)
+	end)
+
 	t.test("Coverage: a Humanoid coming or going changes whether joints move anchored parts", function()
 		sandbox({ players = 1 }, function(sim)
 			sim:evalServer([[

@@ -120,7 +120,7 @@ local function newVM(world,role,id)
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
 		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={},
-		prompts=setmetatable({},{__mode="k"}),promptsShown={},promptHolds={}}
+		prompts=setmetatable({},{__mode="k"}),joints=setmetatable({},{__mode="k"}),moved={},promptsShown={},promptHolds={}}
 	vm.ctx,vm.physics=ctx,world.physics
 	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end
 	else ctx.promptInput=function(prompt,down) promptInput(vm,prompt,down) end end
@@ -165,7 +165,10 @@ local function newVM(world,role,id)
 		end
 		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
 		if role=="client" then
-			if kind=="create" and not ctx.receiving and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then ctx.jointsChanged=true end
+			if kind=="create" and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
+				ctx.joints[obj]=true
+				if not ctx.receiving then ctx.jointsChanged=true end
+			end
 			if kind=="prop" and obj.__className=="Camera" then
 				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
 				-- pins the camera until CameraType or CameraSubject is set.
@@ -181,12 +184,8 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
 				if placed[key] then
 					local index=rawget(ctx.workspace,"__physicsIndex")
-					if index and index.pendingCount==0 then
-						if index.jointed[obj] then ctx._animDirty=true end
-					elseif not ctx._animDirty and obj:IsA("BasePart") and obj:IsDescendantOf(ctx.workspace) then
-						-- The index does not know yet whether this part is jointed.
-						ctx._animDirty=true
-					end
+					if not index then ctx.moved[obj]=true
+					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
 				elseif (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
 					-- The server keeps sending its own pose for these parts, so solve from now on.
 					ctx.jointsChanged=true
@@ -927,6 +926,20 @@ local function sampleBetweenSteps(world)
 	samplePeaks(world)
 end
 
+-- Did a local script move a jointed part? Asked while a client has no index: building one for a big
+-- map takes a visible hitch, and most moved parts are effects without joints.
+local function movedJoint(ctx)
+	local moved=ctx.moved
+	if not next(moved) then return false end
+	ctx.moved={}
+	for joint in ctx.joints do
+		if joint.__destroyed then ctx.joints[joint]=nil continue end
+		local props=joint.__props
+		if moved[props.Part0] or moved[props.Part1] then return true end
+	end
+	return false
+end
+
 -- ProximityPrompt: which prompts a player sees, and holding their key or button.
 local PROMPT_SERVICE_EVENT={Triggered="PromptTriggered",TriggerEnded="PromptTriggerEnded"}
 local function firePrompt(client,prompt,event)
@@ -1129,7 +1142,7 @@ function World:step(dt)
 	-- always for joints this client made or changed. Replicated rigs at rest are already in place.
 	for _,client in self.clients do
 		local ctx=client.ctx
-		if ctx._animDirty or ctx.jointsChanged or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
+		if ctx._animDirty or ctx.jointsChanged or movedJoint(ctx) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
 			client.physics:_solveJoints(client.physics:_jointIndex(client.workspace))
 			ctx._animDirty=false
 		end
