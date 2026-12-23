@@ -934,8 +934,9 @@ local function firePrompt(client,prompt,event,arg)
 	client.game:GetService("ProximityPromptService")[name]:Fire(prompt,arg or client.player)
 end
 local function promptPosition(prompt)
-	local parent=prompt.Parent
-	if parent:IsA("BasePart") then return parent.Position end
+	local parent=rawget(prompt,"__parent")
+	if not parent then return nil end
+	if parent:IsA("BasePart") then return parent.__props.Position end
 	if parent:IsA("Attachment") then return parent.WorldPosition end
 	if parent:IsA("Model") then return parent:GetPivot().Position end
 	return nil
@@ -946,13 +947,15 @@ local function promptsInReach(client)
 	local char=client.player.Character
 	local root=char and char:FindFirstChild("HumanoidRootPart")
 	if not next(ctx.prompts) or not root or service.Enabled==false then return out end
-	local near={}
+	local near,here={},root.Position
 	for prompt in ctx.prompts do
 		if prompt.__destroyed then ctx.prompts[prompt]=nil continue end
-		if not prompt.Enabled or not prompt:IsDescendantOf(client.workspace) then continue end
-		local at=promptPosition(prompt)
-		local distance=at and (at-root.Position).Magnitude
-		if distance and distance<=prompt.MaxActivationDistance then
+		-- Every prompt in the game, every frame: read raw and leave the ancestor walk for last.
+		local props=prompt.__props
+		local at=props.Enabled and promptPosition(prompt)
+		if not at then continue end
+		local distance=(at-here).Magnitude
+		if distance<=props.MaxActivationDistance and prompt:IsDescendantOf(client.workspace) then
 			table.insert(near,{prompt=prompt,at=at,distance=distance})
 		end
 	end
