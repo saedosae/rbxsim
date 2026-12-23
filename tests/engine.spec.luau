@@ -2712,6 +2712,35 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.eq(client:eval("return _G.rack .. _G.racked"), "Old Slot Rig Owner TargettrueSlot", "what moves into a new object arrives with it, as changed there")
+			sim:evalServer([[
+				local function folder(parent, name)
+					local made = Instance.new("Folder")
+					made.Name, made.Parent = name, parent
+					return made
+				end
+				local rounds, bag, stand = folder(workspace, "Rounds"), folder(workspace, "Bag"), folder(workspace, "Stand")
+				folder(folder(bag, "Gem"), "Owner")
+				folder(stand, "Lamp")
+				rounds.ChildAdded:Connect(function(round)
+					local gem, lamp = bag.Gem, stand.Lamp
+					bag.Parent = round
+					gem:SetAttribute("Stored", true)
+					gem.Owner:SetAttribute("Name", "Bag")
+					gem.Parent = workspace
+					gem:SetAttribute("Stored", false)
+					gem.Owner:SetAttribute("Name", "Floor")
+					folder(lamp, "Bulb")
+					lamp.Parent = round
+					stand.Parent = game:GetService("ServerStorage")
+				end)
+			]])
+			sim:step()
+			sim:evalServer("local round = Instance.new('Folder') round.Name = 'Round' round.Parent = workspace.Rounds")
+			sim:step()
+			t.eq(client:eval([[
+				local gem, round = workspace.Gem, workspace.Rounds.Round
+				return table.concat({ tostring(gem:GetAttribute("Stored")), gem.Owner:GetAttribute("Name"), #round.Bag:GetChildren(), #round.Lamp:GetChildren() }, " ")
+			]]), "false Floor 0 1", "what leaves a moved object keeps its latest values, and what stays inside is not lost")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
