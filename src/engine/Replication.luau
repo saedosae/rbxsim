@@ -149,11 +149,6 @@ end
 
 function Replication:mutate(kind,obj,key,value)
 	if kind=="create" or type(value)=="function" or hiddenSource(key,obj) then return end
-	-- A listener may have written it again since, and that write is already queued: send what holds now.
-	if kind=="prop" then value=obj:_rawGet(key)
-	elseif kind=="attr" then value=obj:GetAttribute(key)
-	elseif kind=="tag" then value=obj:HasTag(key)
-	elseif kind=="parent" then key=obj.Parent end
 	for _,client in self.world.clients do
 		local entries
 		if kind=="parent" and visible(client,obj) then

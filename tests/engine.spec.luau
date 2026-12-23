@@ -2477,6 +2477,13 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(fires("game:GetService('ProximityPromptService').Enabled = false"), 0, "all prompts turned off")
 			sim:evalServer("game:GetService('ProximityPromptService').Enabled = true")
 			t.eq(fires([[
+				local player = game.Players:GetPlayers()[1]
+				local morph = Instance.new("Model")
+				morph.Parent = workspace
+				for _, child in player.Character:GetChildren() do child.Parent = morph end
+				player.Character = morph
+			]]), 0, "another character with the same root")
+			t.eq(fires([[
 				local char = game.Players:GetPlayers()[1].Character
 				local old = char.HumanoidRootPart
 				local new = Instance.new("Part")
@@ -2497,6 +2504,10 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				part.Name, part.Anchored, part.Parent = "Fixed", true, workspace
 				local ref = Instance.new("ObjectValue")
 				ref.Name, ref.Parent = "Ref", workspace
+				Instance.new("Humanoid", workspace.Second)
+				local crate = Instance.new("Folder", workspace)
+				crate.Name = "Crate"
+				Instance.new("IntValue", crate).Name = "Gem"
 			]])
 			sim:step()
 			sim:evalServer([[
@@ -2514,15 +2525,26 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				workspace.First.ChildAdded:Connect(function(child) child.Parent = workspace.Second end)
 				Instance.new("IntValue", workspace.First).Name = "New"
 				ref.Parent = workspace.First
+				local human, crate = workspace.Second.Humanoid, workspace.Crate
+				human:GetPropertyChangedSignal("MaxHealth"):Once(function() human.Health = human.MaxHealth end)
+				human.MaxHealth = 5000
+				crate.ChildRemoved:Once(function() crate:Destroy() end)
+				crate.Gem.Parent = workspace
 			]])
 			sim:step()
 			local read = [[
 				local part, second = workspace.Fixed, workspace.Second
 				return table.concat({ part.Position.Y, part.Orientation.Y, part:GetAttribute("Coins"), tostring(part:HasTag("Hot")),
-					tostring(second.Ref.Value), second.New.Parent.Name, #workspace.First:GetChildren() }, " ")
+					tostring(second.Ref.Value), second.New.Parent.Name, #workspace.First:GetChildren(), second.Humanoid.Health,
+					tostring(workspace:FindFirstChild("Gem")), tostring(workspace:FindFirstChild("Crate")) }, " ")
 			]]
-			t.eq(sim:evalServer(read), "5 0 5 false nil Second 0")
-			t.eq(sim:getClient(1):eval(read), "5 0 5 false nil Second 0")
+			t.eq(sim:evalServer(read), "5 0 5 false nil Second 0 5000 Gem nil")
+			t.eq(sim:getClient(1):eval(read), "5 0 5 false nil Second 0 5000 Gem nil")
+			-- Close to 90 degrees, a rotation read back from the part is no longer the one written.
+			sim:evalServer("workspace.Fixed.Orientation = Vector3.new(89.9999, 15, 45)")
+			sim:step()
+			local cf = "return table.concat({ workspace.Fixed.CFrame:GetComponents() }, ' ')"
+			t.eq(sim:getClient(1):eval(cf), sim:evalServer(cf))
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()

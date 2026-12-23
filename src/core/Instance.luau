@@ -59,6 +59,13 @@ local function mutate(self, kind, ...)
 	if callback then callback(kind, self, ...) end
 end
 
+-- Queues a server change for the clients. Called before the listeners of that change run, so what they
+-- change in turn arrives after it.
+local function replicate(self, ...)
+	local callback = self.__ctx.onReplicate
+	if callback then callback(self, ...) end
+end
+
 function Instance.new(className, context)
 	nextId += 1
 	local ctx = context or {}
@@ -317,6 +324,7 @@ local function setParent(self, parent, silent)
 	if gui then invalidate(self, "Parent") end
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
 	if silent then return end
+	replicate(self, "parent", parent)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
 		fire(parent.__signals, "ChildAdded", self)
@@ -348,6 +356,7 @@ function Methods:SetAttribute(key, value)
 	local old = self.__attributes[key]
 	if old == value then return end
 	self.__attributes[key] = value
+	replicate(self, "attr", key, value)
 	fire(self.__attrSignals, key)
 	fire(self.__signals, "AttributeChanged", key)
 	mutate(self, "attr", key, value, old)
@@ -370,6 +379,7 @@ end
 local function tagChange(self, tag, add)
 	if self:HasTag(tag) == add then return end
 	self.__tags[tag] = add or nil
+	replicate(self, "tag", tag, add)
 	local ctx = self.__ctx
 	ctx.tagged = ctx.tagged or {}
 	ctx.tagged[tag] = ctx.tagged[tag] or setmetatable({}, {__mode="k"})
@@ -400,6 +410,7 @@ function Methods:Destroy()
 	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
 		for _, sig in dict do sig:Destroy() end
 	end
+	replicate(self, "destroy")
 	mutate(self, "destroy")
 end
 
@@ -681,6 +692,7 @@ function Methods:_rawSet(key, value, silent)
 	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end
 	if isGui(self.__className) then invalidate(self, key) end
 	if not silent then
+		replicate(self, "prop", key, value, old)
 		changed(self, key, value, old)
 		for _, update in updates do changed(self, table.unpack(update)) end
 		mutate(self, "prop", key, value, old)
@@ -1115,7 +1127,9 @@ end
 local function pose(joint, value)
 	local old = joint.__props.Transform
 	Methods._rawSet(joint, "Transform", value, true)
-	if old ~= value then mutate(joint, "pose", "Transform", value) end
+	if old == value then return end
+	replicate(joint, "pose", "Transform", value)
+	mutate(joint, "pose", "Transform", value)
 end
 local function applyRig(ctx, rig)
 	if not rig then return end
@@ -1304,6 +1318,7 @@ function Methods:GetTeleportData() return self.__teleportData end
 function Methods:Emit(count)
 	local amount = count or 1
 	self.__emitted = (self.__emitted or 0) + amount
+	replicate(self, "emit", amount)
 	mutate(self, "emit", amount)
 	local engine = self.__ctx.particleEngine
 	if engine and engine.emit then engine:emit(self, count or 16) end

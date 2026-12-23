@@ -154,6 +154,15 @@ local function newVM(world,role,id)
 		end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
 	vm.tweens._scheduler,vm.tweens._deferred=ctx.scheduler,ctx.signalBehavior=="Deferred"
+	local function walked(obj,key,value,old)
+		return (key=="Position" or key=="CFrame") and obj.__props.Name=="HumanoidRootPart" and (key=="Position" or value.Position~=old.Position)
+	end
+	if role=="server" then
+		ctx.onReplicate=function(obj,kind,key,value,old)
+			if kind=="prop" and walked(obj,key,value,old) then rawset(obj,"__moves",(rawget(obj,"__moves") or 0)+1) end
+			if #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
+		end
+	end
 	ctx.onMutate=function(kind,obj,key,value,old)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
@@ -162,8 +171,6 @@ local function newVM(world,role,id)
 			ctx.effects[obj]=true
 		end
 		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
-		local walked=kind=="prop" and (key=="Position" or key=="CFrame") and obj.__props.Name=="HumanoidRootPart" and (key=="Position" or value.Position~=old.Position)
-		if walked and role=="server" then rawset(obj,"__moves",(rawget(obj,"__moves") or 0)+1) end
 		if role=="client" then
 			if kind=="create" and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
 				ctx.joints[obj]=true
@@ -184,7 +191,7 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
 				if placed[key] then
 					-- A local move holds until a server move this client had not seen yet: see promptUsable.
-					if walked then rawset(obj,"__movedAfter",rawget(obj,"__moves") or 0) end
+					if walked(obj,key,value,old) then rawset(obj,"__movedAfter",rawget(obj,"__moves") or 0) end
 					local index=rawget(ctx.workspace,"__physicsIndex")
 					if not index then ctx.moved[obj]=true
 					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
@@ -197,7 +204,6 @@ local function newVM(world,role,id)
 		if world.measuring and obj.__className=="Highlight" and (kind=="parent" or key=="Enabled") then
 			samplePeaks(world)
 		end
-		if role=="server" and #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
 		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and not arriving(ctx,obj,key,value) then
 			local ok,err=pcall(Services.asset,ctx,obj.ClassName.."."..key,value)
 			if not ok then
@@ -1028,8 +1034,8 @@ local function promptUsable(client,prompt)
 	if not at then return false end
 	if original then
 		local serverRoot=promptUser(client.world.server,client.serverPlayer)
-		-- Another root: the server respawned the player or replaced the part.
-		if not serverRoot or serverRoot~=client.clientToServer[root] then return false end
+		-- Another root or character: the server respawned the player, or replaced either.
+		if not serverRoot or serverRoot~=client.clientToServer[root] or client.serverPlayer.Character~=client.clientToServer[client.player.Character] then return false end
 		local there=if rawget(root,"__movedAfter")==(rawget(serverRoot,"__moves") or 0) then here else serverRoot.Position
 		if not promptInReach(client.world.server,original,there) then return false end
 	end
