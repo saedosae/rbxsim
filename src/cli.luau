@@ -960,6 +960,7 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 	opts = opts or {}
 	local jsonPath = opts.snapshot
 	local ok, r = pcall(function()
+		ensureParent(outPng)
 		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
 		return render(jsonPath, {
 			png = outPng,
@@ -2067,7 +2068,7 @@ function commands.gate(parsed): number
 	local resSpec = parsed.opts.resolutions or (if parsed.opts["device-matrix"] then "800x450" else "1280x720,800x450,667x375")
 	local maxInstances = tonumber(parsed.opts["max-frame-instances"] or "500")
 	assert(maxInstances and maxInstances >= 0 and maxInstances % 1 == 0, "--max-frame-instances requires a non-negative integer")
-	local maxDesc = toNumber(parsed.opts["max-frame-descendants"], 0)
+	local maxDesc = toNumber(parsed.opts["max-frame-descendants"], 20)
 	local maxAvgStep = toNumber(parsed.opts["max-avg-step-ms"], 50)
 	local mobileTouch = parsed.opts["mobile-touch"] == true
 	local analyzeMax = math.max(0, math.floor(toNumber(parsed.opts["analyze-max"], 25)))

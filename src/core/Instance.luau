@@ -20,7 +20,7 @@ local events = {
 	ClickDetector="MouseClick RightMouseClick MouseHoverEnter MouseHoverLeave",
 	ProximityPrompt="Triggered TriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 	Player="CharacterAdded CharacterRemoving Chatted Idled",
-	Explosion="Hit", ProximityPromptService="PromptTriggered",
+	Explosion="Hit", ProximityPromptService="PromptTriggered PromptTriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 }
 local eventCache = {}
 local function hasEvent(class, key)
@@ -666,6 +666,7 @@ function Methods:_rawSet(key, value, silent)
 	elseif kind == "Script" and (key == "Enabled" or key == "Disabled") then
 		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
+		-- SimWorld takes the camera back for the player when a script hands it over.
 		rawset(self, "__userCFrame", true)
 	end
 	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end
@@ -1296,6 +1297,15 @@ function Methods:Clear()
 	self.__emitted = 0
 	local engine = self.__ctx.particleEngine
 	if engine and engine.clear then engine:clear(self) end
+end
+-- ProximityPrompt: a script's own button stands in for the key.
+function Methods:InputHoldBegin()
+	local input = self.__ctx.promptInput
+	if input then input(self, true) end
+end
+function Methods:InputHoldEnd()
+	local input = self.__ctx.promptInput
+	if input then input(self, false) end
 end
 function Methods:GetGuiObjectsAtPosition(x, y)
 	local layout = self.__ctx.layoutProvider

@@ -1374,7 +1374,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			local ctx, ws = makeEnv()
 			local _, emitter = emitterRig(ctx, ws)
 			local engine = ParticleEngine.new({ seed = 7, maxActiveParticles = 100 })
-			for _ = 1, 100 do
+			for _ = 1, 60 do
 				engine:step(ws, 1 / 60)
 			end
 			t.eq(engine:getStats().activeParticles, 30, "Rate 30 over one second")
@@ -1878,6 +1878,129 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client:triggerPrompt("Talk")
 			t.eq({ sim.server.globals.hit, client.globals.hit }, { { "Talk", client.name or client.Name }, { "Talk", client.name or client.Name } })
 			t.eq(sim:getSimGaps(), {})
+		end)
+	end)
+
+	t.test("Coverage: prompts answer their key in reach, honour HoldDuration, and work when a client made them", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:advance(0.2, 30)
+			sim:evalServer([[
+				local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+				_G.log = {}
+				for name, at in { Tap = Vector3.new(3, 0, -4), Hold = Vector3.new(-3, 0, -4), Hidden = Vector3.new(0, 0, -8) } do
+					local part = Instance.new("Part")
+					part.Name, part.Anchored, part.Size, part.Position = name, true, Vector3.one, root.Position + at
+					part.Parent = workspace
+					local prompt = Instance.new("ProximityPrompt")
+					prompt.Name, prompt.Parent = name .. "Prompt", part
+					for _, event in { "Triggered", "TriggerEnded" } do
+						prompt[event]:Connect(function() table.insert(_G.log, name .. event) end)
+					end
+				end
+				workspace.Hold.HoldPrompt.HoldDuration, workspace.Hold.HoldPrompt.KeyboardKeyCode = 0.5, Enum.KeyCode.F
+				workspace.Hidden.HiddenPrompt.KeyboardKeyCode = Enum.KeyCode.G
+				local wall = Instance.new("Part")
+				wall.Anchored, wall.Size, wall.Position, wall.Parent = true, Vector3.new(40, 40, 1), root.Position + Vector3.new(0, 0, -6), workspace
+			]])
+			client:eval([[
+				_G.shown = {}
+				local service = game:GetService("ProximityPromptService")
+				service.PromptShown:Connect(function(p) table.insert(_G.shown, "+" .. p.Name) end)
+				service.PromptHidden:Connect(function(p) table.insert(_G.shown, "-" .. p.Name) end)
+			]])
+			sim:advance(0.1, 30)
+			local function log() return sim:evalServer("local out = table.concat(_G.log, ' ') table.clear(_G.log) return out") end
+			client:pressKey("E")
+			t.eq(log(), "TapTriggered TapTriggerEnded")
+			client:pressKey("F")
+			sim:advance(0.6, 30)
+			t.eq(log(), "", "let go before HoldDuration")
+			client:pressKey("F", 0.6)
+			sim:advance(1, 30)
+			t.eq(log(), "HoldTriggered HoldTriggerEnded")
+			client:pressKey("G")
+			t.eq(log(), "", "a wall blocks the line of sight")
+			sim:evalServer("workspace.Tap.Position += Vector3.new(50, 0, 0)")
+			sim:advance(0.1, 30)
+			client:pressKey("E")
+			t.eq(log(), "", "out of MaxActivationDistance")
+			t.eq(table.concat(client.globals.shown, " "):gsub("+HoldPrompt ", ""), "+TapPrompt -TapPrompt")
+			client:eval([[
+				local mine = Instance.new("ProximityPrompt")
+				mine.Name, mine.Parent = "Mine", workspace.Hold
+				mine.Triggered:Connect(function(who) _G.mine = who.Name end)
+			]])
+			client:triggerPrompt("Mine")
+			t.eq(client.globals.mine, client.name or client.Name)
+			t.eq(sim:getSimGaps(), {})
+		end)
+	end)
+
+	t.test("Coverage: the default camera takes over again after a cutscene and keeps to the zoom limits", function()
+		withProject({
+			["default.project.json"] = ROJO_PROJECT,
+			["src/shared/Empty.luau"] = "return nil",
+			["src/client/Cut.client.luau"] = [[
+				local camera = workspace.CurrentCamera
+				camera.CameraType = Enum.CameraType.Scriptable
+				camera.CFrame = CFrame.new(100, 50, 0) * CFrame.Angles(0, 1, 0)
+				task.wait(1)
+				camera.CameraType = Enum.CameraType.Custom
+				task.wait(1)
+				camera.CFrame = CFrame.new(500, 0, 0)
+			]],
+		}, function(path)
+			local sim = SimWorld.boot(path, { players = 1 })
+			local client = sim:getClient(1)
+			local function away() return client:eval("return (workspace.CurrentCamera.CFrame.Position - game.Players.LocalPlayer.Character.HumanoidRootPart.Position).Magnitude") end
+			sim:advance(0.5, 30)
+			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 100, 1e-3)
+			sim:advance(1, 30)
+			t.near(away(), 14.56, 0.01)
+			t.near(client:eval("return workspace.CurrentCamera.CFrame.LookVector.X"), -math.sin(1), 1e-3, "looks where the cutscene looked")
+			sim:advance(1, 30)
+			t.near(away(), 14.56, 0.01, "a script's CFrame under Custom lasts one frame")
+			client:eval("game.Players.LocalPlayer.CameraMaxZoomDistance = 6")
+			sim:step()
+			t.near(away(), 6, 0.01)
+			client:eval("workspace.CurrentCamera.CFrame = CFrame.new(1, 2, 3)")
+			sim:advance(0.2, 30)
+			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 1, 1e-3, "a scenario's camera holds")
+			sim:destroy()
+		end)
+	end)
+
+	t.test("Coverage: joints made or changed on a client move their parts; eval passes arguments and returns its error", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:evalServer([[
+				local a = Instance.new("Part")
+				a.Name, a.Anchored, a.Position, a.Parent = "A", true, Vector3.new(0, 20, 0), workspace
+				local b = Instance.new("Part")
+				b.Name, b.Parent = "B", workspace
+				local joint = Instance.new("Motor6D")
+				joint.Part0, joint.Part1, joint.C0, joint.Parent = a, b, CFrame.new(0, 3, 0), a
+			]])
+			sim:advance(0.1, 30)
+			client:eval("workspace.A.Motor6D.C0 = CFrame.new(0, 6, 0)")
+			sim:step()
+			t.near(client:eval("return workspace.B.Position.Y"), 26, 1e-3, "a local C0 change")
+			client:eval([[
+				local hat = Instance.new("Part")
+				hat.Name, hat.Parent = "Hat", workspace
+				local joint = Instance.new("Motor6D")
+				joint.Part0, joint.Part1, joint.C0, joint.Parent = workspace.A, hat, CFrame.new(0, -2, 0), hat
+			]])
+			sim:step()
+			t.near(client:eval("return workspace.Hat.Position.Y"), 18, 1e-3, "a client-made joint")
+			sim:evalServer("workspace.A.Position = Vector3.new(0, 40, 0)")
+			sim:advance(0.1, 30)
+			t.near(client:eval("return workspace.Hat.Position.Y"), 38, 1e-3, "follows a replicated part")
+			t.eq(client:eval("local a, b = ... return a + b", 2, 3), 5)
+			local value, problem = sim:evalServer("error('boom')")
+			t.eq(value, nil)
+			t.contains(problem, "boom")
 		end)
 	end)
 

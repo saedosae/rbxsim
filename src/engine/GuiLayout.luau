@@ -1448,6 +1448,12 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 		end
 		return false
 	end
+	-- Many labels share the name TextLabel; the words tell them apart.
+	local function quoted(inst: any): string
+		local text = string.gsub(tostring(get(inst, "Text", "")), "%s+", " ")
+		local cut = utf8.offset(text, 25)
+		return '"' .. (if cut and cut <= #text then string.sub(text, 1, cut - 1) .. "..." else text) .. '"'
+	end
 	for _, list in textScreens do
 		for i = 1, #list do
 			for j = i + 1, #list do
@@ -1470,7 +1476,7 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 						"warning",
 						"overlapping_text",
 						b,
-						string.format("text overlaps %s by %.0f%%", tostring(get(a.inst, "Name", "?")), share * 100)
+						string.format("text %s overlaps %s %s by %.0f%%", quoted(b.inst), tostring(get(a.inst, "Name", "?")), quoted(a.inst), share * 100)
 					)
 				end
 			end

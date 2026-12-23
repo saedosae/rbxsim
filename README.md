@@ -116,7 +116,7 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 | Flag | Effect |
 |---|---|
 | `--strict` | Shorthand for `--strict-ui --strict-waits` |
-| `--strict-perf` | Fails on `--max-avg-step-ms` / `--max-frame-descendants` breaches (`PERF WARN` prints either way) |
+| `--strict-perf` | Fails on `--max-avg-step-ms` / `--max-frame-descendants` (default 20 calls in one frame) breaches (`PERF WARN` prints either way) |
 | `--fuzz-remotes [--fuzz-steps N] [--seed N]` | Exploit-fuzz remotes after boot; `--allow-remote` / `--deny-remote` / `--remote-types` narrow the set |
 | `--diff-overlay` | Diff this boot against the unpatched baseline (needs `--overlay`) |
 | `--probe-module PATH` | Require one module in a fresh VM (`{ ok, error, elapsedMs }`); exits alone, or runs as an additive pre-check when combined with other gate flags |

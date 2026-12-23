@@ -95,6 +95,10 @@ local function sampleParticlePeak(world)
 		w.peakParticles=math.max(w.peakParticles,total)
 	end
 end
+local promptInput
+-- What moves a rig's other parts when a local script writes it.
+local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=true}
+local placed={CFrame=true,Position=true,Orientation=true,Rotation=true}
 local effectClass={ParticleEmitter=true,Smoke=true,Fire=true,Sparkles=true,Trail=true,Explosion=true}
 local function newVM(world,role,id)
 	local vm=setmetatable({world=world,id=id,role=role,inputMode="desktop",globals={},shared={},cache={},loading={},started={},
@@ -108,9 +112,11 @@ local function newVM(world,role,id)
 		particleEngine=vm.particles,hasEffects=false,effects=setmetatable({},{__mode="k"}),signalBehavior=world.opts.signalBehavior or "Immediate",
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
-		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={}}
+		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={},
+		prompts={},promptsShown={},promptHolds={}}
 	vm.ctx,vm.physics=ctx,world.physics
-	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end end
+	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end
+	else ctx.promptInput=function(prompt,down) promptInput(vm,prompt,down) end end
 	vm.guiLayout=vm.layout
 	vm.random=D.Random.new(world.opts.seed or 1)
 	vm.math=table.clone(math)
@@ -149,6 +155,20 @@ local function newVM(world,role,id)
 		if kind=="create" and effectClass[obj.__className] then
 			ctx.hasEffects=true
 			ctx.effects[obj]=true
+		end
+		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
+		if role=="client" then
+			if kind=="prop" and obj.__className=="Camera" then
+				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
+				-- stays until the camera is handed back.
+				local by=world.scheduler.contexts[coroutine.running()]
+				if key=="CameraType" or key=="CameraSubject" or (key=="CFrame" and type(by)=="table" and by.script) then
+					rawset(obj,"__userCFrame",false)
+				end
+			elseif kind=="prop" and not ctx.receiving then
+				local index=placed[key] and rawget(ctx.workspace,"__physicsIndex")
+				if jointInputs[key] or (index and index.jointed[obj]) then ctx._animDirty=true end
+			end
 		end
 		if world.measuring and obj.__className=="Highlight" and (kind=="parent" or key=="Enabled") then
 			samplePeaks(world)
@@ -402,15 +422,18 @@ local function startWhenParented(vm)
 	end
 end
 
-local function evaluate(vm,code)
+-- Returns what the code returns, or nil and the message when it fails before it yields.
+local function evaluate(vm,code,...)
 	local fn,err=environment(vm.world,vm,nil).loadstring(code,"eval-"..vm.id)
-	if not fn then record(vm.world,vm,nil,"error",err,err) return nil,err end
+	if not fn then record(vm.world,vm,nil,"error",err,err) return nil,(tostring(err):gsub("%s*%[Stack Begin%].*","")) end
 	local results
-	vm.scheduler:spawn(vm.scheduler:_thread(function() results=table.pack(fn()) end,{vm=vm}))
+	local thread=vm.scheduler:spawn(vm.scheduler:_thread(function(...) results=table.pack(fn(...)) end,{vm=vm}),...)
 	if results then return table.unpack(results,1,results.n) end
+	local last=vm.world.errors[#vm.world.errors]
+	if coroutine.status(thread)=="dead" and last then return nil,last.message end
 end
-function Client:eval(code) return evaluate(self,code) end
-function World:evalServer(code) return evaluate(self.server,code) end
+function Client:eval(code,...) return evaluate(self,code,...) end
+function World:evalServer(code,...) return evaluate(self.server,code,...) end
 
 local function startLocal(client)
 	if client.removed or client.world.opts.autoStartScripts==false then return end
@@ -551,6 +574,7 @@ local function subjectPosition(obj)
 		return obj:GetPivot().Position
 	end
 end
+local CAMERA_ZOOM=V.new(0,4,14).Magnitude
 local function updateDefaultCamera(client)
 	local cam=client.workspace and client.workspace.CurrentCamera
 	if not cam or rawget(cam,"__userCFrame")==true then return end
@@ -567,9 +591,20 @@ local function updateDefaultCamera(client)
 		local root=char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChild("Head")
 		if root and root:IsA("BasePart") then pos=root.Position end
 	end
-	if pos then
-		cam:_rawSet("CFrame",D.CFrame.lookAt(pos+V.new(0,4,14),pos),true)
+	if not pos then return end
+	-- Follow from the direction the camera already has, so a cutscene hands over where it looked.
+	local cf,state=cam:_rawGet("CFrame"),client.cameraState
+	if not state or not rawequal(state.cf,cf) then
+		local pitch,yaw=cf:ToOrientation()
+		pitch=math.clamp(pitch,-math.rad(80),math.rad(80))
+		state={look=D.CFrame.fromOrientation(pitch,yaw,0).LookVector}
+		client.cameraState=state
 	end
+	local player=client.player
+	local zoom=if player.CameraMode==E.CameraMode.LockFirstPerson then 0.5
+		else math.max(player.CameraMinZoomDistance,math.min(CAMERA_ZOOM,player.CameraMaxZoomDistance))
+	cam:_rawSet("CFrame",D.CFrame.lookAt(pos-state.look*zoom,pos),true)
+	state.cf=cam:_rawGet("CFrame")
 end
 
 function World:addPlayer(name,userId)
@@ -580,6 +615,10 @@ function World:addPlayer(name,userId)
 	local player=Instance.new("Player",self.server.ctx)
 	player.Name,player.DisplayName,player.UserId=name,name,userId or self.nextId
 	for _,class in {"PlayerGui","PlayerScripts","Backpack"} do Instance.new(class,self.server.ctx).Parent=player end
+	for _,key in {"CameraMode","CameraMinZoomDistance","CameraMaxZoomDistance"} do
+		local value=s.StarterPlayer:_rawGet(key)
+		if value~=nil then player[key]=value end
+	end
 	cloneChildren(s.StarterPlayer.StarterPlayerScripts,player.PlayerScripts)
 	if not player.PlayerScripts:FindFirstChild("PlayerModule") then
 		local module=Instance.new("ModuleScript",self.server.ctx)
@@ -866,6 +905,129 @@ local function sampleBetweenSteps(world)
 	samplePeaks(world)
 end
 
+local function ownsJoints(client)
+	local joints=client.physics:_index(client.workspace).joints
+	if client.jointsSeen~=joints then
+		client.jointsSeen,client.jointsOwned=joints,false
+		for _,joint in joints do
+			if not client.clientToServer[joint.inst] then client.jointsOwned=true break end
+		end
+	end
+	return client.jointsOwned
+end
+
+-- ProximityPrompt: which prompts a player sees, and holding their key or button.
+local PROMPT_SERVICE_EVENT={Triggered="PromptTriggered",TriggerEnded="PromptTriggerEnded"}
+local function firePrompt(client,prompt,event,arg)
+	local server=client.clientToServer[prompt]
+	local name=PROMPT_SERVICE_EVENT[event] or event
+	-- Shown and Hidden are local to the player who sees the prompt.
+	if server and not arg then
+		server[event]:Fire(client.serverPlayer)
+		client.world.server.game:GetService("ProximityPromptService")[name]:Fire(server,client.serverPlayer)
+	end
+	if prompt.__destroyed then return end
+	prompt[event]:Fire(arg or client.player)
+	client.game:GetService("ProximityPromptService")[name]:Fire(prompt,arg or client.player)
+end
+local function promptPosition(prompt)
+	local parent=prompt.Parent
+	if parent:IsA("BasePart") then return parent.Position end
+	if parent:IsA("Attachment") then return parent.WorldPosition end
+	if parent:IsA("Model") then return parent:GetPivot().Position end
+	return nil
+end
+local function promptsInReach(client)
+	local ctx,out=client.ctx,{}
+	local service=client.game:GetService("ProximityPromptService")
+	local char=client.player.Character
+	local root=char and char:FindFirstChild("HumanoidRootPart")
+	if not next(ctx.prompts) or not root or service.Enabled==false then return out end
+	local near={}
+	for prompt in ctx.prompts do
+		if prompt.__destroyed then ctx.prompts[prompt]=nil continue end
+		if not prompt.Enabled or not prompt:IsDescendantOf(client.workspace) then continue end
+		local at=promptPosition(prompt)
+		local distance=at and (at-root.Position).Magnitude
+		if distance and distance<=prompt.MaxActivationDistance then
+			table.insert(near,{prompt=prompt,at=at,distance=distance})
+		end
+	end
+	table.sort(near,function(a,b)
+		if a.distance==b.distance then return a.prompt.__simId<b.prompt.__simId end
+		return a.distance<b.distance
+	end)
+	local params=D.RaycastParams.new()
+	-- Roblox looks from the camera. Nobody turns the simulated one, so a clear view from the character counts too.
+	local function clear(from,entry) return client.physics:raycast(client.workspace,from,entry.at-from,params)==nil end
+	local usedKeys,global={},false
+	for _,entry in near do
+		local prompt=entry.prompt
+		if #out>=service.MaxPromptsVisible then break end
+		local how,key=prompt.Exclusivity,tostring(prompt.KeyboardKeyCode)
+		if how~=E.ProximityPromptExclusivity.AlwaysShow
+			and (global or usedKeys[key] or (how==E.ProximityPromptExclusivity.OneGlobally and #out>0)) then continue end
+		if prompt.RequiresLineOfSight then
+			local parent=prompt.Parent
+			params.FilterDescendantsInstances={char,if parent:IsA("Attachment") then parent.Parent else parent}
+			if not clear(root.Position+V.new(0,1.5,0),entry) and not clear(client.workspace.CurrentCamera.CFrame.Position,entry) then continue end
+		end
+		if how~=E.ProximityPromptExclusivity.AlwaysShow then
+			usedKeys[key]=true
+			global=how==E.ProximityPromptExclusivity.OneGlobally
+		end
+		table.insert(out,prompt)
+	end
+	return out
+end
+local function releasePrompt(client,index)
+	local held=client.ctx.promptHolds[index]
+	if not held then return end
+	client.ctx.promptHolds[index]=nil
+	if held.prompt.HoldDuration>0 then firePrompt(client,held.prompt,"PromptButtonHoldEnded") end
+	if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
+end
+local function holdPrompt(client,index,prompt)
+	releasePrompt(client,index)
+	local held={prompt=prompt,triggered=false}
+	client.ctx.promptHolds[index]=held
+	local function trigger()
+		if client.removed or client.ctx.promptHolds[index]~=held or prompt.__destroyed then return end
+		held.triggered=true
+		firePrompt(client,prompt,"Triggered")
+	end
+	if prompt.HoldDuration<=0 then return trigger() end
+	firePrompt(client,prompt,"PromptButtonHoldBegan")
+	client.world.scheduler:delay(prompt.HoldDuration,trigger)
+end
+function promptInput(client,prompt,down)
+	if down then holdPrompt(client,prompt,prompt) else releasePrompt(client,prompt) end
+end
+local function stepPrompts(client)
+	local ctx=client.ctx
+	if not next(ctx.prompts) and #ctx.promptsShown==0 then return end
+	local before,now=ctx.promptsShown,promptsInReach(client)
+	ctx.promptsShown=now
+	local mode=ctx.inputMode
+	local input=E.ProximityPromptInputType[if mode=="gamepad" then "Gamepad" elseif mode=="touch" then "Touch" else "Keyboard"]
+	for _,prompt in before do
+		if table.find(now,prompt) then continue end
+		for index,held in ctx.promptHolds do if held.prompt==prompt then releasePrompt(client,index) end end
+		firePrompt(client,prompt,"PromptHidden",input)
+	end
+	for _,prompt in now do
+		if not table.find(before,prompt) then firePrompt(client,prompt,"PromptShown",input) end
+	end
+end
+-- A press reaches the prompts in reach right now, so a scenario may move the character and press at once.
+local function promptKey(client,index,property,key,down)
+	if not down then return releasePrompt(client,index) end
+	if client.ctx.focus then return end
+	for _,prompt in promptsInReach(client) do
+		if prompt[property]==key then return holdPrompt(client,index,prompt) end
+	end
+end
+
 function World:step(dt)
 	assert(not self.destroyed,"Simulation destroyed")
 	dt=dt or 1/60
@@ -909,14 +1071,16 @@ function World:step(dt)
 	self.server.tweens:step(dt)
 	finish("schedulerMs")
 	self.replication:flush()
-	-- Apply local Motor6D transforms after server CFrames arrive, without applying gravity twice.
+	-- Solve joints after server CFrames arrive: while something animates, after a local change, and
+	-- always for joints only this client has. Replicated rigs at rest are already in place.
 	for _,client in self.clients do
 		local ctx=client.ctx
-		if ctx._animDirty or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
+		if ctx._animDirty or ownsJoints(client) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
 			client.physics:_solveJoints(client.physics:_index(client.workspace))
 			ctx._animDirty=false
 		end
 	end
+	for _,client in self.clients do stepPrompts(client) end
 	local now=self.scheduler.now
 	self.server.particles:step(self.server.workspace,dt,now)
 	for _,client in self.clients do client.particles:step(client.workspace,dt,now) end
@@ -1057,6 +1221,10 @@ local function dispatch(client,kind,key,state,processed,opts)
 		end
 	end
 	input[event]:Fire(obj,processed or false)
+	if state~=E.UserInputState.Change and next(ctx.prompts) then
+		if kind==E.UserInputType.Keyboard then promptKey(client,index,"KeyboardKeyCode",key,state==E.UserInputState.Begin)
+		elseif isGamepadType(kind) then promptKey(client,index,"GamepadKeyCode",key,state==E.UserInputState.Begin) end
+	end
 	return obj
 end
 local KEY_ALIASES={
@@ -1658,13 +1826,8 @@ function Client:clickText(text)
 end
 function Client:triggerPrompt(key)
 	local prompt=lookup(self.workspace,key,"ProximityPrompt")
-	local server=self.clientToServer[prompt] or self.serverToClient[prompt] and prompt
-	assert(server,"Prompt is not replicated")
-	server.Triggered:Fire(self.serverPlayer)
-	self.world.server.game:GetService("ProximityPromptService").PromptTriggered:Fire(server,self.serverPlayer)
-	local prompt=self.serverToClient[server]
-	prompt.Triggered:Fire(self.player)
-	self.game:GetService("ProximityPromptService").PromptTriggered:Fire(prompt,self.player)
+	-- Fires whatever the distance. A prompt this client made fires only here.
+	firePrompt(self,self.serverToClient[prompt] or prompt,"Triggered")
 end
 function Client:fireRemote(key,...)
 	return lookup(self.game,key,"BaseRemoteEvent"):FireServer(...)
