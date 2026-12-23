@@ -333,6 +333,8 @@ function Replication:mutate(kind,obj,key,value)
 				self:_shift(client,obj,key)
 				continue
 			end
+			-- A new copy takes everything below along; what is on its way there goes first.
+			if replica then for _,node in obj:_rawDescendants() do self:_sendFirst(client,node) end end
 			entries=snapshot(client,obj)
 			placing=placing or {}
 			placing[client]=entries

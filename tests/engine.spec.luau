@@ -2872,6 +2872,19 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.ok(client:eval("return workspace.Field.Squad:GetAttribute('Mine') and workspace.Field.Squad.Guard.Sword"), "a new copy is sent once, however often the server moves the object")
+			client:eval("workspace.Field.Squad:Destroy()")
+			sim:evalServer([[
+				local squad = workspace.Field.Squad
+				squad.ChildAdded:Once(function(gem)
+					squad.Parent = workspace.Camps
+					gem:SetAttribute("Worth", 5)
+				end)
+				local gem = Instance.new("Folder")
+				gem.Name = "Gem"
+				gem.Parent = squad
+			]])
+			sim:step()
+			t.eq(client:eval("return workspace.Camps.Squad.Gem:GetAttribute('Worth')"), 5, "a new copy of the holder does not cost a new item its later changes")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
