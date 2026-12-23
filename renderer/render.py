@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -46,6 +47,34 @@ _RICH_TAG_RE = re.compile(r"<[^>]+>")
 
 def strip_richtext(text):
     return html.unescape(_RICH_TAG_RE.sub("", text))
+
+
+def graphemes(text):
+    """User-perceived characters: combining marks, emoji modifiers/ZWJ sequences and flags stay whole."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        flag = 0x1F1E6 <= code <= 0x1F1FF
+        if out and (unicodedata.category(ch) in ("Mn", "Mc", "Me")
+                    or code == 0x200D or out[-1][-1] == "\u200d"
+                    or 0x1F3FB <= code <= 0x1F3FF or 0xE0020 <= code <= 0xE007F
+                    or (ch == "\n" and out[-1] == "\r")
+                    or (flag and len(out[-1]) == 1 and 0x1F1E6 <= ord(out[-1]) <= 0x1F1FF)):
+            out[-1] += ch
+        else:
+            out.append(ch)
+    return out
+
+
+def dilate(mask, pixels):
+    for _ in range(pixels):
+        grown = mask.copy()
+        grown[1:] |= mask[:-1]
+        grown[:-1] |= mask[1:]
+        grown[:, 1:] |= mask[:, :-1]
+        grown[:, :-1] |= mask[:, 1:]
+        mask = grown
+    return mask
 
 
 def clamp(x, a=0.0, b=1.0):
@@ -363,32 +392,12 @@ def shape_local_faces(shape, size):
     return None  # ball / sphere handled separately
 
 
-HIGHLIGHT_COLORS = {
-    "red": (1.0, 0.2, 0.2),
-    "green": (0.2, 1.0, 0.2),
-    "blue": (0.3, 0.6, 1.0),
-    "yellow": (1.0, 0.9, 0.2),
-    "orange": (1.0, 0.6, 0.1),
-    "cyan": (0.2, 0.9, 0.9),
-    "white": (1.0, 1.0, 1.0),
-    "magenta": (1.0, 0.3, 1.0),
-}
 MESH_SHAPES = {"Sphere": "MeshSphere", "Head": "MeshHead", "Cylinder": "MeshCylinder",
                "Wedge": "Wedge", "Brick": "Block"}
 MATTE_MATERIALS = {"Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"}
 SHINY_MATERIALS = {"Metal", "DiamondPlate", "Glass", "Ice", "ForceField"}
 DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
                  "Bottom": (0, -1, 0), "Front": (0, 0, -1), "Back": (0, 0, 1)}
-
-
-def highlight_rgb(h):
-    if h is None:
-        return None
-    if isinstance(h, (list, tuple)) and len(h) >= 3:
-        return (float(h[0]), float(h[1]), float(h[2]))
-    if isinstance(h, str):
-        return HIGHLIGHT_COLORS.get(h.lower(), (1.0, 0.9, 0.2))
-    return (1.0, 0.9, 0.2)
 
 
 # --------------------------------------------------------------------------
@@ -586,22 +595,20 @@ class Renderer:
 
     # -- top level ---------------------------------------------------------
 
-    def render(self):
+    def _reset_buffers(self, rgba):
         self.opaque_edges = []
         self.trans_faces = []
         self.billboards = []
-        canvas = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
-        self.draw_sky(canvas)
-        self.rgba = np.array(canvas, dtype=np.uint8)
-        self.rgba[:, :, 3] = 255
+        self.highlights = _as_list((self.snap.get("fx") or {}).get("highlights"))
+        self.highlight_of = {part: i for i, h in enumerate(self.highlights) for part in h["parts"]}
+        self.highlight_shapes = [[] for _ in self.highlights]
+        self.rgba = rgba
         self.emissive = None
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
-        self.draw_parts()
-        self._draw_opaque_edges()
-        self.on_top = []
-        self.draw_fx()
+
+    def _draw_translucent(self):
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
             if kind == "poly":
                 self._raster_poly_alpha(*payload)
@@ -615,6 +622,19 @@ class Renderer:
                 self._raster_sprite(*payload)
             elif kind == "surface":
                 self._raster_surface(*payload)
+
+    def render(self):
+        canvas = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
+        self.draw_sky(canvas)
+        rgba = np.array(canvas, dtype=np.uint8)
+        rgba[:, :, 3] = 255
+        self._reset_buffers(rgba)
+        self.draw_parts()
+        self._draw_opaque_edges()
+        self.on_top = []
+        self.draw_fx()
+        self._draw_translucent()
+        self._draw_highlights()
         for _, payload in sorted(self.on_top, key=lambda t: -t[0]):
             self._raster_surface(*payload)
         if self.emissive is not None:
@@ -715,15 +735,14 @@ class Renderer:
         material = part.get("mat") or part.get("material") or ""
         emissive = material in ("Neon", "Glow")
         nearby = self.nearby_lights(pos, rad)
-        hl = highlight_rgb(part.get("highlight"))
+        highlighted = self.highlight_of.get(part.get("id"))
+        silhouette = None if highlighted is None else self.highlight_shapes[highlighted]
 
-        if (shape or "").lower() in ("ball", "sphere"):
-            self.add_ball(pos, size, color, alpha, hl, material, nearby)
-            return
-
-        local_faces = shape_local_faces(shape, size)
+        local_faces = None
+        if (shape or "").lower() not in ("ball", "sphere"):
+            local_faces = shape_local_faces(shape, size)
         if not local_faces:
-            self.add_ball(pos, size, color, alpha, hl, material, nearby)
+            self.add_ball(pos, size, color, alpha, material, nearby, silhouette)
             return
 
         decals = _as_list(part.get("decals"))
@@ -751,17 +770,15 @@ class Renderer:
             if (max(v[0] for v in verts) < 0 or min(v[0] for v in verts) >= self.width
                     or max(v[1] for v in verts) < 0 or min(v[1] for v in verts) >= self.height):
                 continue
+            if silhouette is not None:
+                silhouette.append(verts)
             center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
             base_lit = self.lit_color(color, n, material, center, nearby)
-            if hl is not None:
-                base_lit = mix3(base_lit, hl, 0.45)
             depth = sum(c[2] for c in clipped) / len(clipped)
             fogf = self.fog_factor(depth)
             tlit = mix3(base_lit, self.fog_color, fogf)
             col = c255(tlit)
-            outline = c255(hl) if hl is not None else tuple(int(v * 0.35) for v in col)
-            if smooth or (emissive and hl is None):
-                outline = None
+            outline = None if smooth or emissive else tuple(int(v * 0.35) for v in col)
 
             if alpha >= 255:
                 slope = self._face_slope(verts)
@@ -1066,7 +1083,7 @@ class Renderer:
         if is_opaque or emissive:
             self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive, alpha)
 
-    def add_ball(self, pos, size, color, alpha, hl, material="", nearby=None):
+    def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouette=None):
         if alpha <= 0:
             return
         radius = max(size) / 2.0
@@ -1077,19 +1094,17 @@ class Renderer:
         r = radius * self.scale / depth
         if r < 0.6:
             return
+        if silhouette is not None:
+            silhouette.append((px, py, r, depth, radius))
         n_cam = (self.cpos[0] - pos[0], self.cpos[1] - pos[1], self.cpos[2] - pos[2])
         nl = math.sqrt(n_cam[0] ** 2 + n_cam[1] ** 2 + n_cam[2] ** 2)
         if nl > 0:
             n_cam = (n_cam[0] / nl, n_cam[1] / nl, n_cam[2] / nl)
         lit = self.lit_color(color, n_cam, material, pos, nearby)
-        if hl is not None:
-            lit = mix3(lit, hl, 0.45)
         fogf = self.fog_factor(depth)
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
         outline = (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
-        if hl is not None:
-            outline = c255(hl)
         # spec highlight offset toward sun (screen-space)
         sx = self.sun[0] * self.right[0] + self.sun[1] * self.right[1] + self.sun[2] * self.right[2]
         sy = self.sun[0] * self.up[0] + self.sun[1] * self.up[1] + self.sun[2] * self.up[2]
@@ -1101,7 +1116,7 @@ class Renderer:
             offy = -sy / sl * r * 0.35
         emissive = material in ("Neon", "Glow")
         spec = col if emissive else c255(mix3(lit, (1, 1, 1), 0.55))
-        if emissive and hl is None:
+        if emissive:
             outline = None
         if alpha >= 255:
             self._raster_ball(px, py, r, depth, radius, col, alpha, outline, spec, offx, offy,
@@ -1109,6 +1124,69 @@ class Renderer:
         else:
             payload = (px, py, r, depth, radius, col, alpha, outline, spec, offx, offy, emissive)
             self.trans_faces.append((depth, "ball", payload))
+
+    # -- Highlights --------------------------------------------------------
+
+    @staticmethod
+    def _shape_bounds(shape):
+        if isinstance(shape, tuple):
+            px, py, r = shape[:3]
+            return px - r, py - r, px + r, py + r
+        xs, ys = [v[0] for v in shape], [v[1] for v in shape]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _cover_shape(self, cover, x0, y0, shape, bounds):
+        """Writes a highlighted face's (or ball's) 1/depth into `cover`, whose origin is (x0, y0)."""
+        left, top = max(x0, math.floor(bounds[0])), max(y0, math.floor(bounds[1]))
+        right = min(x0 + cover.shape[1], math.ceil(bounds[2]) + 1)
+        bottom = min(y0 + cover.shape[0], math.ceil(bounds[3]) + 1)
+        if left >= right or top >= bottom:
+            return
+        cover = cover[top - y0:bottom - y0, left - x0:right - x0]
+        xs = self._xs[left:right][None, :]
+        ys = self._ys[top:bottom][:, None]
+        if isinstance(shape, tuple):
+            px, py, r, depth, radius = shape
+            r2 = (xs - px) ** 2 + (ys - py) ** 2
+            dz = np.sqrt(np.maximum(0.0, 1.0 - r2 / (r * r)))
+            invz = np.where(r2 <= r * r, 1.0 / np.maximum(NEAR, depth - radius * dz), 0)
+            np.maximum(cover, invz, out=cover, casting="unsafe")
+            return
+        ax, ay, aw = shape[0]
+        for (bx, by, bw), (cx, cy, cw) in zip(shape[1:], shape[2:]):
+            area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            if abs(area) < 1e-4:
+                continue
+            # Barycentric weights; dividing by the signed area handles either winding.
+            u = ((cx - bx) * (ys - by) - (cy - by) * (xs - bx)) / area
+            v = ((ax - cx) * (ys - cy) - (ay - cy) * (xs - cx)) / area
+            w = 1.0 - u - v
+            inside = (u >= -1e-9) & (v >= -1e-9) & (w >= -1e-9)
+            np.maximum(cover, np.where(inside, u * aw + v * bw + w * cw, 0), out=cover, casting="unsafe")
+
+    def _draw_highlights(self):
+        """Fill over the covered parts plus a 2px outline around their combined silhouette."""
+        for highlight, shapes in zip(self.highlights, self.highlight_shapes):
+            if not shapes:
+                continue
+            bounds = [self._shape_bounds(shape) for shape in shapes]
+            left, top, right, bottom = zip(*bounds)
+            x0, x1 = max(0, math.floor(min(left)) - 2), min(self.width, math.ceil(max(right)) + 3)
+            y0, y1 = max(0, math.floor(min(top)) - 2), min(self.height, math.ceil(max(bottom)) + 3)
+            if x0 >= x1 or y0 >= y1:
+                continue
+            cover = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+            for shape, box in zip(shapes, bounds):
+                self._cover_shape(cover, x0, y0, shape, box)
+            silhouette = cover > 0
+            shown = silhouette
+            if not highlight.get("alwaysOnTop", True):
+                shown = silhouette & (cover * np.float32(1.001) >= self.zbuf[y0:y1, x0:x1])
+            rgb = self.rgba[y0:y1, x0:x1, :3]
+            for mask, key, default in ((shown, "fill", 0.5), (dilate(shown, 2) & ~silhouette, "outline", 0.0)):
+                alpha = round(255 * clamp(1 - highlight.get(key + "Transparency", default)))
+                if alpha > 0:
+                    self._blend_rgb(rgb, mask, c255(highlight.get(key, [1, 1, 1])), alpha)
 
     # -- FX ----------------------------------------------------------------
 
@@ -1135,7 +1213,7 @@ class Renderer:
                 continue
             color = blast.get("color", [1, 0.57, 0.21])
             opacity = clamp(blast.get("alpha", 1 - blast.get("transparency", 0.72)), 0, 0.75)
-            self.add_ball(pos, [radius * 2] * 3, color, round(255 * opacity), None, "Glow")
+            self.add_ball(pos, [radius * 2] * 3, color, round(255 * opacity), "Glow")
         for bb in _as_list(fx.get("billboards")):
             self.add_billboard(bb)
 
@@ -1223,8 +1301,9 @@ class Renderer:
         for item in items:
             g = dict(item)
             g["rect"] = [v * k for v in item["rect"]]
-            if item.get("clip"):
-                g["clip"] = [v * k for v in item["clip"]]
+            for key in ("clip", "center"):
+                if item.get(key):
+                    g[key] = [v * k for v in item[key]]
             for key in ("cornerRadius", "strokeThickness", "textStrokeThickness", "textSize"):
                 g[key] = float(item.get(key, 0)) * k
             tex = self.draw_gui_item(tex, g)
@@ -1385,39 +1464,31 @@ class Renderer:
         max_distance = bb.get("maxDistance", 0)
         if max_distance and math.dist(pos, self.cpos) > max_distance:
             return
-        text = str(bb.get("text", ""))
-        color = bb.get("textColor", bb.get("color", [1, 1, 1]))
-        bg = bb.get("bg", bb.get("bgColor", [0.1, 0.1, 0.12]))
-        bg_alpha = round(255 * clamp(bb.get("bgAlpha", 1 - bb.get("bgTransparency", 0.35))))
         pc = self.project(pos)
-        if pc is None or (not text and bg_alpha <= 0):
+        if pc is None:
             return
         px, py, depth = pc
-        if not (0 <= px < self.width and 0 <= py < self.height):
+        bw, bh = bb["canvasSize"]
+        # SizeOffset is a fraction of the billboard's size, +Y up.
+        sx, sy = bb.get("sizeOffset") or (0, 0)
+        left, top = round(px + (sx - 0.5) * bw), round(py - (sy + 0.5) * bh)
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(self.width, left + bw), min(self.height, top + bh)
+        if x0 >= x1 or y0 >= y1:
             return
-        if not bb.get("alwaysOnTop") and 1.001 / depth < self.zbuf[int(py), int(px)]:
-            return
-        size = [a + b * self.scale / depth for a, b in zip(bb.get("sizePx", [0, 0]), bb.get("sizeStuds", [0, 0]))]
-        fs = int(clamp(size[1] * 0.52 if size[1] > 0 else 620.0 / max(1.0, depth), 8, 42))
-        font = load_font(fs)
-        tw = text_width(font, text)
-        th = line_height(font)
-        pad = int(fs * 0.5)
-        bw = int(clamp(size[0] if size[0] > 0 else tw + 2 * pad, 1, self.width * 2))
-        bh = int(clamp(size[1] if size[1] > 0 else th + 2 * pad, 1, self.height * 2))
-        col = c255(color)
-        bgc = c255(bg)
+        on_top = bool(bb.get("alwaysOnTop"))
 
         def fn(canvas):
             layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-            d = ImageDraw.Draw(layer)
-            d.rounded_rectangle((0, 0, bw - 1, bh - 1), radius=4, fill=bgc + (bg_alpha,))
-            if text:
-                d.text((bw / 2, bh / 2), text, font=font, fill=col + (255,), anchor="mm")
-            canvas.alpha_composite(layer, (round(px - bw / 2), round(py - bh / 2)))
+            for item in _as_list(bb.get("items")):
+                layer = self.draw_gui_item(layer, item)
+            tile = np.array(layer.crop((x0 - left, y0 - top, x1 - left, y1 - top)))
+            if not on_top:
+                tile[1.001 / depth < self.zbuf[y0:y1, x0:x1], 3] = 0
+            canvas.alpha_composite(Image.fromarray(tile, "RGBA"), (x0, y0))
             return canvas
 
-        self.billboards.append((0 if bb.get("alwaysOnTop") else depth, fn))
+        self.billboards.append((0 if on_top else depth, fn))
 
     # -- 2D GUI ------------------------------------------------------------
 
@@ -1430,7 +1501,39 @@ class Renderer:
                 canvas = self.draw_gui_debug(canvas, g)
         return canvas
 
+    def _draw_rotated(self, canvas, g):
+        """Draws the item upright on its own tile, then turns the tile about the object's centre."""
+        w, h = float(g["rect"][2]), float(g["rect"][3])
+        cx, cy = g["center"]
+        half_w, half_h = w / 2, h / 2
+        if g.get("text"):  # unwrapped text can stick out of the box
+            font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")),
+                                                 str(g["text"]), w, h))
+            text_w = text_width(font, strip_richtext(str(g["text"])).replace("\n", " "))
+            half_w = max(half_w, min(text_w, canvas.width))
+            half_h = max(half_h, line_height(font) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") else 0)))
+        reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
+                          + float(g.get("textStrokeThickness", 0))) + 4
+        reach = min(reach, 2048)  # bounds the tile's memory for absurdly large objects
+        ox, oy = math.floor(cx) - reach, math.floor(cy) - reach
+        side = 2 * reach + 1
+        if w <= 0 or h <= 0 or ox >= canvas.width or oy >= canvas.height or ox + side <= 0 or oy + side <= 0:
+            return canvas
+        upright = dict(g, rect=[cx - ox - w / 2, cy - oy - h / 2, w, h], clip=None, center=None)
+        tile = self.draw_gui_item(Image.new("RGBA", (side, side), (0, 0, 0, 0)), upright)
+        angle = float(g.get("rotation", 0)) % 360
+        if angle:  # premultiplied so transparent pixels do not darken the edges
+            tile = tile.convert("RGBa").rotate(-angle, Image.Resampling.BICUBIC, center=(cx - ox, cy - oy))
+            tile = tile.convert("RGBA")
+        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        layer.paste(tile, (ox, oy))
+        if g.get("clip"):
+            self._apply_clip(layer, g["clip"])
+        return Image.alpha_composite(canvas, layer)
+
     def draw_gui_item(self, canvas, g):
+        if g.get("center"):
+            return self._draw_rotated(canvas, g)
         x0, y0, w, h = [float(v) for v in g["rect"]]
         x1, y1 = x0 + w, y0 + h
         if w <= 0 or h <= 0 or x1 < 0 or y1 < 0 or x0 >= canvas.width or y0 >= canvas.height:
@@ -1462,6 +1565,9 @@ class Renderer:
         image_alpha = group_alpha * clamp(1 - float(g.get("imageTransparency", 0)))
         hint = (image and not text and bg_transparency >= 0.95 and image_alpha > 0
                 and (g.get("interactive") or g.get("active")) and w >= 8 and h >= 8)
+        scene = g.get("viewport3d")
+        if scene and group_alpha * (1 - float(scene.get("imageTransparency", 0))) <= 0:
+            scene = None
         gradient = g.get("gradient")
         if bg_a > 0 and gradient:
             left, top = max(0, math.floor(x0)), max(0, math.floor(y0))
@@ -1474,7 +1580,8 @@ class Renderer:
                 patch = gradient_patch((x0, y0, w, h), (left, top, right, bottom), radius, gradient, bg, bg_a)
                 canvas.alpha_composite(patch, (left, top))
             bg_a = 0
-        if not (bg_a or (st_w > 0 and st_a > 0) or (text and t_a > 0) or (glyph and image_alpha > 0) or hint):
+        if not (bg_a or (st_w > 0 and st_a > 0) or (text and t_a > 0) or (glyph and image_alpha > 0) or hint
+                or scene):
             return canvas
 
         layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -1482,6 +1589,15 @@ class Renderer:
 
         if bg_a > 0:
             self._rounded(d, [x0, y0, x1, y1], radius, fill=bg + (bg_a,))
+        if scene:
+            content = render_viewport(scene, w, h, group_alpha)
+            if radius > 0:
+                corners = Image.new("L", content.size, 0)
+                self._rounded(ImageDraw.Draw(corners), [0, 0, content.width - 1, content.height - 1],
+                              radius, fill=255)
+                content = Image.composite(content, Image.new("RGBA", content.size, (0, 0, 0, 0)), corners)
+            left, top = round(x0), round(y0)
+            layer.alpha_composite(content, (max(0, left), max(0, top)), (max(0, -left), max(0, -top)))
         if st_w > 0 and st_a > 0:
             self._rounded(d, [x0, y0, x1, y1], radius,
                           outline=stroke + (st_a,), width=max(1, int(st_w)))
@@ -1506,6 +1622,7 @@ class Renderer:
             lines = wrap_text(text, font, max_w) if twrap else [text]
             lh = line_height(font)
             total_h = lh * len(lines)
+            limit, position = g.get("maxGraphemes"), 0
             for i, ln in enumerate(lines):
                 tw = text_width(font, ln)
                 if txalign == "Center":
@@ -1520,6 +1637,12 @@ class Renderer:
                     ty = y1 - total_h + i * lh
                 else:
                     ty = y0 + (h - total_h) / 2.0 + i * lh
+                if limit is not None:
+                    # Laid out from the full text above; only the glyphs past the limit are left out.
+                    position = max(position, text.find(ln, position))
+                    ln = "".join(graphemes(ln)[:max(0, limit - len(graphemes(text[:position])))])
+                    if not ln:
+                        continue
                 ts_w = float(g.get("textStrokeThickness", 0.0))
                 ts_a = round(255 * group_alpha * clamp(1 - float(g.get("textStrokeTransparency", 1.0))))
                 if ts_w > 0 and ts_a > 0:
@@ -1625,6 +1748,60 @@ class Renderer:
                             fill=(10, 12, 16, 175))
         d.text((x, y + 1), txt, font=font, fill=(220, 230, 240, 255))
         return Image.alpha_composite(canvas, layer)
+
+
+# --------------------------------------------------------------------------
+# ViewportFrame
+# --------------------------------------------------------------------------
+
+
+class ViewportRenderer(Renderer):
+    """Parts only, on a transparent background, under the frame's single directional light."""
+
+    def __init__(self, scene, width, height):
+        super().__init__({"camera": scene["camera"], "parts": scene["parts"]}, width, height, no_telemetry=True)
+        direction = [-float(v) for v in scene.get("lightDirection", [-1, -1, -1])]
+        length = math.hypot(*direction) or 1.0
+        self.sun = tuple(v / length for v in direction)
+        self.ambient = scene.get("ambient", [0.78, 0.78, 0.78])
+        self.light_color = scene.get("lightColor", [0.55, 0.55, 0.55])
+
+    def lit_color(self, base01, n, material, pos=None, nearby=None):
+        if material in ("Neon", "Glow"):
+            return base01
+        diffuse = max(0.0, sum(a * b for a, b in zip(n, self.sun)))
+        return tuple(clamp(base01[i] * (self.ambient[i] + self.light_color[i] * diffuse)) for i in range(3))
+
+    def image(self):
+        self._reset_buffers(np.zeros((self.height, self.width, 4), dtype=np.uint8))
+        self.draw_parts()
+        self._draw_opaque_edges()
+        if not self.trans_faces:
+            return Image.fromarray(self.rgba, "RGBA")
+        # Glass over nothing: draw over black and over white to recover colour and coverage.
+        opaque = self.rgba
+        results = []
+        for backdrop in (0, 255):
+            self.rgba = opaque.copy()
+            self.rgba[opaque[:, :, 3] == 0, :3] = backdrop
+            self._draw_translucent()
+            results.append(self.rgba[:, :, :3].astype(np.float32))
+        black, white = results
+        alpha = np.clip(255 - (white - black).max(axis=2), 0, 255)
+        rgb = np.clip(black * 255 / np.maximum(alpha, 1)[:, :, None], 0, 255)
+        return Image.fromarray(np.dstack([rgb, alpha]).astype(np.uint8), "RGBA")
+
+
+def render_viewport(scene, w, h, group_alpha):
+    width, height = max(1, round(w)), max(1, round(h))
+    k = min(1.0, 512.0 / max(width, height))  # large frames are upscaled
+    image = ViewportRenderer(scene, max(1, round(width * k)), max(1, round(height * k))).image()
+    if image.size != (width, height):
+        image = image.resize((width, height), Image.Resampling.BILINEAR)
+    tint = list(scene.get("imageColor", [1, 1, 1])) + [group_alpha * clamp(1 - scene.get("imageTransparency", 0))]
+    if tint != [1, 1, 1, 1]:
+        image = Image.fromarray((np.asarray(image) * np.array(tint, dtype=np.float32)).astype(np.uint8), "RGBA")
+    return image
 
 
 # --------------------------------------------------------------------------

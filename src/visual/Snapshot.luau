@@ -38,6 +38,10 @@ local guiObjectClassCache: { [string]: boolean } = {}
 local surfaceGuiClassCache: { [string]: boolean } = {}
 local surfaceLayout = GuiLayout.new() -- buildSurfaceDrawList is stateless
 
+-- Cost bounds. Roblox itself renders at most 31 Highlights.
+local MAX_BILLBOARDS, MAX_HIGHLIGHTS = 64, 31
+local MAX_VIEWPORTS, MAX_VIEWPORT_PARTS, MAX_PARTS_IN_ALL_VIEWPORTS = 32, 256, 2048
+
 local function cachedIsA(cache: { [string]: boolean }, className: string, target: string): boolean
 	local v = cache[className]
 	if v == nil then
@@ -417,28 +421,24 @@ end
 -- Capture
 ---------------------------------------------------------------------------
 
+local function cameraFrom(cf: any, fov: any): any
+	return {
+		pos = arr3(cf.Position),
+		right = arr3(cf.RightVector),
+		up = arr3(cf.UpVector),
+		look = arr3(cf.LookVector),
+		fov = num(fov, 70),
+	}
+end
+
 local function cameraInfo(sim: any, vm: any, ws: any): (any, any)
 	local override = field(sim, "_cameraOverride")
 	if type(override) == "table" and override.pos and override.lookAt then
-		local cf = CFrame.lookAt(override.pos, override.lookAt)
-		return {
-			pos = arr3(cf.Position),
-			right = arr3(cf.RightVector),
-			up = arr3(cf.UpVector),
-			look = arr3(cf.LookVector),
-			fov = num(override.fov, 70),
-		}, nil
+		return cameraFrom(CFrame.lookAt(override.pos, override.lookAt), override.fov), nil
 	end
 	local cam = ws and field(ws, "CurrentCamera")
 	if cam then
-		local cf = cam.CFrame
-		return {
-			pos = arr3(cf.Position),
-			right = arr3(cf.RightVector),
-			up = arr3(cf.UpVector),
-			look = arr3(cf.LookVector),
-			fov = num(field(cam, "FieldOfView"), 70),
-		}, cam
+		return cameraFrom(cam.CFrame, field(cam, "FieldOfView")), cam
 	end
 	return {
 		pos = { 0, 10, 20 },
@@ -507,39 +507,6 @@ local function shapeOfFast(inst: any, cn: string?, props: any): string
 		return "Block"
 	end
 	return shapeOf(inst)
-end
-
--- Maps an instance to the first enabled Highlight's colour that applies to it.
-local function buildHighlightMap(descendants: { any }): { [any]: { number } }
-	local map = {}
-	for _, inst in descendants do
-		if fastIsA(inst, highlightClassCache, "Highlight") then
-			local props = rawget(inst, "__props")
-			local enabled = if props then props.Enabled ~= false else field(inst, "Enabled") ~= false
-			if enabled then
-				local parent = rawget(inst, "__parent") or field(inst, "Parent")
-				local target = (if props then props.Adornee else field(inst, "Adornee")) or parent
-				local fillT = num(if props then props.FillTransparency else field(inst, "FillTransparency"), 0.5)
-				if target and (fastIsA(target, modelClassCache, "Model") or fastIsA(target, basePartClassCache, "BasePart")) then
-					if fillT < 1 and map[target] == nil then
-						map[target] = color3(if props then props.FillColor else field(inst, "FillColor"), { 1, 0.9, 0.2 })
-					end
-				end
-			end
-		end
-	end
-	return map
-end
-
-local function highlightFor(part: any, map: any): { number }?
-	local node = part
-	while node do
-		if map[node] then
-			return map[node]
-		end
-		node = rawget(node, "__parent") or field(node, "Parent")
-	end
-	return nil
 end
 
 local function worldPosOf(inst: any): any?
@@ -653,57 +620,51 @@ function Snapshot.particleStats(sim: any, view: string?): any
 	return countParticleData(liveParticleData(engine), emitters, highlights)
 end
 
-local function collectBillboards(descendants, playerDescendants)
+-- Each billboard's descendants are laid out by the real GUI layout in a canvas of the
+-- billboard's on-screen pixel size (Size scale = studs, offset = pixels).
+local function collectBillboards(descendants, playerDescendants, camera: any, viewportHeight: number)
 	local out = {}
+	local eye = Vector3.new(table.unpack(camera.pos))
+	local look = Vector3.new(table.unpack(camera.look))
+	local studPixels = viewportHeight / (2 * math.tan(math.rad(camera.fov) / 2)) -- at depth 1
 	for _, list in { descendants, playerDescendants } do
 		for _, inst in list do
 			if not fastIsA(inst, billboardClassCache, "BillboardGui") or field(inst, "Enabled") == false then
 				continue
 			end
 			local pos = worldPosOf(field(inst, "Adornee") or rawget(inst, "__parent"))
-			if not pos then
+			local size = field(inst, "Size")
+			if not pos or not size then
 				continue
 			end
-			local text, textColor, bg, bgT = "", { 1, 1, 1 }, { 0.1, 0.1, 0.12 }, 1
-			for _, child in rawDescendants(inst) do
-				if not fastIsA(child, guiObjectClassCache, "GuiObject") then
-					continue
-				end
-				local node = child
-				while node ~= inst and field(node, "Visible") ~= false do
-					node = rawget(node, "__parent")
-				end
-				if node ~= inst then
-					continue
-				end
-				local label = field(child, "Text")
-				if text == "" and type(label) == "string" and num(field(child, "TextTransparency"), 0) < 1 then
-					text = label
-					textColor = color3(field(child, "TextColor3"), textColor)
-				end
-				if bgT == 1 then
-					bgT = num(field(child, "BackgroundTransparency"), 1)
-					bg = color3(field(child, "BackgroundColor3"), bg)
-				end
-			end
-			local size = field(inst, "Size")
+			pos += field(inst, "StudsOffsetWorldSpace") or Vector3.zero
+			local studsOffset = field(inst, "StudsOffset") or Vector3.zero
+			local depth = (pos - eye):Dot(look) - studsOffset.Z
 			local maxDistance = num(field(inst, "MaxDistance"), 0)
+			if depth < 0.1 or (maxDistance > 0 and (pos - eye).Magnitude > maxDistance) then
+				continue
+			end
+			local scale = studPixels / depth
+			local width = math.min(2048, math.round(size.X.Offset + size.X.Scale * scale))
+			local height = math.min(2048, math.round(size.Y.Offset + size.Y.Scale * scale))
+			if width < 1 or height < 1 then
+				continue
+			end
+			local items = surfaceLayout:buildSurfaceDrawList(inst, Vector2.new(width, height))
+			if #items == 0 then
+				continue
+			end
+			local sizeOffset = field(inst, "SizeOffset")
 			table.insert(out, {
-				pos = arr3(pos + (field(inst, "StudsOffsetWorldSpace") or Vector3.zero)),
-				studsOffset = arr3(field(inst, "StudsOffset")),
-				sizePx = if size then { size.X.Offset, size.Y.Offset } else { 0, 0 },
-				sizeStuds = if size then { size.X.Scale, size.Y.Scale } else { 0, 0 },
+				pos = arr3(pos),
+				studsOffset = arr3(studsOffset),
+				sizeOffset = if sizeOffset then { sizeOffset.X, sizeOffset.Y } else nil,
 				maxDistance = if maxDistance > 0 then maxDistance else nil,
 				alwaysOnTop = field(inst, "AlwaysOnTop") == true,
-				text = text,
-				textColor = textColor,
-				bg = bg,
-				bgAlpha = 1 - bgT,
-				color = textColor,
-				bgColor = bg,
-				bgTransparency = bgT,
+				canvasSize = { width, height },
+				items = items,
 			})
-			if #out == 64 then
+			if #out == MAX_BILLBOARDS then
 				return out
 			end
 		end
@@ -876,9 +837,7 @@ local function partDetails(inst, size)
 	return mesh, visualSize, decals
 end
 
-local function collectParts(wsDescendants: { any }, highlights: any?): { any }
-	highlights = highlights or buildHighlightMap(wsDescendants)
-	local hasHighlights = next(highlights) ~= nil
+local function collectParts(wsDescendants: { any }): { any }
 	local pathCache: { [any]: string } = {}
 	local out = {}
 	for _, inst in wsDescendants do
@@ -915,7 +874,6 @@ local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 					mesh = mesh,
 					visualSize = visualSize,
 					decals = decals,
-					highlight = if hasHighlights then highlightFor(inst, highlights) else nil,
 				})
 			end
 		end
@@ -924,7 +882,7 @@ local function collectParts(wsDescendants: { any }, highlights: any?): { any }
 end
 
 -- Each VM owns its cache. A parent or ancestor name change can affect several
--- paths, and a Highlight can target a whole model outside its own subtree.
+-- paths.
 local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
 	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true}
 local detailFields = {
@@ -947,9 +905,8 @@ local function partChunks(ws, descendants)
 					ctx.snapshotMutation = nil
 				end
 			elseif kind=="prop" then
-				if (key=="Name" or obj.__className=="Highlight") and (obj==ws or obj:IsDescendantOf(ws)) then
+				if key=="Name" and (obj==ws or obj:IsDescendantOf(ws)) then
 					for _,chunk in cache.chunks do chunk.json=nil end
-					cache.highlights=nil
 				else
 					local details = detailFields[obj.__className]
 					local owner = if details and details[key] then rawget(obj, "__parent") elseif partFields[key] then obj else nil
@@ -971,7 +928,6 @@ local function partChunks(ws, descendants)
 			end
 		end
 	end
-	cache.highlights = cache.highlights or buildHighlightMap(descendants)
 	local fragments = {}
 	for _,chunk in cache.chunks do
 		-- BulkMoveTo can silently update CFrame without a mutation notification.
@@ -983,13 +939,116 @@ local function partChunks(ws, descendants)
 			end
 		end
 		if not chunk.json then
-			local parts = collectParts(chunk.parts,cache.highlights)
+			local parts = collectParts(chunk.parts)
 			chunk.json = if #parts>0 then serde.encode("json",parts):sub(2,-2) else ""
 		end
 		if chunk.json~="" then table.insert(fragments,chunk.json) end
 	end
 	if #fragments==0 then return serde.encode("json",{}) end
 	return "[" .. table.concat(fragments,",") .. "]"
+end
+
+-- Enabled Highlights with the ids of the parts they cover; a part keeps its first Highlight.
+local function collectHighlights(wsDescendants: { any }, guiDescendants: { any }): { any }
+	local out, claimed = {}, {}
+	for _, list in { wsDescendants, guiDescendants } do
+		for _, inst in list do
+			if not fastIsA(inst, highlightClassCache, "Highlight") or field(inst, "Enabled") == false then
+				continue
+			end
+			local target = field(inst, "Adornee") or rawget(inst, "__parent")
+			local fillTransparency = num(field(inst, "FillTransparency"), 0.5)
+			local outlineTransparency = num(field(inst, "OutlineTransparency"), 0)
+			if not target or (fillTransparency >= 1 and outlineTransparency >= 1)
+				or not (fastIsA(target, modelClassCache, "Model") or fastIsA(target, basePartClassCache, "BasePart")) then
+				continue
+			end
+			local covered = table.clone(rawDescendants(target))
+			table.insert(covered, target)
+			local parts = {}
+			for _, part in covered do
+				if not claimed[part] and fastIsA(part, basePartClassCache, "BasePart") then
+					claimed[part] = true
+					table.insert(parts, simId(part))
+				end
+			end
+			if #parts > 0 then
+				table.insert(out, {
+					fill = color3(field(inst, "FillColor"), { 1, 0, 0 }),
+					fillTransparency = fillTransparency,
+					outline = color3(field(inst, "OutlineColor"), { 1, 1, 1 }),
+					outlineTransparency = outlineTransparency,
+					alwaysOnTop = enumName(field(inst, "DepthMode"), "AlwaysOnTop") ~= "Occluded",
+					parts = parts,
+				})
+				if #out == MAX_HIGHLIGHTS then
+					return out
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- The 3D scene inside a ViewportFrame, seen by its CurrentCamera (nil draws nothing).
+local function viewportScene(frame: any, partLimit: number): any
+	local camera = field(frame, "CurrentCamera")
+	if not camera then
+		return nil
+	end
+	local baseParts = {}
+	for _, inst in rawDescendants(frame) do
+		if #baseParts >= partLimit then
+			break
+		end
+		if fastIsA(inst, basePartClassCache, "BasePart") then
+			table.insert(baseParts, inst)
+		end
+	end
+	local parts = collectParts(baseParts)
+	if #parts == 0 then
+		return nil
+	end
+	return {
+		camera = cameraFrom(camera.CFrame, field(camera, "FieldOfView")),
+		parts = parts,
+		ambient = color3(field(frame, "Ambient"), { 0.78, 0.78, 0.78 }),
+		lightColor = color3(field(frame, "LightColor"), { 0.55, 0.55, 0.55 }),
+		lightDirection = arr3(field(frame, "LightDirection") or Vector3.new(-1, -1, -1)),
+		imageColor = color3(field(frame, "ImageColor3")),
+		imageTransparency = num(field(frame, "ImageTransparency"), 0),
+	}
+end
+
+-- Adds `viewport3d` to the draw items that are ViewportFrames under one of `roots`.
+local function attachViewports(lists: { { any } }, roots: { any })
+	local wanted, count = {}, 0
+	for _, items in lists do
+		for _, item in items do
+			if item.className == "ViewportFrame" and count < MAX_VIEWPORTS then
+				wanted[item.id] = item
+				count += 1
+			end
+		end
+	end
+	local budget = MAX_PARTS_IN_ALL_VIEWPORTS
+	for _, root in roots do
+		if count == 0 then
+			return
+		end
+		for _, inst in rawDescendants(root) do
+			local item = wanted[simId(inst)]
+			if item and rawget(inst, "__className") == "ViewportFrame" then
+				local scene = viewportScene(inst, math.min(MAX_VIEWPORT_PARTS, budget))
+				if scene then
+					budget -= #scene.parts
+				end
+				item.viewport3d = scene
+				wanted[simId(inst)] = nil
+				count -= 1
+			end
+		end
+	end
 end
 
 local function capture(sim: any, view: string?, encoded: boolean): any
@@ -1030,8 +1089,17 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 	local simTime = scheduler and field(scheduler, "now") or 0
 	local frame = scheduler and field(scheduler, "frame") or 0
 	local fx, highlightCount = collectFx(wsDescendants)
-	fx.billboards = collectBillboards(wsDescendants, rawDescendants(playerGui))
+	local guiDescendants = rawDescendants(playerGui)
+	fx.billboards = collectBillboards(wsDescendants, guiDescendants, camera, vh)
 	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, playerGui)
+	fx.highlights = collectHighlights(wsDescendants, guiDescendants)
+	local itemLists = { gui }
+	for _, list in { fx.billboards, fx.surfaceGuis } do
+		for _, surface in list do
+			table.insert(itemLists, surface.items)
+		end
+	end
+	attachViewports(itemLists, { ws, playerGui })
 	local live = liveParticleData(particleEngineOf(sim, vm))
 	return {
 		version = 1,
@@ -1228,7 +1296,7 @@ end
 function Snapshot.computeMapCameras(workspace: any): any
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-	local parts = collectParts(rawDescendants(workspace), {})
+	local parts = collectParts(rawDescendants(workspace))
 	local hasDetail = false
 	for _, part in parts do
 		if math.max(table.unpack(part.size)) < 350 then
