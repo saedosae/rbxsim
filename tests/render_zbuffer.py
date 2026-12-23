@@ -384,6 +384,70 @@ def test_batched_edges_match_one_by_one():
     assert (batched == reference).all()
 
 
+def test_rotated_gui_turns_about_its_centre():
+    _, plain = shot()
+    bar = gui_item([270, 230, 100, 20], rotation=90, center=[320, 240])
+    _, turned = shot(gui=[bar])
+    assert turned[200, 320].sum() == 0, "rotated bar is upright"
+    assert np.array_equal(turned[240, 280], plain[240, 280]), "the unrotated box must be empty"
+
+
+def test_max_visible_graphemes_hides_glyphs_without_moving_them():
+    def draw(limit):
+        label = gui_item([100, 100, 130, 90], bgTransparency=1, text="ab cd ef", textColor=[0, 0, 0],
+                         textSize=30, textWrapped=True, textXAlign="Left", textYAlign="Top")
+        if limit is not None:
+            label["maxGraphemes"] = limit
+        return shot(gui=[label])[1]
+
+    full, some, none, blank = draw(None), draw(4), draw(0), shot()[1]
+    assert np.array_equal(none, blank)
+    shown = (some != blank).any(axis=2)
+    assert shown.any() and np.array_equal(some[shown], full[shown]), "visible glyphs moved"
+    assert (some != full).any()
+    assert np.array_equal(draw(99), full)
+
+
+def test_billboard_draws_every_item_and_honours_size_offset():
+    items = [gui_item([0, 0, 40, 40], bgColor=[1, 0, 0]), gui_item([40, 0, 40, 40], bgColor=[0, 0, 1])]
+    board = {"pos": [0, 2, -10], "canvasSize": [80, 40], "items": items}
+    _, centred = shot(fx={"billboards": [board]})
+    assert tuple(centred[240, 300]) == (255, 0, 0) and tuple(centred[240, 340]) == (0, 0, 255)
+    _, shifted = shot(fx={"billboards": [dict(board, sizeOffset=[0.5, 0.5])]})
+    assert tuple(shifted[220, 340]) == (255, 0, 0), "SizeOffset (0.5, 0.5) anchors the bottom-left"
+    _, hidden = shot([wall(5.0)], fx={"billboards": [board]})
+    assert tuple(hidden[240, 300]) != (255, 0, 0), "a wall occludes the billboard"
+
+
+def test_highlight_outline_fill_and_depth_mode():
+    box = dict(part((0, 2, -20), (4, 4, 1), (0.2, 0.2, 0.9)), id="7")
+    mark = {"parts": ["7"], "fill": [1, 0, 0], "fillTransparency": 0, "outline": [0, 1, 0],
+            "outlineTransparency": 0, "alwaysOnTop": False}
+    r, lit = shot([box], fx={"highlights": [mark]})
+    row, right = px(r, (2, 2, -19.5))
+    assert tuple(lit[240, 320]) == (255, 0, 0), "fill"
+    assert tuple(lit[240, right + 1]) == (0, 255, 0), "outline just outside the silhouette"
+    assert tuple(lit[240, right + 5]) != (0, 255, 0), "outline is about 2px"
+    _, occluded = shot([box, wall(10.0)], fx={"highlights": [mark]})
+    assert tuple(occluded[240, 320]) != (255, 0, 0), "Occluded hides behind a wall"
+    _, on_top = shot([box, wall(10.0)], fx={"highlights": [dict(mark, alwaysOnTop=True)]})
+    assert tuple(on_top[240, 320]) == (255, 0, 0)
+
+
+def test_viewport_frame_draws_its_parts_inside_the_frame():
+    scene = {"camera": BASE_CAMERA, "parts": [part((0, 2, -6), (3, 3, 1), (1, 0, 0))],
+             "ambient": [1, 1, 1], "lightColor": [0, 0, 0], "imageTransparency": 0}
+    frame = gui_item([100, 100, 200, 200], className="ViewportFrame", bgColor=[0, 0, 1])
+    _, empty = shot(gui=[frame])
+    _, drawn = shot(gui=[dict(frame, viewport3d=scene)])
+    assert tuple(drawn[200, 200]) == (255, 0, 0), "part drawn by the frame camera"
+    assert tuple(drawn[105, 105]) == (0, 0, 255), "background stays around it"
+    assert np.array_equal(drawn[:, 320:], empty[:, 320:])
+    glass = dict(scene, parts=[part((0, 2, -6), (3, 3, 1), (1, 0, 0), 0.5)])
+    _, through = shot(gui=[dict(frame, viewport3d=glass)])
+    assert 90 < through[200, 200][0] < 170 and 90 < through[200, 200][2] < 170, "glass blends with the frame"
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

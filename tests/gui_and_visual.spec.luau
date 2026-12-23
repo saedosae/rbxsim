@@ -113,6 +113,7 @@ emitter.Parent = a1
 emitter:Emit(5)
 
 local bb = Instance.new("BillboardGui")
+bb.Size = UDim2.fromOffset(120, 40)
 bb.Parent = ball
 local label = Instance.new("TextLabel")
 label.Text = "Hello"
@@ -783,9 +784,9 @@ return function(t)
 			t.eq(byName.Floor.size, { 60, 2, 60 })
 			t.near(byName.Floor.pos[2], -1)
 			t.near(byName.Ball.color[1], 1, 1e-3)
-			t.ok(isArrayOf(byName.Ball.highlight, 3), "Highlight child marks the part")
-			t.near(byName.Ball.highlight[1], 1)
-			t.eq(byName.Floor.highlight, nil)
+			t.eq(#snap.fx.highlights, 1)
+			t.eq(snap.fx.highlights[1].parts, { byName.Ball.id }, "Highlight child covers only its parent")
+			t.near(snap.fx.highlights[1].fill[1], 1)
 
 			t.eq(#snap.fx.beams, 1)
 			local beam = snap.fx.beams[1]
@@ -801,10 +802,9 @@ return function(t)
 			t.eq(type(particle.radius), "number")
 			t.ok(particle.count >= 1)
 			t.eq(#snap.fx.billboards, 1)
-			t.eq(snap.fx.billboards[1].text, "Hello")
-			t.near(snap.fx.billboards[1].color[2], 1)
+			t.eq(snap.fx.billboards[1].items[1].text, "Hello")
+			t.near(snap.fx.billboards[1].items[1].textColor[2], 1)
 			t.ok(isArrayOf(snap.fx.billboards[1].pos, 3))
-			t.eq(type(snap.fx.billboards[1].bgTransparency), "number")
 
 			t.ok(#snap.gui >= 1, "button in the draw list")
 			local hud
@@ -837,6 +837,86 @@ return function(t)
 			local decoded = serde.decode("json", serde.encode("json", snap))
 			t.eq(decoded.meta.viewport, { 1280, 720 })
 			t.eq(#decoded.parts, #snap.parts)
+		end)
+	end)
+
+	t.test("Snapshot exports rotation, grapheme limits, billboard layout, highlights and viewports", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			sim.clients[1]:eval([[
+				local gui = Instance.new("ScreenGui")
+				gui.IgnoreGuiInset = true
+				local card = Instance.new("Frame")
+				card.Name, card.Rotation, card.ClipsDescendants = "Card", 90, true
+				card.Position, card.Size = UDim2.fromOffset(100, 100), UDim2.fromOffset(200, 100)
+				card.Parent = gui
+				local child = Instance.new("TextLabel")
+				child.Name, child.Size, child.Rotation = "Child", UDim2.fromOffset(40, 20), 10
+				child.Text, child.MaxVisibleGraphemes = "typewriter", 4
+				child.Parent = card
+				local vpf = Instance.new("ViewportFrame")
+				vpf.Name = "Preview"
+				local cube = Instance.new("Part")
+				cube.Parent = vpf
+				local cam = Instance.new("Camera")
+				cam.FieldOfView, cam.Parent = 30, vpf
+				vpf.CurrentCamera, vpf.Parent = cam, gui
+				local blind = vpf:Clone()
+				blind.Name, blind.CurrentCamera, blind.Parent = "Blind", nil, gui
+				gui.Parent = game.Players.LocalPlayer.PlayerGui
+
+				local model = Instance.new("Model")
+				for i = 1, 2 do
+					local part = Instance.new("Part")
+					part.Name, part.Anchored, part.Parent = "P" .. i, true, model
+				end
+				model.Parent = workspace
+				local h = Instance.new("Highlight")
+				h.Adornee, h.FillTransparency, h.DepthMode = model, 1, Enum.HighlightDepthMode.Occluded
+				h.Parent = game.Players.LocalPlayer.PlayerGui
+				local off = Instance.new("Highlight")
+				off.Enabled, off.Parent = false, model
+
+				local bb = Instance.new("BillboardGui")
+				bb.Size, bb.SizeOffset = UDim2.new(2, 10, 1, 4), Vector2.new(0, 0.5)
+				for i = 1, 2 do
+					local label = Instance.new("TextLabel")
+					label.Text, label.Size = "Line " .. i, UDim2.fromScale(1, 0.5)
+					label.Position, label.Parent = UDim2.fromScale(0, (i - 1) * 0.5), bb
+				end
+				bb.Parent = model.P1
+				model.P1.Position = Vector3.new(0, 0, 0)
+			]])
+			sim:setCamera(Vector3.new(0, 0, 20), Vector3.zero, 70)
+			local snap = Snapshot.capture(sim, "client:1")
+			local rows = {}
+			for _, row in snap.gui do
+				rows[row.name] = row
+			end
+			-- Card centre (200, 150); the child's centre (120, 110) turns 90 degrees about it.
+			t.eq(rows.Card.rotation, 90)
+			t.near(rows.Card.center[1], 200)
+			t.eq(rows.Child.rotation, 100)
+			t.near(rows.Child.center[1], 240, 1e-3)
+			t.near(rows.Child.center[2], 70, 1e-3)
+			t.eq(rows.Child.clip, { 0, 0, 1280, 720 }, "rotated ClipsDescendants does not clip")
+			t.eq(rows.Child.maxGraphemes, 4)
+			t.eq(rows.Preview.viewport3d.camera.fov, 30)
+			t.eq(#rows.Preview.viewport3d.parts, 1)
+			t.eq(rows.Blind.viewport3d, nil, "no CurrentCamera draws nothing")
+
+			t.eq(#snap.fx.highlights, 1)
+			local h = snap.fx.highlights[1]
+			t.eq(#h.parts, 2)
+			t.eq(h.fillTransparency, 1)
+			t.eq(h.alwaysOnTop, false)
+
+			local bb = snap.fx.billboards[1]
+			local studPixels = 720 / (2 * math.tan(math.rad(35))) / 20
+			t.eq(bb.canvasSize, { math.round(10 + 2 * studPixels), math.round(4 + studPixels) })
+			t.eq(bb.sizeOffset, { 0, 0.5 })
+			t.eq(#bb.items, 2)
+			t.eq(bb.items[2].rect[2], bb.canvasSize[2] / 2)
 		end)
 	end)
 
