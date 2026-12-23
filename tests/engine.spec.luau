@@ -2558,6 +2558,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				local ref = Instance.new("ObjectValue", workspace)
 				ref.Name, ref.Value = "Ref", arena.Trophy
 				Instance.new("Folder", workspace).Name = "Tiles"
+				Instance.new("Part", game:GetService("ReplicatedStorage")).Name = "Cap"
 			]])
 			sim:step()
 			client:eval([[
@@ -2565,7 +2566,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				_G.trophy:SetAttribute("Mine", true)
 				_G.label = Instance.new("Folder", _G.trophy)
 				workspace.Tiles.ChildAdded:Connect(function(tile)
-					table.insert(_G.log, "handle" .. tile.Handle.Value.Position.X)
+					table.insert(_G.log, "handle" .. tile.Handle.Value.Position.X .. tostring(tile:FindFirstChild("Cap")))
 				end)
 				game:GetService("CollectionService"):GetInstanceAddedSignal("Pickup"):Connect(function(item)
 					table.insert(_G.log, item:GetAttribute("Cost"))
@@ -2591,6 +2592,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 					handle.Parent = workspace
 					local ref = Instance.new("ObjectValue")
 					ref.Name, ref.Value, ref.Parent = "Handle", handle, tile
+					game:GetService("ReplicatedStorage").Cap.Parent = tile
 					workspace:BulkMoveTo({ tile }, { CFrame.new(80, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)
 				end)
 				local tile = Instance.new("Part")
@@ -2608,7 +2610,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.ok(client:eval("return workspace.Trophy == _G.trophy and workspace.Ref.Value == _G.trophy"), "a rescued item stays the same object")
 			t.eq(client:eval("return workspace:FindFirstChild('Arena')"), nil)
 			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 80)
-			t.eq(client:eval("return table.concat(_G.log, ',')"), "handle90,37,Wolf1")
+			t.eq(client:eval("return table.concat(_G.log, ',')"), "handle90Cap,37,Wolf1")
 			t.ok(client:eval([[
 				return _G.label.Parent == _G.trophy and _G.trophy:GetAttribute("Mine") and _G.trophy:GetAttribute("Saved")
 			]]), "it keeps what the client put on it and hears what it missed")
@@ -2622,9 +2624,42 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.eq(client:eval("return table.concat({ tostring(workspace.Trophy == _G.trophy), workspace.Trophy.Value, #workspace.Trophy:GetTags() }, ' ')"), "true 7 0", "out and back in one go")
+			client:eval("workspace.Ref.Changed:Connect(function(value) _G.seen = value:GetFullName() end)")
+			sim:evalServer([[
+				local ref = workspace.Ref
+				ref.Parent = nil
+				ref.Value = Instance.new("Part")
+				ref.Value.Name = "Backup"
+				ref.Value.Parent = ref
+				ref.Parent = workspace
+				for i = 1, 5 do
+					local gone = Instance.new("Folder", workspace)
+					gone:AddTag("Gone")
+				end
+			]])
+			sim:step()
+			t.eq(client:eval("return _G.seen"), "Workspace.Ref.Backup")
+			sim:evalServer("for _, gone in game:GetService('CollectionService'):GetTagged('Gone') do gone:Destroy() end")
+			sim:step()
+			for _, away in client.away do
+				for key in away do t.eq(key, "applied", "a finished removal keeps no instance alive") end
+			end
 			sim:evalServer("workspace:BulkMoveTo({ workspace.Tiles.Tile }, { CFrame.new(90, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)")
 			sim:step()
 			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 90, "a quiet bulk move reaches clients")
+			client:eval([[
+				workspace.Trophy:GetAttributeChangedSignal("Broken"):Connect(function() _G.trophy:Destroy() end)
+			]])
+			sim:evalServer([[
+				local trophy = workspace.Trophy
+				trophy.Parent = nil
+				trophy:SetAttribute("Broken", true)
+				trophy.Parent = workspace
+				workspace.Tiles.Tile:SetAttribute("Cost", 5)
+			]])
+			sim:step()
+			t.eq(client:eval("return tostring(workspace:FindFirstChild('Trophy')) .. workspace.Tiles.Tile:GetAttribute('Cost')"), "nil5",
+				"a client that destroys what is coming back still gets later changes")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()

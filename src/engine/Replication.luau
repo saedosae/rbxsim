@@ -121,13 +121,18 @@ local function materialize(client,entries)
 			pair(client,src,copy)
 		end
 	end
+	local missed,references={},{}
 	for _,item in entries do
 		local src=item.obj
 		local dest=map[src]
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
 		if item.missed and not item.created then
 			-- The client still has this object, with its own changes: it needs only what it missed.
-			for _,change in item.missed do apply(change) end
+			for _,change in item.missed do
+				local value=change.value
+				local later=type(value)=="table" and rawget(value,"__rbxType")=="Instance"
+				table.insert(if later then references else missed,change)
+			end
 			continue
 		end
 		for k,v in item.props do
@@ -142,6 +147,8 @@ local function materialize(client,entries)
 		dest.__attributes=item.attrs
 		for _,tag in item.tags do dest:AddTag(tag) end
 	end
+	-- Listeners run from here on, so every new object has its values by now.
+	for _,change in missed do apply(change) end
 	-- Attach each sibling list in source order before exposing its parent.
 	local children={}
 	for _,item in entries do
@@ -152,11 +159,13 @@ local function materialize(client,entries)
 	end
 	local function attach(parent)
 		for _,dest in children[parent] or {} do
-			if dest.Parent~=map[parent] then dest.Parent=map[parent] end
+			-- A client listener may have destroyed it by now.
+			if not dest.__destroyed and dest.Parent~=map[parent] then dest.Parent=map[parent] end
 		end
 	end
 	for i=#entries,1,-1 do attach(entries[i].obj) end
 	if entries[1] and not client.roots[entries[1].obj] then attach(entries[1].parent) end
+	for _,change in references do apply(change) end
 	resolve(client)
 end
 
@@ -197,6 +206,12 @@ function Replication:_sendFirst(client,obj)
 	local item=client.placing[obj]
 	if item then self:_send(item.all[1].change) end
 end
+-- Until then the client still has what was moved in at its old place, so other moves must wait for it.
+function Replication:_sendMoved(client)
+	for _,change in self.open do
+		if change.moved and change.client==client then self:_send(change) end
+	end
+end
 function Replication:_sendOpen()
 	local open=self.open
 	self.open={}
@@ -222,7 +237,19 @@ function Replication:mutate(kind,obj,key,value)
 			local replica=client.serverToClient[obj]
 			if client.sent[obj] and not (replica and replica.__destroyed) then
 				self:_sendFirst(client,obj)
+				local host=client.placing[key]
+				if host and not host.moved and not host.all[1].change.queued then
+					if client.placing[obj] then settle(client,{client.placing[obj]}) end
+					-- Its state is for a client that lost its replica; settle takes it.
+					local item={obj=obj,parent=key,all=host.all,missed={},moved=true,changed=true}
+					capture(item)
+					host.all[1].change.moved=true
+					client.placing[obj]=item
+					table.insert(host.all,item)
+					continue
+				end
 				self:_sendFirst(client,key)
+				self:_sendMoved(client)
 				table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=key})
 				continue
 			end
@@ -255,6 +282,7 @@ function Replication:mutate(kind,obj,key,value)
 			continue
 		elseif kind=="parent" or kind=="destroy" then
 			away={}
+			self:_sendMoved(client)
 			local nodes=obj:_rawDescendants()
 			table.insert(nodes,obj)
 			for _,node in nodes do
@@ -262,10 +290,13 @@ function Replication:mutate(kind,obj,key,value)
 				if client.placing[node] then settle(client,{client.placing[node]}) end
 				client.sent[node],client.away[node]=nil,away
 			end
-		elseif client.placing[obj] and kind~="emit" then
-			client.placing[obj].changed=true
-			continue
-		else self:_sendFirst(client,obj) end
+		elseif client.placing[obj] and not client.placing[obj].moved then
+			if kind~="emit" then
+				client.placing[obj].changed=true
+				continue
+			end
+			self:_sendFirst(client,obj)
+		end
 		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,away=away,moves=rawget(obj,"__moves")})
 	end
 	return placing
@@ -280,6 +311,10 @@ function apply(change)
 		if map[obj]~=dest and obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
 		return
 	end
+	if change.away then
+		table.clear(change.away)
+		change.away.applied=true
+	end
 	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
 	if kind=="reparent" then
 		if not dest.__destroyed then dest.Parent=map[key] end
@@ -287,7 +322,6 @@ function apply(change)
 		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
 		local nodes=dest:_rawDescendants()
 		table.insert(nodes,1,dest)
-		if change.away then change.away.applied=true end
 		-- What the server has sent again since is on its way back: take it out and keep it, with
 		-- whatever this client put inside.
 		local kept={}
@@ -342,8 +376,8 @@ function Replication:flushJoin(client)
 	for _,change in due do apply(change) end
 end
 
-function Replication:flush()
-	self:_sendOpen()
+function Replication:flush(keepOpen)
+	if not keepOpen then self:_sendOpen() end
 	-- Sim time is monotonic and latency is fixed. Keep future entries in place.
 	local queue,now=self.queue,self.world.scheduler.now+1e-9
 	local tail=#queue
@@ -402,7 +436,10 @@ local function route(self,client,remote,toServer,invoke,...)
 	assert(client and not client.removed,"Player is not connected")
 	local map=if toServer then client.clientToServer else client.serverToClient
 	local scheduler=self.world.scheduler
-	if not toServer and self.latency==0 and (#self.queue>0 or #self.open>0) then self:flush() end
+	if not toServer and self.latency==0 and (#self.queue>0 or #self.open>0) then
+		-- An event is delivered later; only an invocation needs unfinished objects now.
+		self:flush(not invoke)
+	end
 	local identity=setmetatable({},{__index=function(_,key) return key end})
 	local original=transfer(table.pack(...),identity)
 	-- Bounded: a busy game logs millions of calls in a long soak run.
