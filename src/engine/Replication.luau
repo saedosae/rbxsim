@@ -284,6 +284,15 @@ function Replication:_sendOpen()
 	self.open={}
 	for _,change in open do self:_send(change) end
 end
+-- Like snapshot, this stops at what the client has: its contents travel by themselves.
+function Replication:_sendBelow(client,obj)
+	for _,child in obj:GetChildren() do
+		local replica=client.serverToClient[child]
+		local kept=client.sent[child] and not (replica and replica.__destroyed)
+		self:_sendFirst(client,child)
+		if not kept then self:_sendBelow(client,child) end
+	end
+end
 function Replication:mutate(kind,obj,key,value)
 	if type(value)=="function" or hiddenSource(key,obj) then return end
 	local placing
@@ -333,8 +342,8 @@ function Replication:mutate(kind,obj,key,value)
 				self:_shift(client,obj,key)
 				continue
 			end
-			-- A new copy takes everything below along; what is on its way there goes first.
-			if replica then for _,node in obj:_rawDescendants() do self:_sendFirst(client,node) end end
+			-- The new copy lists these as well: what is still on its way goes first.
+			if replica then self:_sendBelow(client,obj) end
 			entries=snapshot(client,obj)
 			placing=placing or {}
 			placing[client]=entries

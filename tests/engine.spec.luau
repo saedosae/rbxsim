@@ -2558,6 +2558,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				local ref = Instance.new("ObjectValue", workspace)
 				ref.Name, ref.Value = "Ref", arena.Trophy
 				Instance.new("Folder", workspace).Name = "Tiles"
+				Instance.new("Folder", workspace).Name = "Bag"
 				Instance.new("Part", game:GetService("ReplicatedStorage")).Name = "Cap"
 			]])
 			sim:step()
@@ -2885,6 +2886,23 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.eq(client:eval("return workspace.Camps.Squad.Gem:GetAttribute('Worth')"), 5, "a new copy of the holder does not cost a new item its later changes")
+			client:eval([[
+				workspace.Camps.Squad:Destroy()
+				workspace.Bag.ChildAdded:Connect(function(gem)
+					_G.gem = `{workspace:FindFirstChild("Bag", true)} {gem.Parent.Parent} {gem:GetAttribute("Worth")}`
+				end)
+			]])
+			sim:evalServer([[
+				local squad, bag = workspace.Camps.Squad, workspace.Bag
+				bag.Parent = squad
+				bag.ChildAdded:Once(function(gem)
+					squad.Parent = workspace.Field
+					gem:SetAttribute("Worth", 7)
+				end)
+				Instance.new("Folder", bag)
+			]])
+			sim:step()
+			t.eq(client:eval("return _G.gem"), "Bag Squad 7", "what the client kept arrives in the new copy before its new contents")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
