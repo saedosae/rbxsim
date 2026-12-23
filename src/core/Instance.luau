@@ -20,6 +20,7 @@ local events = {
 	ClickDetector="MouseClick RightMouseClick MouseHoverEnter MouseHoverLeave",
 	ProximityPrompt="Triggered TriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 	Player="CharacterAdded CharacterRemoving Chatted Idled",
+	Tool="Equipped Unequipped Activated Deactivated",
 	Explosion="Hit", ProximityPromptService="PromptTriggered PromptTriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded",
 }
 local eventCache = {}
@@ -63,7 +64,7 @@ end
 -- change in turn arrives after it.
 local function replicate(self, ...)
 	local callback = self.__ctx.onReplicate
-	return if callback then callback(self, ...) else nil
+	if callback then callback(self, ...) end
 end
 
 function Instance.new(className, context)
@@ -170,9 +171,10 @@ function Methods:WaitForChild(name, timeout)
 	if found or (timeout and timeout <= 0) then return found end
 	local scheduler = assert(self.__ctx.scheduler, "WaitForChild requires a scheduler")
 	local thread = assert(coroutine.running(), "WaitForChild requires a coroutine")
-	local connection, destroying, timer, token
+	local connection, renamed, destroying, timer, token
 	local function cleanup()
 		connection:Disconnect()
+		renamed:Disconnect()
 		destroying:Disconnect()
 		scheduler:clearWait(token)
 		if timer and timer ~= coroutine.running() then scheduler:cancel(timer) end
@@ -181,9 +183,13 @@ function Methods:WaitForChild(name, timeout)
 		cleanup()
 		scheduler:resumeThread(thread, child)
 	end
-	connection = self.ChildAdded:Connect(function(child)
-		if child.Name == name then finish(child) end
-	end)
+	local function check(child)
+		if child.Name ~= name then return end
+		cleanup()
+		scheduler:defer(thread, child)
+	end
+	connection = self.ChildAdded:Connect(check)
+	renamed = signal(self, self.__signals, "__ChildRenamed"):Connect(check)
 	-- Destroying the parent does not wake the waiter: it times out, or never resumes.
 	destroying = self.Destroying:Connect(function()
 		if not timeout then cleanup() end
@@ -240,28 +246,145 @@ local function trackHighlight(self, parent)
 	end
 end
 
+local function dropGrip(tool)
+	local grip = rawget(tool, "__grip")
+	rawset(tool, "__grip", nil)
+	if grip then grip:Destroy() end
+end
+
 local function changed(self, key, value, old)
-	fire(self.__propSignals, key)
 	if self:IsA("ValueBase") then
 		if key == "Value" then fire(self.__signals, "Changed", value) end
 	else
 		fire(self.__signals, "Changed", key)
 	end
+	fire(self.__propSignals, key)
+	if key == "Name" and self.Parent then fire(self.Parent.__signals, "__ChildRenamed", self) end
 	if key == "Health" and self:IsA("Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
 		if old > 0 and value <= 0 then
-			fire(self.__signals, "Died")
-			local onDied = self.__ctx.onDied
-			if onDied then onDied(self) end
+			local function die()
+				if self.__destroyed then return end
+				fire(self.__signals, "Died")
+				for _, item in if self.Parent then self.Parent:GetChildren() else {} do
+					if item.__className == "Tool" then dropGrip(item) end
+				end
+				local onDied = self.__ctx.onDied
+				if onDied then onDied(self) end
+			end
+			if self.__ctx.scheduler then self.__ctx.scheduler:defer(die) else die() end
 		end
 	end
 end
 
-local function notifyAncestors(node, event, nodes)
+local function listening(node, event)
+	local out = {}
 	while node do
-		for _, descendant in nodes do fire(node.__signals, event, descendant) end
-		node = node.Parent
+		local sig = node.__signals[event]
+		if sig and #sig.connections > 0 then table.insert(out, sig) end
+		node = rawget(node, "__parent")
 	end
+	return out
+end
+
+local function announce(node, signals, onTag, added)
+	for _, sig in signals do sig:Fire(node) end
+	if onTag and next(node.__tags) then
+		for _, tag in node:GetTags() do onTag(node, tag, added) end
+	end
+	if #node.__children == 0 then return end
+	for _, child in table.clone(node.__children) do
+		if rawget(child, "__parent") == node then announce(child, signals, onTag, added) end
+	end
+end
+
+local function isLive(node, game)
+	while node do
+		if node == game then return true end
+		node = rawget(node, "__parent")
+	end
+	return false
+end
+
+local function makeGrip(tool, handle)
+	local ctx, holder = tool.__ctx, rawget(tool, "__holder")
+	if ctx.vmRole == "client" or not handle or not ctx.scheduler then return end
+	ctx.scheduler:defer(function()
+		local humanoid = holder:FindFirstChildOfClass("Humanoid")
+		local arm = holder:FindFirstChild("Right Arm") or holder:FindFirstChild("RightHand")
+		if rawget(tool, "__holder") ~= holder or rawget(tool, "__grip") or handle.Parent ~= tool or not arm
+			or not humanoid or humanoid.Health <= 0 then return end
+		local weld = Instance.new("Weld", ctx)
+		weld.Name = "RightGrip"
+		weld.Part0, weld.Part1 = arm, handle
+		weld.C0, weld.C1 = CF.new(0, -1, 0) * CF.Angles(-math.pi / 2, 0, 0), tool.Grip
+		weld.Parent = arm
+		rawset(tool, "__grip", weld)
+	end)
+end
+
+local function waitForPickup(tool, handle)
+	local ctx = tool.__ctx
+	if ctx.vmRole ~= "server" or rawget(tool, "__pickup") or not handle or tool.Parent ~= ctx.workspace then return end
+	rawset(tool, "__pickup", handle.Touched:Connect(function(hit)
+		if ctx.scheduler:clock() - (rawget(tool, "__droppedAt") or -math.huge) < 0.07 then return end
+		local character = hit.Parent
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 and tool.Parent == ctx.workspace and not character:FindFirstChildOfClass("Tool") and ctx.vm.services.Players:GetPlayerFromCharacter(character) then
+			humanoid:EquipTool(tool)
+		end
+	end))
+end
+
+local function updateTool(tool, arriving)
+	local ctx = tool.__ctx
+	local parent, held = tool.Parent, rawget(tool, "__holder")
+	local handle = tool:FindFirstChild("Handle")
+	if handle and not handle:IsA("BasePart") then handle = nil end
+	local ready = parent ~= nil and (handle ~= nil or not tool.RequiresHandle)
+		and parent:FindFirstChildOfClass("Humanoid") ~= nil
+	local pickup = rawget(tool, "__pickup")
+	if pickup and parent ~= ctx.workspace then
+		pickup:Disconnect()
+		rawset(tool, "__pickup", nil)
+	end
+	if held and not (ready and parent == held) then
+		rawset(tool, "__holder", nil)
+		dropGrip(tool)
+		if handle and ctx.vmRole ~= "client" then handle.CanCollide = true end
+		if ctx.scheduler then rawset(tool, "__droppedAt", ctx.scheduler:clock()) end
+		fire(tool.__signals, "Unequipped")
+		held = nil
+	end
+	if not arriving then return end
+	if ready and not held and ctx.workspace and isLive(parent, ctx.workspace) then
+		rawset(tool, "__holder", parent)
+		if handle and ctx.vmRole ~= "client" then handle.CanCollide = false end
+		makeGrip(tool, handle)
+		ctx.toolMouse = ctx.toolMouse or Instance.new("Mouse", ctx)
+		fire(tool.__signals, "Equipped", ctx.toolMouse)
+	end
+	waitForPickup(tool, handle)
+end
+
+local function announceAncestry(node, moved, parent)
+	if #node.__children > 0 then
+		for _, child in table.clone(node.__children) do
+			if rawget(child, "__parent") == node then announceAncestry(child, moved, parent) end
+		end
+	end
+	fire(node.__signals, "AncestryChanged", moved, parent)
+	if node.__className == "Tool" then updateTool(node, true) end
+end
+
+local function refused(self, parent)
+	if not rawget(self, "__parentChanging") then return false end
+	local onWarn = self.__ctx.onWarn
+	if onWarn then
+		onWarn(string.format("Something unexpectedly tried to set the parent of %s to %s while trying to set the parent of %s. Current parent is %s.",
+			self.Name, if parent then parent.Name else "NULL", self.Name, if self.Parent then self.Parent.Name else "NULL"))
+	end
+	return true
 end
 
 -- Tell a physics index which nodes to look at again. Past the size of the index a rebuild is
@@ -272,28 +395,34 @@ function Instance.markSpatial(index, nodes)
 	if index.pendingCount > index.size + 1000 then index.pending = nil else table.insert(index.pending, nodes) end
 end
 
-local function setParent(self, parent, silent)
+local function setParent(self, parent, silent, destroying)
 	local old = self.Parent
 	if old == parent then return end
 	assert(not parent or (type(parent) == "table" and rawget(parent,"__rbxType") == "Instance"), "invalid Parent")
-	if parent and self.__destroyed then
-		error(string.format("The Parent property of %s is locked, current parent: NULL, new parent %s", self.Name, parent.Name), 3)
+	if parent and self.__destroyed or rawget(self, "__destroying") and not self.__destroyed then
+		error(string.format("The Parent property of %s is locked, current parent: %s, new parent %s", self.Name,
+			if old then old.Name else "NULL", if parent then parent.Name else "NULL"), 3)
 	end
 	assert(not parent or (self ~= parent and not parent:IsDescendantOf(self)), "cyclic Parent")
-	assert(not self.__parentChanging, "recursive Parent change")
-	local nodes = collect(self, {self})
+	local holder = if destroying then nil else old
+	while holder do
+		if rawget(holder, "__destroying") then error("trying to set locked parent!", 3) end
+		holder = rawget(holder, "__parent")
+	end
+	if refused(self, parent) then return end
 	rawset(self, "__parentChanging", true)
+	local onTag = self.__ctx.onTag
+	if onTag and isLive(old, self.__ctx.game) == isLive(parent, self.__ctx.game) then onTag = nil end
 	if old then
 		if not silent then
-			notifyAncestors(old, "DescendantRemoving", nodes)
-			-- A handler may have added or taken parts.
-			nodes = collect(self, {self})
+			local signals = listening(old, "DescendantRemoving")
+			if #signals > 0 or onTag then announce(self, signals, onTag, false) end
 		end
 		table.remove(old.__children, table.find(old.__children, self))
 	end
+	local nodes = collect(self, {self})
 	rawset(self, "__parent", parent)
 	if parent then table.insert(parent.__children, self) end
-	rawset(self, "__parentChanging", nil)
 	-- Scoped invalidation: VFX folders, values and GUI reparenting skip the spatial rebuild,
 	-- and non-GUI trees skip the layout cache flush.
 	local scripts, wantScripts = nil, parent ~= nil and self.__ctx.onScriptParented ~= nil
@@ -323,19 +452,26 @@ local function setParent(self, parent, silent)
 	end
 	if gui then invalidate(self, "Parent") end
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
-	if silent then return end
-	local placing = replicate(self, "parent", parent)
+	if silent then
+		rawset(self, "__parentChanging", nil)
+		return
+	end
+	replicate(self, "parent", parent)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
+		local signals = listening(parent, "DescendantAdded")
+		if #signals > 0 or onTag then announce(self, signals, onTag, true) end
 		fire(parent.__signals, "ChildAdded", self)
-		notifyAncestors(parent, "DescendantAdded", nodes)
 	end
-	-- Every descendant hears which instance moved and where to, not its own parent.
-	for _, node in nodes do fire(node.__signals, "AncestryChanged", self, parent) end
+	if self.__className == "Tool" then updateTool(self) end
+	announceAncestry(self, self, parent)
+	if self.__props.Name == "Handle" then
+		if old and old.__className == "Tool" then updateTool(old) end
+		if parent and parent.__className == "Tool" then updateTool(parent, true) end
+	end
 	changed(self, "Parent", parent, old)
+	rawset(self, "__parentChanging", nil)
 	mutate(self, "parent", parent, old)
-	-- After the tag listeners, which mutate runs.
-	if placing then replicate(self, "placed", placing) end
 	if scripts then
 		for _, node in scripts do self.__ctx.onScriptParented(node) end
 	end
@@ -359,8 +495,15 @@ function Methods:SetAttribute(key, value)
 	if old == value then return end
 	self.__attributes[key] = value
 	replicate(self, "attr", key, value)
-	fire(self.__attrSignals, key)
 	fire(self.__signals, "AttributeChanged", key)
+	fire(self.__attrSignals, key)
+	mutate(self, "attr", key, value, old)
+end
+function Instance.receiveAttribute(self, key, value)
+	local old = self.__attributes[key]
+	self.__attributes[key] = value
+	fire(self.__signals, "AttributeChanged", key)
+	fire(self.__attrSignals, key)
 	mutate(self, "attr", key, value, old)
 end
 function Methods:GetAttributeChangedSignal(key) return signal(self, self.__attrSignals, key) end
@@ -398,20 +541,30 @@ function Methods:AddTag(tag) tagChange(self, tag, true) end
 function Methods:RemoveTag(tag) tagChange(self, tag, false) end
 
 function Methods:ClearAllChildren()
-	for _, child in self:GetChildren() do child:Destroy() end
+	local children = self:GetChildren()
+	for i = #children, 1, -1 do children[i]:Destroy() end
 end
 
 function Methods:Destroy()
 	if self.__destroyed or self.__destroying then return end
 	rawset(self, "__destroying", true)
 	fire(self.__signals, "Destroying")
-	self.__destroyed = true
-	setParent(self, nil)
-	self:ClearAllChildren()
-	for _, tag in self:GetTags() do self:RemoveTag(tag) end
-	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
-		for _, sig in dict do sig:Destroy() end
+	local stays = refused(self, nil)
+	if not stays then
+		self.__destroyed = true
+		setParent(self, nil, false, true)
 	end
+	rawset(self, "__destroying", nil)
+	for _, child in self:GetChildren() do child:Destroy() end
+	if not stays then
+		for _, tag in self:GetTags() do self:RemoveTag(tag) end
+	end
+	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
+		for _, sig in dict do
+			if stays then sig:DisconnectAll() else sig:Destroy() end
+		end
+	end
+	if stays then return end
 	replicate(self, "destroy")
 	mutate(self, "destroy")
 end
@@ -490,6 +643,7 @@ local methodClasses = {
 	FireServer="BaseRemoteEvent", FireClient="BaseRemoteEvent", FireAllClients="BaseRemoteEvent",
 	InvokeServer="RemoteFunction", InvokeClient="RemoteFunction", Emit="ParticleEmitter", Clear="ParticleEmitter Trail",
 	Move="Humanoid Player", MoveTo="Humanoid Model", GetState="Humanoid", ChangeState="Humanoid", TakeDamage="Humanoid",
+	EquipTool="Humanoid", UnequipTools="Humanoid", Activate="Tool", Deactivate="Tool",
 }
 local methodCache = {}
 local function methodFor(className, key)
@@ -632,6 +786,23 @@ local function setKind(className)
 	end
 	return kind
 end
+function Instance.setCharacter(player, character, respawned)
+	local props = player.__props
+	local old = props.Character
+	if old and not respawned then
+		fire(player.__signals, "CharacterRemoving", old)
+		local workspace = player.__ctx.workspace
+		if player.__ctx.vmRole == "server" and workspace and old:IsDescendantOf(workspace) then old.Parent = nil end
+	end
+	props.Character = character
+	replicate(player, "prop", "Character", character)
+	if character then fire(player.__signals, "CharacterAdded", character) end
+	changed(player, "Character", character, old)
+	mutate(player, "prop", "Character", character, old)
+end
+
+local partMoved = {"AssemblyCenterOfMass", "Orientation", "Rotation"}
+local attachmentMoved = {"Orientation", "Rotation"}
 function Methods:_rawSet(key, value, silent)
 	value = D.fromRoblox(value)
 	if key == "Parent" then return setParent(self, value, silent) end
@@ -649,7 +820,8 @@ function Methods:_rawSet(key, value, silent)
 		rawset(self, "__pinned", false)
 	end
 	if old == value then return end
-	local updates = {}
+	if key == "Character" and self.__className == "Player" and not silent then return Instance.setCharacter(self, value) end
+	local updates, moved = {}, false
 	local function sync(k, v)
 		if k ~= key and props[k] ~= v then
 			table.insert(updates, {k, v, props[k]})
@@ -671,17 +843,9 @@ function Methods:_rawSet(key, value, silent)
 		elseif key == "AssemblyAngularVelocity" then sync("RotVelocity", value)
 		end
 		if cf then
-			local before = props.CFrame
 			sync("CFrame", cf)
 			sync("Position", cf.Position)
-			if not silent then
-				for name, angles in angleKeys do
-					if name ~= key and (self.__propSignals[name] or self.__signals.Changed) then
-						local was, now = angles(before), angles(cf)
-						if was ~= now then table.insert(updates, {name, now, was}) end
-					end
-				end
-			end
+			moved = true
 		end
 	elseif kind == "Sound" and (key == "Playing" or key == "IsPlaying") then
 		sync("Playing", value)
@@ -695,8 +859,21 @@ function Methods:_rawSet(key, value, silent)
 	if isGui(self.__className) then invalidate(self, key) end
 	if not silent then
 		replicate(self, "prop", key, value, old)
-		changed(self, key, value, old)
-		for _, update in updates do changed(self, table.unpack(update)) end
+		if moved then
+			changed(self, "CFrame")
+			changed(self, "Position")
+			for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
+				if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
+			end
+		else
+			changed(self, key, value, old)
+			for _, update in updates do changed(self, table.unpack(update)) end
+			if key == "Grip" and rawget(self, "__grip") then rawget(self, "__grip").C1 = value end
+			if key == "Size" and kind == "Spatial" then
+				changed(self, "AssemblyMass")
+				changed(self, "Mass")
+			end
+		end
 		mutate(self, "prop", key, value, old)
 	end
 	if kind == "Script" and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
@@ -825,6 +1002,48 @@ end
 function Methods:TakeDamage(amount)
 	if self.Parent and self.Parent:FindFirstChildOfClass("ForceField") then return end
 	self.Health -= amount
+end
+local function relay(self, act, arg)
+	local router = self.__ctx.remoteRouter
+	if router then router:relay(self, act, arg) end
+end
+local function unequip(humanoid)
+	local character = humanoid.Parent
+	if not character then return end
+	local services = humanoid.__ctx.vm and humanoid.__ctx.vm.services
+	local player = services and services.Players:GetPlayerFromCharacter(character)
+	local pack = player and player:FindFirstChildOfClass("Backpack")
+	for _, tool in character:GetChildren() do
+		if tool.__className == "Tool" then tool.Parent = pack end
+	end
+end
+local function equip(humanoid, tool)
+	if not humanoid.Parent or not tool then return end
+	unequip(humanoid)
+	tool.Parent = humanoid.Parent
+end
+function Methods:EquipTool(tool)
+	if type(tool) ~= "table" or rawget(tool, "__rbxType") ~= "Instance" or tool.__className ~= "Tool" then return end
+	equip(self, tool)
+	if self.__ctx.vmRole == "client" then relay(self, equip, tool) end
+end
+function Methods:UnequipTools()
+	unequip(self)
+	if self.__ctx.vmRole == "client" then relay(self, unequip) end
+end
+local function activate(tool)
+	if rawget(tool, "__holder") and tool.Enabled then fire(tool.__signals, "Activated") end
+end
+local function deactivate(tool)
+	if rawget(tool, "__holder") then fire(tool.__signals, "Deactivated") end
+end
+function Methods:Activate()
+	activate(self)
+	relay(self, activate)
+end
+function Methods:Deactivate()
+	deactivate(self)
+	relay(self, deactivate)
 end
 function Methods:Move(dir, relative)
 	local workspace = self.__ctx.workspace

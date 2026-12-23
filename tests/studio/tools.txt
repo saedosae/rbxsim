@@ -1,0 +1,90 @@
+rig = R15
+equip A S| char+A; A.Ancestry Char; A.Equipped(Instance) parent=Char grip=false; returned
+equip A C| char+A; A.Ancestry Char; A.Equipped(Mouse) parent=Char grip=false
+grip A = Weld in RightHand p0=RightHand p1=Handle C0=0.00, -0.16, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+equip A again S| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; char+A; A.Ancestry Char; A.Equipped(Instance) parent=Char grip=false; returned
+equip A again C| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; char+A; A.Ancestry Char; A.Equipped(Mouse) parent=Char grip=false
+equip B over A S| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; char+B; B.Ancestry Char; B.Equipped(Instance) parent=Char grip=false; returned
+equip B over A C| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; char+B; B.Ancestry Char; B.Equipped(Mouse) parent=Char grip=false
+where = Backpack Char
+activate on server S| B.Activated; returned
+activate on server C| B.Activated
+unequip S| bag+B; B.Unequipped parent=Backpack; B.Ancestry Backpack; returned
+unequip C| bag+B; B.Unequipped parent=Backpack; B.Ancestry Backpack
+grip after = none
+unequip nothing S| returned
+unequip nothing C|
+parent A to char S| char+A; A.Ancestry Char; A.Equipped(Instance) parent=Char grip=false; returned
+parent A to char C| char+A; A.Ancestry Char; A.Equipped(Mouse) parent=Char grip=false
+grip A = Weld in RightHand p0=RightHand p1=Handle C0=0.00, -0.16, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+parent B to char too S| char+B; B.Ancestry Char; B.Equipped(Instance) parent=Char grip=true; returned
+parent B to char too C| char+B; B.Ancestry Char; B.Equipped(Mouse) parent=Char grip=true
+where = Char Char Weld in RightHand p0=RightHand p1=Handle C0=0.00, -0.16, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+parent A to bag S| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; returned
+parent A to bag C| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack
+grip = Weld in RightHand p0=RightHand p1=Handle C0=0.00, -0.16, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+unequip rest S| bag+B; B.Unequipped parent=Backpack; B.Ancestry Backpack; returned
+unequip rest C| bag+B; B.Unequipped parent=Backpack; B.Ancestry Backpack
+equip NoHandle S| char+NoHandle; NoHandle.Ancestry Char; returned
+equip NoHandle C| char+NoHandle; NoHandle.Ancestry Char
+where = Char none
+equip Free S| bag+NoHandle; NoHandle.Ancestry Backpack; char+Free; Free.Ancestry Char; Free.Equipped(Instance) parent=Char grip=false; returned
+equip Free C| bag+NoHandle; NoHandle.Ancestry Backpack; char+Free; Free.Ancestry Char; Free.Equipped(Mouse) parent=Char grip=false
+where = Char Backpack none
+unequip Free S| bag+Free; Free.Unequipped parent=Backpack; Free.Ancestry Backpack; returned
+unequip Free C| bag+Free; Free.Unequipped parent=Backpack; Free.Ancestry Backpack
+client equip A = after parent=Char
+client equip A S| char+A; A.Ancestry Char; A.Equipped(Instance) parent=Char grip=false
+client equip A C| char+A; A.Ancestry Char; A.Equipped(Mouse) parent=Char grip=false
+where = Char Weld in RightHand p0=RightHand p1=Handle C0=0.00, -0.16, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+client activate = ok
+client activate A S| A.Activated
+client activate A C| A.Activated
+client unequip = ok
+client unequip S| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack
+client unequip C| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack
+where = Backpack
+equip from workspace S| char+Ground; Ground.Ancestry Char; Ground.Equipped(Instance) parent=Char grip=false; returned
+equip from workspace C| char+Ground
+where = Char
+equip from nil S| bag+Ground; Ground.Unequipped parent=Backpack; Ground.Ancestry Backpack; char+Loose; Loose.Ancestry Char; Loose.Equipped(Instance) parent=Char grip=false; returned
+equip from nil C| bag+Ground; char+Loose
+where = Backpack Char
+destroy equipped S| Loose.Unequipped parent=nil; Loose.Ancestry nil; returned
+destroy equipped C|
+grip = none
+equip nil arg S| returned
+equip nil arg C|
+equip a part S| returned
+equip a part C|
+floor = Workspace
+npc = true
+npc equip S| NpcTool.Ancestry Npc; NpcTool.Equipped(Instance) parent=Npc grip=false; returned
+npc equip C|
+grip npc = Weld in Right Arm p0=Right Arm p1=Handle C0=0.00, -1.00, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+npc unequip S| NpcTool.Unequipped parent=nil; NpcTool.Ancestry nil; returned
+npc unequip C|
+where = nil
+npc parent S| NpcTool.Ancestry Npc; NpcTool.Equipped(Instance) parent=Npc grip=false; returned
+npc parent C|
+grip npc = Weld in Right Arm p0=Right Arm p1=Handle C0=0.00, -1.00, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.00, -1.00, 0.00 C1=0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 1.00
+child destroyed, parent moved = home=Home other=Other(c1) log=
+child destroyed, parent moved into new object = home=Home other=Other(New(c2) c1) log=
+destroyed, moved = home=Home other=Other(New(c2) c1) log=
+destroyed, attribute and new child = home=Home other=Other(New(c2) c1) log=
+then moved = home=Home other=Other(New(c2) c1) log=
+destroyed, to storage and later back = home=Home other=Other(New(c2) c1) log=
+unparented, moved = home=Home other=Other(New(c2) c1 c6(Fx)) log=
+storage and back in one step = home=Home other=Other(New(c2) c1 c6(Fx) c7(Fx)) log=
+storage and back later = home=Home other=Other(New(c2) c1 c6(Fx) c7(Fx) c8(Fx)) log=
+nil and back in one step = home=Home other=Other(New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx)) log=
+child destroyed, child moved = home=Home(d1) other=Other(New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx)) log=
+new object, value and child after Parent = home=Home(d1) other=Other(New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx) e1[V=1](Kid)) log=desc e1 in Other; Other+e1[V=1]; desc Kid in e1
+new box, existing moved in, new child = home=Home(d1) other=Other(Box(e2(Fx In)) New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx) e1[V=1](Kid)) log=desc Box in Other; Other+Box; desc e2 in Box; desc Fx in e2; desc In in e2
+value, move, value = home=Home(d1) other=Other(Box(e2(Fx In)) New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx) e1[V=1](Kid) e3[V=2](Fx)) log=e3.V=2 in Home; desc e3 in Other; desc Fx in e3; Other+e3[V=2](Fx); e3 anc Other
+into unparented new box, value, then box shown = home=Home(d1) other=Other(Box(e2(Fx In)) Nb(e4[V=3](Fx)) New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx) e1[V=1](Kid) e3[V=2](Fx)) log=e4 anc nil; desc Nb in Other; Other+Nb; desc e4 in Nb; e4 anc Nb; desc Fx in e4
+new and destroyed at once = home=Home(d1) other=Other(Box(e2(Fx In)) Nb(e4[V=3](Fx)) New(c2) c1 c6(Fx) c7(Fx) c8(Fx) c9(Fx) e1[V=1](Kid) e3[V=2](Fx)) log=desc e5 in Other; Other+e5; Other-e5
+after death = Char grip=none
+death S|
+death C|
+respawned = new character=true same backpack=false tools= b in nil

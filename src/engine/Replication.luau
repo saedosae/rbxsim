@@ -2,6 +2,7 @@ local D = require("../core/Datatypes")
 local Instance=require("../core/Instance")
 local Replication={}
 Replication.__index=Replication
+local angled={Position=true,Orientation=true,Rotation=true}
 local roots={"Workspace","ReplicatedFirst","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService","ProximityPromptService"}
 
 -- Copy a value across the network boundary, mapping Instances to the receiving side.
@@ -13,13 +14,18 @@ local function transfer(value,map)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,queue={},head=1,open={},traffic={},trafficTotal=0,latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
+	return setmetatable({world=world,open={},queue={},head=1,merged={prop={},attr={},tag={},pose={}},traffic={},trafficTotal=0,
+		latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
+local private={PlayerGui=true,PlayerScripts=true,Backpack=true,StarterGear=true}
+local function hidden(client,obj)
+	return private[obj.__className] and obj.Parent~=client.serverPlayer
+end
 local function visible(client,obj)
 	while obj do
 		if client.roots[obj] then return true end
-		if (obj.ClassName=="PlayerGui" or obj.ClassName=="PlayerScripts" or obj.ClassName=="Backpack") and obj.Parent~=client.serverPlayer then return false end
+		if hidden(client,obj) then return false end
 		obj=obj.Parent
 	end
 	return false
@@ -36,420 +42,191 @@ local function receive(ctx,dest,key,value,assign)
 	if assign then dest[key]=value else dest:_rawSet(key,value) end
 	ctx.receiving,ctx.receivingKey,ctx.receivingValue=nil,nil,nil
 end
--- A new character announces itself, whether it or the reference to it arrives first.
-local function setCharacter(player,character)
-	if player.Character then player.CharacterRemoving:Fire(player.Character) end
-	player.Character=character
-	if character then player.CharacterAdded:Fire(character) end
+local function isInstance(value)
+	return type(value)=="table" and rawget(value,"__rbxType")=="Instance"
 end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
-	-- References that replicated before the instance they point at: see resolve.
-	local waiting=client.pendingRefs and client.pendingRefs[a]
-	if waiting then
-		client.pendingRefs[a]=nil
-		for _,ref in waiting do table.insert(client.arrived,{ref=ref,src=a,dest=b}) end
-	end
 end
--- What arrived is complete: let the references to it be seen. A character must be in place as well.
-local function resolve(client,placed)
-	local arrived=client.arrived
-	client.arrived={}
-	for _,item in arrived do
-		local ref=item.ref
-		if not placed and ref.key=="Character" then table.insert(client.arrived,item) continue end
-		if ref.dest.__destroyed or ref.src.__props[ref.key]~=item.src or ref.dest.__props[ref.key]~=nil then continue end
-		if ref.key=="Character" and ref.src:IsA("Player") then setCharacter(ref.dest,item.dest)
-		else receive(client.ctx,ref.dest,ref.key,item.dest) end
-	end
-end
--- Map a property value. A reference to an instance the client lacks is retried when it arrives.
 local function property(client,src,dest,key,value)
 	local mapped=transfer(value,client.serverToClient)
-	if mapped==nil and type(value)=="table" and rawget(value,"__rbxType")=="Instance" and not value.__destroyed then
-		client.pendingRefs=client.pendingRefs or setmetatable({},{__mode="k"})
-		local waiting=client.pendingRefs[value] or {}
-		client.pendingRefs[value]=waiting
+	if mapped==nil and isInstance(value) and not value.__destroyed then
+		local waiting=client.pendingRefs[value]
+		if not waiting then
+			waiting={}
+			client.pendingRefs[value]=waiting
+		end
 		table.insert(waiting,{src=src,dest=dest,key=key})
 	end
 	return mapped
 end
-
-local function capture(item)
-	local obj=item.obj
-	item.props,item.tags,item.attrs,item.moves=table.clone(obj.__props),obj:GetTags(),obj:GetAttributes(),rawget(obj,"__moves")
-end
--- What listeners change on an object while it is being placed belongs to its snapshot.
-local function settle(client,entries)
-	for _,item in entries do
-		if client.placing[item.obj]~=item then continue end
-		client.placing[item.obj]=nil
-		if item.changed then capture(item) end
+local function resolve(client,src,dest)
+	local waiting=client.pendingRefs[src]
+	if not waiting then return end
+	client.pendingRefs[src]=nil
+	for _,ref in waiting do
+		if ref.dest.__destroyed or ref.src.__props[ref.key]~=src then continue end
+		receive(client.ctx,ref.dest,ref.key,dest)
 	end
-end
--- Capture the tree at send time. Allocate all replicas before resolving cross references.
-local function snapshot(client,root)
-	local entries={}
-	local function add(obj)
-		if not visible(client,obj) then return end
-		-- Moved into a new object that has moved on itself: the client has this one.
-		local replica,kept=client.serverToClient[obj],client.sent[obj]
-		-- The client destroyed its copy: from here on it is about to get a new one.
-		if replica and replica.__destroyed then
-			client.serverToClient[obj],client.clientToServer[replica],kept=nil,nil,nil
-		end
-		client.sent[obj]=true
-		local away=client.away[obj]
-		client.away[obj]=nil
-		local item={obj=obj,parent=obj.Parent}
-		-- One that comes back before the client took it away only gets what it missed.
-		if away and not away.applied then item.missed,item.moved,item.back=away[obj] or {},true,true end
-		capture(item)
-		table.insert(entries,item)
-		if kept then item.moved,item.changed=true,true return end
-		for _,child in obj:GetChildren() do add(child) end
-	end
-	add(root)
-	return entries
-end
--- What a listener takes out of an unfinished object again was never part of it.
-function Replication:_withdraw(client,obj,shown)
-	local own=client.placing[obj]
-	if not own or own==own.all[1] or own.back or own.all[1].change.queued then return end
-	local out={own}
-	for _,node in if own.moved then {} else obj:_rawDescendants() do
-		local item=client.placing[node]
-		-- A new child of something the client has is on its way there by itself.
-		if item and item.all~=own.all then continue end
-		if item and item.moved and (item.back or not shown) then return end
-		if item then table.insert(out,item) end
-	end
-	for _,item in out do
-		item.gone=true
-		client.placing[item.obj]=nil
-		if not item.moved then client.sent[item.obj]=nil end
-	end
-end
--- Clients follow every move of an object they have. It is nowhere while its new parent is on its way.
-function Replication:_shift(client,obj,parent)
-	table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=parent})
-end
--- Changes to an object that is on its way back to a client. Replayed in the order they were made.
-function Replication:_wait(list,client,kind,obj,key,value)
-	self.waits=(self.waits or 0)+1
-	table.insert(list,{n=self.waits,client=client,kind=kind,obj=obj,key=key,value=value,moves=rawget(obj,"__moves")})
-end
-local apply
-local function materialize(client,entries)
-	local map=client.serverToClient
-	settle(client,entries)
-	local all=entries
-	entries={}
-	for _,item in all do
-		if not item.gone then table.insert(entries,item) end
-	end
-	for _,item in entries do
-		local src=item.obj
-		if map[src] and map[src].__destroyed then
-			client.clientToServer[map[src]]=nil
-			map[src]=nil
-		end
-		if not map[src] then
-			item.created=true
-			client.ctx.receiving=true
-			local copy=Instance.new(src.ClassName,client.ctx)
-			client.ctx.receiving=nil
-			pair(client,src,copy)
-		end
-	end
-	for _,item in entries do
-		local src=item.obj
-		local dest=map[src]
-		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
-		-- The client still has this object, with its own changes: it needs only what it missed.
-		if item.moved and not item.created then continue end
-		for k,v in item.props do
-			if type(v)~="function" and not hiddenSource(k,src) then
-				-- Plain and frozen values cross unchanged; only references and tables need work.
-				if type(v)~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then dest.__props[k]=v
-				else dest.__props[k]=property(client,src,dest,k,v) end
-			end
-		end
-		if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
-		if item.moves then rawset(dest,"__moves",item.moves) end
-		dest.__attributes=item.attrs
-		for _,tag in item.tags do dest:AddTag(tag) end
-	end
-	-- Added listeners see the object as the server had it: replay what kept objects missed first.
-	-- A reference to something new waits until that is in its place, and so do that object's later changes.
-	local waiting,late,created,held={},{},{},{}
-	for _,item in entries do
-		created[item.obj]=item.created
-		if item.missed and not item.created then table.move(item.missed,1,#item.missed,#waiting+1,waiting) end
-	end
-	table.sort(waiting,function(a,b) return a.n<b.n end)
-	for _,change in waiting do
-		if held[change.obj] or (change.value~=nil and created[change.value]) then
-			held[change.obj]=true
-			table.insert(late,change)
-		else apply(change) end
-	end
-	-- Attach each sibling list in source order before exposing its parent.
-	-- Client listeners run from here on, so every new object has its values by now.
-	local children,moved,arriving={},{},{}
-	for _,item in entries do
-		arriving[item.obj]=true
-		if item.moved then moved[map[item.obj]]=item end
-		if not client.roots[item.obj] then
-			children[item.parent]=children[item.parent] or {}
-			table.insert(children[item.parent],map[item.obj])
-		end
-	end
-	local function attach(parent)
-		local home=map[parent]
-		for _,dest in children[parent] or {} do
-			-- A client listener may have destroyed either by now.
-			if dest.__destroyed or dest.Parent==home or (home and home.__destroyed) then continue end
-			-- Its new parent can still be inside it, below something else that moved: take that out first.
-			local at,inner=home,nil
-			while at and at~=dest do
-				if moved[at] and at.Parent~=map[moved[at].parent] then inner=at end
-				at=at.Parent
-			end
-			if at and inner then inner.Parent=nil end
-			dest.Parent=home
-		end
-	end
-	local built={}
-	local function build(obj)
-		if built[obj] then return end
-		built[obj]=true
-		for _,dest in children[obj] or {} do build(client.clientToServer[dest]) end
-		attach(obj)
-	end
-	for i,item in entries do
-		if i==1 or client.roots[item.obj] then build(item.obj)
-		-- Something can go into what already was inside a moved object.
-		elseif not arriving[item.parent] then build(item.parent) end
-	end
-	for _,change in late do apply(change) end
-	resolve(client)
-	if entries[1] and not client.roots[entries[1].obj] then attach(entries[1].parent) end
-	resolve(client,true)
 end
 
-function Replication:join(client)
-	local server=self.world.server
-	-- Visibility at the tail of the queue can differ from delivered replicas under latency.
-	client.sent={}
-	-- Objects whose Parent listeners are running; removals under way; instances that references waited for.
-	client.placing,client.away,client.arrived={},setmetatable({},{__mode="k"}),{}
-	client.serverToClient,client.clientToServer,client.roots={},{},{}
-	pair(client,server.game,client.game)
-	local entries={}
-	for _,name in roots do
-		local src,dest=server.game:GetService(name),client.game:GetService(name)
-		client.roots[src]=true
+local function detach(home,dest)
+	while home and home.Parent~=dest do home=home.Parent end
+	if home then home.Parent=nil end
+end
+local function place(dest,home)
+	if dest.__destroyed then return end
+	if home and (home==dest or home:IsDescendantOf(dest)) then
+		if home==dest then return end
+		detach(home,dest)
+	end
+	dest.Parent=home
+end
+
+local function build(client,item)
+	local map,ctx,src=client.serverToClient,client.ctx,item.obj
+	local dest=map[src]
+	if dest and dest.__destroyed then return nil end
+	if dest then
+		for _,child in dest:GetChildren() do
+			if client.clientToServer[child] then child.Parent=nil end
+		end
+		for key,value in dest.__props do
+			if isInstance(value) and item.props[key]==nil then dest.__props[key]=nil end
+		end
+		for _,tag in dest:GetTags() do
+			if not table.find(item.tags,tag) then dest:RemoveTag(tag) end
+		end
+	else
+		ctx.receiving=true
+		dest=Instance.new(src.ClassName,ctx)
+		ctx.receiving=nil
 		pair(client,src,dest)
-		for _,obj in dest:GetChildren() do
-			local origin=src:FindFirstChild(obj.Name)
-			if origin and origin.ClassName==obj.ClassName then pair(client,origin,obj) else obj:Destroy() end
-		end
-		for _,item in snapshot(client,src) do table.insert(entries,item) end
 	end
-	materialize(client,entries)
-	client.game.PlaceId,client.game.GameId=server.game.PlaceId,server.game.GameId
-	client.player=client.serverToClient[client.serverPlayer]
-	client.services.Players.LocalPlayer=client.player
-	client.playerGui=client.player.PlayerGui
-	client.ctx.playerGui=client.playerGui
+	dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
+	for k,v in item.props do
+		if type(v)~="function" and not hiddenSource(k,src) then
+			-- Plain and frozen values cross unchanged; only references and tables need work.
+			if type(v)~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then dest.__props[k]=v
+			else dest.__props[k]=property(client,src,dest,k,v) end
+		end
+	end
+	if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
+	if item.moves then rawset(dest,"__moves",item.moves) end
+	dest.__attributes=item.attrs
+	for _,tag in item.tags do dest:AddTag(tag) end
+	return dest
+end
+local function arrive(client,items)
+	local map=client.serverToClient
+	local whole=items[1].parent.__className=="PlayerGui"
+	local built={}
+	for i,item in items do
+		local dest=build(client,item)
+		if not dest then continue end
+		if whole then built[i]=dest continue end
+		place(dest,map[item.parent])
+		resolve(client,item.obj,dest)
+	end
+	if whole then
+		for i=2,#items do
+			if built[i] then place(built[i],map[items[i].parent]) end
+		end
+		if built[1] then place(built[1],map[items[1].parent]) end
+		for i,dest in built do resolve(client,items[i].obj,dest) end
+	end
+	local first=items[1].obj
+	if first.__className=="Player" and map[first] then client.services.Players.PlayerAdded:Fire(map[first]) end
 end
 
--- A new object is sent when its Parent listeners are done, or before anything that depends on it.
-function Replication:_send(change)
-	if change.queued then return end
-	change.queued,change.at=true,self.world.scheduler.now+self.latency
-	table.insert(self.queue,change)
+-- Lists a tree top-down, as it is now. Values are read when the list is sent.
+local function list(client,obj,items)
+	table.insert(items,{obj=obj,parent=obj.Parent})
+	client.sent[obj],client.fresh[obj]=true,true
+	for _,child in obj.__children do
+		if not hidden(client,child) then list(client,child,items) end
+	end
+	return items
 end
-function Replication:_sendFirst(client,obj)
-	local item=client.placing[obj]
-	if not item then return end
-	self:_send(item.all[1].change)
-	-- It goes as it is now; what changes from here on follows in order.
-	settle(client,item.all)
-end
-function Replication:_sendOpen()
-	local open=self.open
-	self.open={}
-	for _,change in open do self:_send(change) end
-end
--- Like snapshot, this stops at what the client has: its contents travel by themselves.
-function Replication:_sendBelow(client,obj)
-	for _,child in obj:GetChildren() do
-		local replica=client.serverToClient[child]
-		local kept=client.sent[child] and not (replica and replica.__destroyed)
-		self:_sendFirst(client,child)
-		if not kept then self:_sendBelow(client,child) end
+local function unlist(client,obj)
+	client.sent[obj],client.fresh[obj]=false,nil
+	for _,child in obj.__children do
+		if client.sent[child] then unlist(client,child) end
 	end
 end
+
+-- Each client gets one ordered list of changes per step. Repeated writes to one value share the first entry.
 function Replication:mutate(kind,obj,key,value)
 	if type(value)=="function" or hiddenSource(key,obj) then return end
-	local placing
 	for _,client in self.world.clients do
-		if kind=="placed" then
-			local entries=key[client]
-			-- One inside another that is being placed goes with that one.
-			local change=entries and entries[1].change
-			if not change then continue end
-			settle(client,entries)
-			self:_send(change)
-			local at=table.find(self.open,change)
-			if at then table.remove(self.open,at) end
-			continue
-		end
-		local entries,away,host
-		if kind=="parent" or kind=="destroy" then
-			local own,shown=client.placing[obj],kind=="parent" and visible(client,obj)
-			-- It waits only for a parent the client lacks.
-			host=if shown then client.placing[key] else nil
-			if host and ((host.moved and not host.back) or host.all[1].change.queued) then host=nil end
-			if host and own and own.all==host.all then
-				-- It moved again inside the new object.
-				local again=table.clone(own)
-				own.gone,again.parent=true,key
-				client.placing[obj]=again
-				table.insert(own.all,again)
-				if own.moved then self:_shift(client,obj) end
+		local sent=client.sent[obj]
+		local change
+		if kind=="parent" then
+			local shown=key~=nil and visible(client,obj)
+			if sent and shown then change={kind="move",key=key}
+			elseif sent then
+				unlist(client,obj)
+				change={kind="leave"}
+			elseif shown then change={kind="arrive",items=list(client,obj,{})}
+			else continue end
+		elseif kind=="destroy" then
+			if sent==nil then continue end
+			client.sent[obj]=nil
+			change={kind="forget"}
+		elseif not sent or client.fresh[obj] and kind~="emit" then continue
+		elseif kind=="emit" then change={kind="emit",key=key}
+		else
+			local byKey=self.merged[kind]
+			if angled[key] and (obj:IsA("BasePart") or obj:IsA("Attachment")) then key="CFrame" end
+			local slot=byKey[key]
+			if not slot then
+				slot={}
+				byKey[key]=slot
+			end
+			local byClient=slot[obj]
+			if not byClient then
+				byClient={}
+				slot[obj]=byClient
+			end
+			if byClient[client] then
+				byClient[client].value=value
 				continue
 			end
-			self:_withdraw(client,obj,shown)
+			change={kind=kind,key=key,value=value}
+			byClient[client]=change
 		end
-		if kind=="parent" and visible(client,obj) then
-			local replica=client.serverToClient[obj]
-			if client.sent[obj] and not (replica and replica.__destroyed) then
-				self:_sendFirst(client,obj)
-				if host and not host.all[1].change.queued then
-					if client.placing[obj] then settle(client,{client.placing[obj]}) end
-					-- Its state is for a client that lost its replica; settle takes it.
-					local item={obj=obj,parent=key,all=host.all,moved=true,changed=true}
-					capture(item)
-					client.placing[obj]=item
-					table.insert(host.all,item)
-					self:_shift(client,obj)
-					continue
-				end
-				self:_shift(client,obj,key)
-				continue
-			end
-			-- The new copy lists these as well: what is still on its way goes first.
-			if replica then self:_sendBelow(client,obj) end
-			entries=snapshot(client,obj)
-			placing=placing or {}
-			placing[client]=entries
-			-- What a listener puts into an object that is being placed arrives with it.
-			local all=if host then host.all else entries
-			for _,item in entries do
-				item.all=all
-				client.placing[item.obj]=item
-				if host then table.insert(all,item) end
-			end
-			if host then continue end
-			entries[1].change={client=client,kind=kind,obj=obj,key=key,entries=entries}
-			table.insert(self.open,entries[1].change)
-			continue
-		elseif not client.sent[obj] then
-			away=client.away[obj]
-			if away and not away.applied and kind~="parent" and kind~="destroy" and kind~="emit" then
-				away[obj]=away[obj] or {}
-				self:_wait(away[obj],client,kind,obj,key,value)
-			end
-			continue
-		elseif kind=="parent" or kind=="destroy" then
-			away={}
-			self:_sendFirst(client,obj)
-			local nodes=obj:_rawDescendants()
-			table.insert(nodes,obj)
-			for _,node in nodes do
-				self:_sendFirst(client,node)
-				if client.placing[node] then settle(client,{client.placing[node]}) end
-				client.sent[node],client.away[node]=nil,away
-			end
-		elseif #self.open>0 then
-			-- Only a new object waits. One the client has gets every change in order, wherever it is.
-			local item=client.placing[obj]
-			if item and item.back then
-				item.changed=true
-				self:_wait(item.missed,client,kind,obj,key,value)
-				continue
-			elseif item and not item.moved then
-				if kind~="emit" then
-					item.changed=true
-					continue
-				end
-				self:_sendFirst(client,obj)
-			end
-		end
-		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,away=away,moves=rawget(obj,"__moves")})
+		change.client,change.obj,change.at=client,obj,self.world.scheduler.now+self.latency
+		table.insert(self.open,change)
 	end
-	return placing
 end
-function apply(change)
+
+local function apply(change)
 	local client,obj,kind,key,value=change.client,change.obj,change.kind,change.key,change.value
 	if client.removed then return end
+	if kind=="remote" then return change.deliver() end
+	if kind=="arrive" then return arrive(client,change.items) end
 	local map=client.serverToClient
 	local dest=map[obj]
-	if change.entries then
-		materialize(client,change.entries)
-		if map[obj]~=dest and obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
+	if not dest then return end
+	if kind=="forget" then
+		map[obj],client.clientToServer[dest]=nil,nil
 		return
 	end
-	if change.away then
-		table.clear(change.away)
-		change.away.applied=true
-	end
-	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
-	if kind=="reparent" then
-		local home=map[key]
-		local at=if home and home:IsDescendantOf(dest) then home else nil
-		while at do
-			-- Its new parent is still inside it, below something that is on its way out: take that out first.
-			local original,up=client.clientToServer[at],at.Parent
-			if up==dest or (original and client.clientToServer[up]~=original.Parent) then at.Parent=nil break end
-			at=up
-		end
-		if not dest.__destroyed then dest.Parent=home end
-	elseif kind=="parent" or kind=="destroy" then
-		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
-		local nodes=dest:_rawDescendants()
-		table.insert(nodes,1,dest)
-		-- What the server has sent again since is on its way back: take it out and keep it, with
-		-- whatever this client put inside.
-		local kept={}
-		for _,node in nodes do
-			local original=client.clientToServer[node]
-			if original and client.sent[original] then kept[node]=true
-			elseif original then map[original],client.clientToServer[node]=nil,nil
-			elseif kept[node.Parent] then kept[node]="local" end
-		end
-		-- One by one: they may come back nested the other way round.
-		for _,node in nodes do
-			-- What is still in its parent on the server stays there, as nothing else would put it back.
-			local original,home=client.clientToServer[node],client.clientToServer[node.Parent]
-			if kept[node]==true and not (kept[node.Parent] and home and original.Parent==home) then node.Parent=nil end
-		end
-		for _,node in nodes do
-			if not kept[node] and not node.__destroyed and (node==dest or kept[node.Parent]) then node:Destroy() end
-		end
+	if dest.__destroyed then return end
+	if kind=="move" then place(dest,map[key])
+	elseif kind=="leave" then
+		if obj.__className=="Player" then client.services.Players.PlayerRemoving:Fire(dest) end
+		if change.destroyed then dest:Destroy() else dest.Parent=nil end
 	elseif kind=="prop" then
 		local mapped=property(client,obj,dest,key,value)
 		if change.moves then rawset(dest,"__moves",change.moves) end
-		if key=="Character" and obj:IsA("Player") then
-			setCharacter(dest,mapped)
-		elseif type(mapped)=="string" and mapped:match("^rbxassetid://") then
-			receive(client.ctx,dest,key,mapped,true)
-		else receive(client.ctx,dest,key,mapped) end
-	elseif kind=="attr" then dest:SetAttribute(key,transfer(value,map))
+		if mapped==nil and value~=nil and key=="Character" then return end
+		if obj.__className=="WeldConstraint" and (key=="Part0" or key=="Part1") and dest.__props[key]==mapped then
+			client.ctx.onMutate("prop",dest,key,mapped,mapped)
+		end
+		receive(client.ctx,dest,key,mapped,type(mapped)=="string" and mapped:match("^rbxassetid://")~=nil)
+	elseif kind=="attr" then Instance.receiveAttribute(dest,key,transfer(value,map))
 	elseif kind=="tag" then
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
 	elseif kind=="emit" then dest:Emit(key)
@@ -462,25 +239,87 @@ function apply(change)
 		dest:_rawSet(key,value,true)
 	end
 end
+
+-- Reads the values of everything listed so far and puts it on its way.
+function Replication:_send()
+	local open=self.open
+	if #open==0 then return end
+	self.open={}
+	for _,change in open do
+		local obj,kind=change.obj,change.kind
+		if kind=="arrive" then
+			for _,item in change.items do
+				local src=item.obj
+				change.client.fresh[src]=nil
+				item.props,item.tags,item.attrs,item.moves=table.clone(src.__props),src:GetTags(),src:GetAttributes(),rawget(src,"__moves")
+			end
+		elseif kind=="leave" then change.destroyed=obj.__destroyed
+		elseif kind=="prop" then
+			change.value,change.moves=obj:_rawGet(change.key),rawget(obj,"__moves")
+			self.merged.prop[change.key][obj]=nil
+			local world=self.world
+			if obj.__className=="WeldConstraint" and change.value and not world.physics._weldConstraintOffsets[obj] then
+				world.physics:_jointIndex(world.server.workspace)
+			end
+		elseif kind=="attr" then
+			change.value=obj.__attributes[change.key]
+			self.merged.attr[change.key][obj]=nil
+		elseif kind=="tag" then
+			change.value=obj.__tags[change.key]==true
+			self.merged.tag[change.key][obj]=nil
+		elseif kind=="pose" then self.merged.pose[change.key][obj]=nil end
+		table.insert(self.queue,change)
+	end
+end
+
+function Replication:join(client)
+	local server=self.world.server
+	client.sent,client.fresh={},{}
+	client.pendingRefs=setmetatable({},{__mode="k"})
+	client.serverToClient,client.clientToServer,client.roots={},{},{}
+	pair(client,server.game,client.game)
+	local trees={}
+	for _,name in roots do
+		local src,dest=server.game:GetService(name),client.game:GetService(name)
+		client.roots[src],client.sent[src]=true,true
+		pair(client,src,dest)
+		for _,obj in dest:GetChildren() do
+			local origin=src:FindFirstChild(obj.Name)
+			if origin and origin.ClassName==obj.ClassName then pair(client,origin,obj) else obj:Destroy() end
+		end
+		table.insert(trees,{obj=src,parent=server.game})
+		for _,child in src.__children do
+			if not hidden(client,child) then list(client,child,trees) end
+		end
+	end
+	for _,item in trees do
+		local src=item.obj
+		client.fresh[src]=nil
+		item.props,item.tags,item.attrs,item.moves=table.clone(src.__props),src:GetTags(),src:GetAttributes(),rawget(src,"__moves")
+	end
+	arrive(client,trees)
+	client.game.PlaceId,client.game.GameId=server.game.PlaceId,server.game.GameId
+	client.player=client.serverToClient[client.serverPlayer]
+	client.services.Players.LocalPlayer=client.player
+	client.playerGui=client.player.PlayerGui
+	client.ctx.playerGui=client.playerGui
+end
+
 -- A joining player bypasses latency without advancing earlier clients' writes.
 function Replication:flushJoin(client)
-	self:_sendOpen()
 	if self.latency<=0 then return self:flush() end
+	self:_send()
 	local due,future={},{}
 	for i=self.head,#self.queue do
 		local change=self.queue[i]
-		if change.client==client or change.at<=self.world.scheduler.now+1e-9 then
-			table.insert(due,change)
-		else
-			table.insert(future,change)
-		end
+		table.insert(if change.client==client or change.at<=self.world.scheduler.now+1e-9 then due else future,change)
 	end
 	self.queue,self.head=future,1
 	for _,change in due do apply(change) end
 end
 
-function Replication:flush(keepOpen)
-	if not keepOpen then self:_sendOpen() end
+function Replication:flush()
+	self:_send()
 	-- Sim time is monotonic and latency is fixed. Keep future entries in place.
 	local queue,now=self.queue,self.world.scheduler.now+1e-9
 	local tail=#queue
@@ -539,10 +378,6 @@ local function route(self,client,remote,toServer,invoke,...)
 	assert(client and not client.removed,"Player is not connected")
 	local map=if toServer then client.clientToServer else client.serverToClient
 	local scheduler=self.world.scheduler
-	if not toServer and self.latency==0 and (#self.queue>0 or #self.open>0) then
-		-- An event is delivered later; only an invocation needs unfinished objects now.
-		self:flush(not invoke)
-	end
 	local identity=setmetatable({},{__index=function(_,key) return key end})
 	local original=transfer(table.pack(...),identity)
 	-- Bounded: a busy game logs millions of calls in a long soak run.
@@ -551,12 +386,13 @@ local function route(self,client,remote,toServer,invoke,...)
 	table.insert(self.traffic,{id=self.trafficTotal,t=scheduler.now,dir=if toServer then "C->S" else "S->C",
 		player=client.Name,remote=remote:GetFullName(),args=original})
 	if invoke then
-		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		-- Round trip: one latency there, one back. Only a scheduler thread can yield.
 		local canWait=scheduler:canYield()
 		local yieldable=self.latency>0 and canWait
 		if yieldable then scheduler:wait(self.latency) end
+		if not toServer then self:flush() end
 		local args=transfer(original,map)
+		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		local results
 		if toServer then
 			results=table.pack(callback(self,client,target,"OnServerInvoke",canWait)(client.serverPlayer,table.unpack(args,1,args.n)))
@@ -569,7 +405,6 @@ local function route(self,client,remote,toServer,invoke,...)
 	end
 	local function deliver()
 		if client.removed then return end
-		if not toServer then self:flush() end
 		local target=map[remote]
 		if not target or target.__destroyed then return end
 		local args=transfer(original,map)
@@ -579,8 +414,36 @@ local function route(self,client,remote,toServer,invoke,...)
 		if toServer then fire(signal,client.serverPlayer,table.unpack(args,1,args.n))
 		else fire(signal,table.unpack(args,1,args.n)) end
 	end
+	if not toServer then
+		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=deliver})
+		if self.latency==0 and scheduler.depth<8 then scheduler:defer(function() self:flush() end) end
+		return
+	end
 	-- Handlers that answer each other cross the network, so a long exchange spans frames.
 	if self.latency>0 or scheduler.depth>=8 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
+end
+
+-- Repeats what one side did with an object on the other side: a client's on the server, the server's for the
+-- player holding the tool.
+function Replication:relay(obj,act,arg)
+	local scheduler,vm=self.world.scheduler,obj.__ctx.vm
+	if vm.role=="client" then
+		local target,other=vm.clientToServer[obj],arg and vm.clientToServer[arg]
+		if not target or vm.removed then return end
+		local function deliver()
+			if not vm.removed and not target.__destroyed then act(target,other) end
+		end
+		if self.latency>0 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
+		return
+	end
+	for _,client in self.world.clients do
+		if client.serverPlayer.Character~=obj.Parent then continue end
+		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
+			local target=client.serverToClient[obj]
+			if target and not target.__destroyed then act(target,arg) end
+		end})
+		if self.latency==0 then scheduler:defer(function() self:flush() end) end
+	end
 end
 
 -- Core Instance supplies the remote as the first argument. Direct engine calls may supply ctx first.

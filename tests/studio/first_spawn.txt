@@ -1,0 +1,11 @@
+first spawn = PlayerAdded bag={} char=nil gear=true; gave {Early}; -Backpack; +Backpack {}; CharacterAdded bag={Start} parent=nil; now {Start,A,B,NoHandle,Free}
+collision = bag handle=true side=true touch=true; at once handle=false side=true touch=true; held handle=false side=true touch=true; put away handle=true side=true touch=true; later handle=true side=true touch=true; dropped handle=true side=true touch=true; later handle=true side=true touch=true
+pickup 0.1s after the drop = picked up
+pickup 0.3s after the drop = picked up
+pickup 0.6s after the drop = picked up
+pickup 1s after the drop = picked up
+pickup 1.5s after the drop = picked up
+pickup with a tool in hand =
+equip and Changed = char+A; A.Ancestry Char; A.Equipped(Instance) parent=Char grip=false; A Changed Parent; bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; A Changed Parent
+attribute order = any; one
+death order = Changed Health; sig Health; HealthChanged 0

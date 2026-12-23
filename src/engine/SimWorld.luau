@@ -60,25 +60,18 @@ local function record(world,vm,scriptInst,level,message,trace)
 	end
 end
 
+local function notifyTag(ctx,obj,tag,added)
+	local sig=ctx.tagEvents[if added then "Added" else "Removed"][tag]
+	if sig then sig:Fire(obj) end
+end
 local function tagMutation(ctx,kind,obj,key,value)
-	local function notify(item,tag,added)
-		local sig=ctx.tagEvents[if added then "Added" else "Removed"][tag]
-		if sig then sig:Fire(item) end
-	end
-	if kind=="tag" and obj:IsDescendantOf(ctx.game) then notify(obj,key,value)
+	if kind=="tag" and obj:IsDescendantOf(ctx.game) then notifyTag(ctx,obj,key,value)
 	elseif kind=="parent" then
 		local before=value and (value==ctx.game or value:IsDescendantOf(ctx.game)) or false
 		local after=key and (key==ctx.game or key:IsDescendantOf(ctx.game)) or false
 		if before~=after then
 			local stats=ctx.vm.services and ctx.vm.services.Stats
-			local descendants=if #obj.__children>0 then obj:_rawDescendants() else {}
-			if stats then stats:_rawSet("InstanceCount",stats.InstanceCount+(if after then 1 else -1)*(#descendants+1),true) end
-			for _,tag in obj:GetTags() do notify(obj,tag,after) end
-			if #obj.__children>0 then
-				for _,child in descendants do
-					for _,tag in child:GetTags() do notify(child,tag,after) end
-				end
-			end
+			if stats then stats:_rawSet("InstanceCount",stats.InstanceCount+(if after then 1 else -1)*(#obj:_rawDescendants()+1),true) end
 		end
 	end
 end
@@ -160,7 +153,7 @@ local function newVM(world,role,id)
 	if role=="server" then
 		ctx.onReplicate=function(obj,kind,key,value,old)
 			if kind=="prop" and walked(obj,key,value,old) then rawset(obj,"__moves",(rawget(obj,"__moves") or 0)+1) end
-			return if #world.clients>0 then world.replication:mutate(kind,obj,key,value) else nil
+			if #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
 		end
 	end
 	ctx.onMutate=function(kind,obj,key,value,old)
@@ -211,7 +204,12 @@ local function newVM(world,role,id)
 			end
 		end
 	end
+	ctx.onWarn=function(message)
+		local label=world.scheduler.contexts[coroutine.running()]
+		record(world,vm,if type(label)=="table" then label.script else nil,"warn",message)
+	end
 	vm.game,vm.services=Services.build(ctx)
+	ctx.onTag=function(obj,tag,added) notifyTag(ctx,obj,tag,added) end
 	if ctx.signalBehavior=="Deferred" then
 		-- Services also install some signals eagerly.
 		for _,service in vm.services do
@@ -422,7 +420,7 @@ local function runsHere(vm,obj)
 	if vm.role=="server" then
 		if obj.ClassName~="Script" or context==E.RunContext.Client then return false end
 		return obj:IsDescendantOf(s.ServerScriptService) or obj:IsDescendantOf(s.Workspace)
-			or (context==E.RunContext.Server and obj:IsDescendantOf(s.ReplicatedStorage))
+			or (context==E.RunContext.Server and obj:IsDescendantOf(s.ReplicatedStorage)) or obj:FindFirstAncestorOfClass("Backpack")~=nil
 	end
 	if context==E.RunContext.Client then
 		return obj:IsDescendantOf(s.Workspace) or obj:IsDescendantOf(s.ReplicatedStorage) or obj:IsDescendantOf(s.ReplicatedFirst)
@@ -495,15 +493,19 @@ function World:_spawn(player)
 	local old=player.Character
 	if old then
 		player.CharacterRemoving:Fire(old)
-		player.Character=nil
 		old:Destroy()
 	end
+	local pack=player:FindFirstChildOfClass("Backpack")
+	if pack then pack:Destroy() end
+	pack=Instance.new("Backpack",self.server.ctx)
+	pack.Parent=player
+	cloneChildren(self.server.services.StarterPack,pack)
+	cloneChildren(player.StarterGear,pack)
 	local char=Services.character(self.server.ctx,player.Name)
 	cloneChildren(self.server.services.StarterPlayer.StarterCharacterScripts,char)
 	self.replication:resetGui(player)
+	Instance.setCharacter(player,char,true)
 	char.Parent=self.server.workspace
-	player.Character=char
-	player.CharacterAdded:Fire(char)
 end
 
 -- Roblox respawns a dead player's character after Players.RespawnTime.
@@ -643,7 +645,7 @@ function World:addPlayer(name,userId)
 	local s=self.server.services
 	local player=Instance.new("Player",self.server.ctx)
 	player.Name,player.DisplayName,player.UserId=name,name,userId or self.nextId
-	for _,class in {"PlayerGui","PlayerScripts","Backpack"} do Instance.new(class,self.server.ctx).Parent=player end
+	for _,class in {"PlayerGui","PlayerScripts","Backpack","StarterGear"} do Instance.new(class,self.server.ctx).Parent=player end
 	for _,key in {"CameraMode","CameraMaxZoomDistance","CameraMinZoomDistance"} do
 		local value=s.StarterPlayer:_rawGet(key)
 		if value~=nil then player[key]=value end
@@ -667,7 +669,6 @@ function World:addPlayer(name,userId)
 		end
 		module.Parent=player.PlayerScripts
 	end
-	cloneChildren(s.StarterPack,player.Backpack)
 	local function load() self:_spawn(player) end
 	player:_rawSet("LoadCharacter",load)
 	player:_rawSet("LoadCharacterAsync",load)
@@ -1408,6 +1409,14 @@ local function clickWorld(self,x,y)
 	end
 end
 
+local function useTool(client)
+	local character=client.player.Character
+	local tool=character and character:FindFirstChildOfClass("Tool")
+	if not tool or tool.ManualActivationOnly then return end
+	tool:Activate()
+	tool:Deactivate()
+end
+
 function Client:clickScreen(x,y)
 	self:moveMouse(x,y)
 	local gui=self.layout:hitTest(self.playerGui,x,y,self.viewport,self.guiInset)
@@ -1426,6 +1435,7 @@ function Client:clickScreen(x,y)
 		elseif gui:IsA("TextBox") then self.ctx.focus=gui gui.Focused:Fire() end
 		return gui
 	end
+	useTool(self)
 	return clickWorld(self,x,y)
 end
 local function center(client,obj)
@@ -1664,6 +1674,7 @@ function Client:tapScreen(x,y)
 		elseif gui:IsA("TextBox") then ctx.focus=gui gui.Focused:Fire() end
 		return gui
 	end
+	useTool(self)
 	local detector=clickWorld(self,x,y)
 	input.TouchTapInWorld:Fire(V2.new(x,y),false)
 	return detector
@@ -2180,6 +2191,7 @@ function World:destroy()
 	table.clear(self.scheduler.deferred)
 	table.clear(self.scheduler.waits)
 	table.clear(self.replication.queue)
+	table.clear(self.replication.open)
 	self.destroyed=true
 end
 return World

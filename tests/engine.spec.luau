@@ -2522,7 +2522,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				part:AddTag("Hot")
 				ref.Changed:Once(function() ref.Value = nil end)
 				ref.Value = part
-				workspace.First.ChildAdded:Connect(function(child) child.Parent = workspace.Second end)
+				workspace.First.ChildAdded:Connect(function(child) task.defer(function() child.Parent = workspace.Second end) end)
 				Instance.new("IntValue", workspace.First).Name = "New"
 				ref.Parent = workspace.First
 				local human, crate = workspace.Second.Humanoid, workspace.Crate
@@ -2547,362 +2547,150 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(sim:getClient(1):eval(cf), sim:evalServer(cf))
 		end)
 	end)
-	t.test("Coverage: listeners that place, rescue or dress an object leave clients with the same object", function()
+	t.test("Coverage: random server changes leave every client with the server's tree and no leftovers", function()
+		local largest = 0
+		for seed = 1, 12 do
+			sandbox({ players = 2, latencySeconds = if seed % 2 == 0 then 0.1 else 0 }, function(sim)
+				sim:advance(0.3, 30)
+				sim:evalServer([[
+					local seed = ...
+					local rng = Random.new(seed)
+					local storage = game:GetService("ServerStorage")
+					local root = Instance.new("Folder")
+					root.Name, root.Parent = "Root", workspace
+					local all, count = { root }, 0
+					local function pick() return all[rng:NextInteger(1, #all)] end
+					local function act()
+						local kind, item = rng:NextInteger(1, 24), pick()
+						if kind <= 7 then
+							count += 1
+							local made = Instance.new(if kind <= 2 then "ObjectValue" else "Folder")
+							made.Name = "n" .. count
+							table.insert(all, made)
+							if kind == 3 then Instance.new("Folder", made).Name = "in" .. count end
+							made.Parent = item
+						elseif item == root then return
+						elseif kind <= 14 then
+							local home = if kind <= 9 then root else pick()
+							if home ~= item and not home:IsDescendantOf(item) then item.Parent = home end
+						elseif kind <= 16 then item.Parent = if rng:NextInteger(1, 2) == 1 then storage else nil
+						elseif kind <= 18 then item:SetAttribute("V", rng:NextInteger(1, 3))
+						elseif kind <= 20 then if item:HasTag("T") then item:RemoveTag("T") else item:AddTag("T") end
+						elseif kind <= 23 then if item:IsA("ObjectValue") then item.Value = pick() end
+						else
+							item:Destroy()
+							for i = #all, 1, -1 do
+								if not pcall(function() all[i].Parent = all[i].Parent or storage end) then table.remove(all, i) end
+							end
+						end
+					end
+					local busy = false
+					root.DescendantAdded:Connect(function()
+						if busy or rng:NextInteger(1, 3) > 1 then return end
+						busy = true
+						pcall(act)
+						busy = false
+					end)
+					task.spawn(function()
+						for _ = 1, 25 do
+							for _ = 1, 6 do act() end
+							task.wait()
+						end
+						for _, item in all do
+							if item ~= root and not item:IsDescendantOf(workspace) then item:Destroy() end
+						end
+					end)
+				]], seed)
+				sim:advance(2, 30)
+				local dump = [[
+					local show
+					show = function(item)
+						local kids = {}
+						for _, child in item:GetChildren() do table.insert(kids, show(child)) end
+						table.sort(kids)
+						local value = item:IsA("ObjectValue") and item.Value
+						return item.Name .. tostring(item:GetAttribute("V")) .. tostring(item:HasTag("T")) .. (if value and value:IsDescendantOf(workspace) then value.Name else "") .. "(" .. table.concat(kids, " ") .. ")"
+					end
+					return show(workspace.Root)
+				]]
+				local want = sim:evalServer(dump)
+				sim:assertNoErrors()
+				largest = math.max(largest, #want)
+				for _, client in sim:getClients() do
+					t.eq(client:eval(dump), want, "seed " .. seed)
+					for original in client.serverToClient do t.ok(not original.__destroyed, "a destroyed object is let go, seed " .. seed) end
+				end
+			end)
+		end
+		t.ok(largest > 500, "the trees were too small to prove anything")
+	end)
+	t.test("Coverage: a server move wins over where a client put things, even one inside the other", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.2, 30)
+			sim:evalServer([[ for _, name in { "Box", "Lid" } do Instance.new("Folder", workspace).Name = name end ]])
+			sim:step()
+			local client = sim:getClient(1)
+			client:eval("workspace.Box.Parent = workspace.Lid")
+			sim:evalServer("workspace.Lid.Parent = workspace.Box")
+			sim:step()
+			sim:assertNoErrors()
+			t.eq(client:eval("return tostring(workspace:FindFirstChild('Lid')) .. tostring(workspace:FindFirstChild('Box'))"), "nilnil")
+			sim:evalServer("workspace.Box.Lid.Parent = workspace")
+			sim:step()
+			t.eq(client:eval("return workspace.Lid.Parent.Name"), "Workspace")
+		end)
+	end)
+	t.test("Coverage: clicking and tapping the world uses the equipped tool, and scripts inside it run", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.3, 30)
+			sim:evalServer([[
+				_G.uses, _G.ran = {}, 0
+				local tool = Instance.new("Tool")
+				tool.Name, tool.RequiresHandle = "Wand", false
+				tool.Activated:Connect(function() table.insert(_G.uses, "on") end)
+				tool.Deactivated:Connect(function() table.insert(_G.uses, "off") end)
+				local code = Instance.new("Script")
+				code.Source = "_G.ran += 1"
+				code.Parent = tool
+				tool.Parent = game.Players:GetPlayers()[1].Backpack
+			]])
+			sim:advance(0.2, 30)
+			local client = sim:getClient(1)
+			client:clickScreen(640, 300)
+			sim:advance(0.2, 30)
+			t.eq(sim:evalServer("return #_G.uses .. ' ' .. _G.ran"), "0 1", "nothing in hand yet, but its script runs in the Backpack")
+			client:eval("local me = game.Players.LocalPlayer me.Character.Humanoid:EquipTool(me.Backpack.Wand)")
+			sim:advance(0.2, 30)
+			client:clickScreen(640, 300)
+			client:tapScreen(640, 300)
+			sim:advance(0.2, 30)
+			t.eq(sim:evalServer("return table.concat(_G.uses, ' ') .. ' ' .. _G.ran"), "on off on off 1")
+			sim:assertNoErrors()
+		end)
+	end)
+	t.test("Coverage: reading the size of UI outside the screen does not redo the layout", function()
 		sandbox({ players = 1 }, function(sim)
 			local client = sim:getClient(1)
 			sim:advance(0.2, 30)
-			sim:evalServer([[
-				local arena = Instance.new("Folder", workspace)
-				arena.Name = "Arena"
-				Instance.new("IntValue", arena).Name = "Trophy"
-				local ref = Instance.new("ObjectValue", workspace)
-				ref.Name, ref.Value = "Ref", arena.Trophy
-				Instance.new("Folder", workspace).Name = "Tiles"
-				Instance.new("Folder", workspace).Name = "Bag"
-				Instance.new("Part", game:GetService("ReplicatedStorage")).Name = "Cap"
-			]])
-			sim:step()
 			client:eval([[
-				_G.trophy, _G.log = workspace.Arena.Trophy, {}
-				_G.trophy:SetAttribute("Mine", true)
-				_G.label = Instance.new("Folder", _G.trophy)
-				workspace.Tiles.ChildAdded:Connect(function(tile)
-					table.insert(_G.log, "handle" .. tile.Handle.Value.Position.X .. tostring(tile:FindFirstChild("Cap")))
-				end)
-				game:GetService("CollectionService"):GetInstanceAddedSignal("Pickup"):Connect(function(item)
-					table.insert(_G.log, item:GetAttribute("Cost"))
-				end)
-				game.Players.LocalPlayer.CharacterAdded:Connect(function(char)
-					table.insert(_G.log, char.Name .. #char:GetChildren())
-				end)
+				local gui = Instance.new("ScreenGui", game.Players.LocalPlayer.PlayerGui)
+				local shown = Instance.new("Frame", gui)
+				shown.Name, shown.Size = "Shown", UDim2.fromOffset(120, 40)
+				local board = Instance.new("BillboardGui", workspace)
+				board.Size = UDim2.fromOffset(50, 50)
+				Instance.new("Frame", board).Size = UDim2.fromScale(1, 1)
+				_G.shown, _G.frame = shown, board.Frame
+				local _ = shown.AbsoluteSize
 			]])
-			sim:evalServer([[
-				local conn
-				conn = workspace.ChildRemoved:Connect(function(child)
-					conn:Disconnect()
-					local trophy = child.Trophy
-					trophy.Parent = nil
-					trophy:SetAttribute("Saved", true)
-					trophy.Parent = workspace
-				end)
-				workspace.Arena.Parent = game:GetService("ServerStorage")
-				workspace.Tiles.ChildAdded:Connect(function(tile)
-					tile:SetAttribute("Cost", 37)
-					local handle = Instance.new("Part")
-					handle.Name, handle.Position = "Handle", Vector3.new(90, 5, 0)
-					handle.Parent = workspace
-					local ref = Instance.new("ObjectValue")
-					ref.Name, ref.Value, ref.Parent = "Handle", handle, tile
-					game:GetService("ReplicatedStorage").Cap.Parent = tile
-					workspace:BulkMoveTo({ tile }, { CFrame.new(80, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)
-				end)
-				local tile = Instance.new("Part")
-				tile.Name, tile.Anchored = "Tile", true
-				tile:AddTag("Pickup")
-				tile.Parent = workspace.Tiles
-				local player = game.Players:GetPlayers()[1]
-				local wolf = Instance.new("Model")
-				wolf.Name = "Wolf"
-				Instance.new("Part", wolf)
-				player:GetPropertyChangedSignal("Character"):Once(function() wolf.Parent = workspace end)
-				player.Character = wolf
-			]])
-			sim:step()
-			t.ok(client:eval("return workspace.Trophy == _G.trophy and workspace.Ref.Value == _G.trophy"), "a rescued item stays the same object")
-			t.eq(client:eval("return workspace:FindFirstChild('Arena')"), nil)
-			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 80)
-			t.eq(client:eval("return table.concat(_G.log, ',')"), "handle90Cap,37,Wolf1")
-			t.ok(client:eval([[
-				return _G.label.Parent == _G.trophy and _G.trophy:GetAttribute("Mine") and _G.trophy:GetAttribute("Saved")
-			]]), "it keeps what the client put on it and hears what it missed")
-			sim:evalServer([[
-				local trophy = workspace.Trophy
-				trophy:AddTag("Old")
-				trophy.Parent = nil
-				trophy:RemoveTag("Old")
-				trophy.Value = 7
-				trophy.Parent = workspace
-			]])
-			sim:step()
-			t.eq(client:eval("return table.concat({ tostring(workspace.Trophy == _G.trophy), workspace.Trophy.Value, #workspace.Trophy:GetTags() }, ' ')"), "true 7 0", "out and back in one go")
-			client:eval("workspace.Ref.Changed:Connect(function(value) _G.seen = value:GetFullName() end)")
-			sim:evalServer([[
-				local ref = workspace.Ref
-				ref.Parent = nil
-				ref.Value = Instance.new("Part")
-				ref.Value.Name = "Backup"
-				ref.Value.Parent = ref
-				ref.Parent = workspace
-				for i = 1, 5 do
-					local gone = Instance.new("Folder", workspace)
-					gone:AddTag("Gone")
-				end
-			]])
-			sim:step()
-			t.eq(client:eval("return _G.seen"), "Ref.Backup")
-			sim:evalServer("for _, gone in game:GetService('CollectionService'):GetTagged('Gone') do gone:Destroy() end")
-			sim:step()
-			for _, away in client.away do
-				for key in away do t.eq(key, "applied", "a finished removal keeps no instance alive") end
+			local layout, passes = client.layout, 0
+			local original = layout.invalidate
+			layout.invalidate = function(...)
+				passes += 1
+				return original(...)
 			end
-			sim:evalServer("workspace:BulkMoveTo({ workspace.Tiles.Tile }, { CFrame.new(90, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)")
-			sim:step()
-			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 90, "a quiet bulk move reaches clients")
-			client:eval([[
-				workspace.Trophy:GetAttributeChangedSignal("Broken"):Connect(function() _G.trophy:Destroy() end)
-			]])
-			sim:evalServer([[
-				local trophy = workspace.Trophy
-				trophy.Parent = nil
-				trophy:SetAttribute("Broken", true)
-				trophy.Parent = workspace
-				workspace.Tiles.Tile:SetAttribute("Cost", 5)
-			]])
-			sim:step()
-			t.eq(client:eval("return tostring(workspace:FindFirstChild('Trophy')) .. workspace.Tiles.Tile:GetAttribute('Cost')"), "nil5",
-				"a client that destroys what is coming back still gets later changes")
-			sim:evalServer([[
-				local rig = Instance.new("Folder", workspace)
-				rig.Name = "Rig"
-				Instance.new("Folder", rig).Name = "Old"
-				Instance.new("Folder", rig.Old).Name = "Slot"
-				Instance.new("Folder", workspace).Name = "Racks"
-				for _, name in { "Owner", "Target" } do
-					local ref = Instance.new("ObjectValue", rig)
-					ref.Name, ref.Value = name, workspace.Tiles
-				end
-				Instance.new("Folder", workspace).Name = "Guard"
-			]])
-			sim:step()
-			client:eval([[
-				workspace.Racks.ChildAdded:Connect(function(rack)
-					local names = {}
-					for _, item in rack:GetDescendants() do table.insert(names, item.Name) end
-					_G.rack = table.concat(names, " ") .. tostring(rack.Old.Slot.Rig.Target.Value == rack and workspace.Ref.Value == rack)
-				end)
-				game:GetService("CollectionService"):GetInstanceAddedSignal("Racked"):Connect(function(rig)
-					_G.racked = (_G.racked or "") .. rig.Parent.Name
-				end)
-				workspace.ChildAdded:Connect(function(item)
-					if item.Name == "Rig" then _G.owner = item.Owner.Value.Name .. tostring(item.Target.Value) end
-				end)
-			]])
-			sim:evalServer([[
-				local rig = workspace.Rig
-				rig.Parent = nil
-				rig.Owner.Value = workspace.Racks
-				rig.Target.Value = workspace.Guard
-				rig.Target.Value = nil
-				rig.Parent = workspace
-			]])
-			sim:step()
-			t.eq(client:eval("return _G.owner .. tostring(workspace.Rig.Target.Value)"), "Racksnilnil", "it returns with the references it has now")
-			sim:evalServer([[
-				workspace.Racks.ChildAdded:Connect(function(rack)
-					local rig = workspace.Rig
-					rig.Old.Parent = rack
-					workspace.Guard.Parent = game:GetService("ServerStorage")
-					rack.Spare:Destroy()
-					rig.Parent = rack.Old.Slot
-					rig:AddTag("Racked")
-					rig.Target.Value, workspace.Ref.Value = rack, rack
-				end)
-				local rack = Instance.new("Folder")
-				Instance.new("Folder", rack).Name = "Spare"
-				rack.Parent = workspace.Racks
-			]])
-			sim:step()
-			t.eq(client:eval("return _G.rack .. _G.racked"), "Old Slot Rig Owner TargettrueSlot", "what moves into a new object arrives with it, as changed there")
-			sim:evalServer([[
-				local function folder(parent, name)
-					local made = Instance.new("Folder")
-					made.Name, made.Parent = name, parent
-					return made
-				end
-				local rounds, bag, stand = folder(workspace, "Rounds"), folder(workspace, "Bag"), folder(workspace, "Stand")
-				folder(folder(bag, "Gem"), "Owner")
-				folder(stand, "Lamp")
-				rounds.ChildAdded:Connect(function(round)
-					local gem, lamp = bag.Gem, stand.Lamp
-					bag.Parent = round
-					gem:SetAttribute("Stored", true)
-					gem.Owner:SetAttribute("Name", "Bag")
-					gem.Parent = workspace
-					gem:SetAttribute("Stored", false)
-					gem.Owner:SetAttribute("Name", "Floor")
-					folder(lamp, "Bulb")
-					lamp.Parent = round
-					stand.Parent = game:GetService("ServerStorage")
-				end)
-			]])
-			sim:step()
-			sim:evalServer("local round = Instance.new('Folder') round.Name = 'Round' round.Parent = workspace.Rounds")
-			sim:step()
-			t.eq(client:eval([[
-				local gem, round = workspace.Gem, workspace.Rounds.Round
-				return table.concat({ tostring(gem:GetAttribute("Stored")), gem.Owner:GetAttribute("Name"), #round.Bag:GetChildren(), #round.Lamp:GetChildren() }, " ")
-			]]), "false Floor 0 1", "what leaves a moved object keeps its latest values, and what stays inside is not lost")
-			sim:evalServer([[
-				local chest = Instance.new("Folder", workspace)
-				chest.Name = "Chest"
-				Instance.new("Folder", chest).Name = "Coin"
-				Instance.new("Folder", chest).Name = "Lid"
-				Instance.new("Folder", chest).Name = "Key"
-				Instance.new("Folder", workspace).Name = "Loot"
-				Instance.new("Folder", workspace).Name = "Vaults"
-				workspace.Vaults.ChildAdded:Connect(function(round)
-					local coin, lid, key = chest.Coin, chest.Lid, chest.Key
-					chest.Parent = round
-					Instance.new("Folder", coin).Name = "Collect"
-					lid.Parent = coin
-					key.Parent = coin
-					key.Parent = chest
-					coin.Parent = workspace.Loot
-					coin:AddTag("Loose")
-				end)
-			]])
-			sim:step()
-			client:eval([[
-				game:GetService("CollectionService"):GetInstanceAddedSignal("Loose"):Connect(function(coin)
-					_G.loose = coin.Parent.Name .. #coin:GetChildren()
-				end)
-				_G.stops = ""
-				for _, name in { "Lid", "Key" } do
-					local item = workspace.Chest[name]
-					item:GetPropertyChangedSignal("Parent"):Connect(function() _G.stops ..= name .. ">" .. tostring(item.Parent) .. " " end)
-				end
-			]])
-			sim:evalServer("local round = Instance.new('Folder') round.Parent = workspace.Vaults")
-			sim:step()
-			t.eq(client:eval("return _G.loose"), "Loot2", "what leaves takes along what was put into it")
-			t.eq(client:eval("return _G.stops"), "Lid>Coin Key>Coin Key>Chest ", "clients follow each move between objects they have")
-			sim:evalServer([[
-				local hero = Instance.new("Folder", workspace)
-				hero.Name = "Hero"
-				Instance.new("Folder", hero).Name = "Pack"
-				Instance.new("Folder", hero.Pack).Name = "Blade"
-				Instance.new("Folder", workspace).Name = "Halls"
-				workspace.Halls.ChildAdded:Once(function(hall)
-					local blade = hero.Pack.Blade
-					hero.Parent = hall
-					hero:SetAttribute("Class", "Knight")
-					blade:SetAttribute("Ready", true)
-					blade.Parent = hero
-					local shield = Instance.new("Folder")
-					shield.Name = "Shield"
-					shield.Parent = hero
-					hero:SetAttribute("Gear", "Shield")
-				end)
-			]])
-			sim:step()
-			client:eval([[
-				local hero, log = workspace.Hero, {}
-				_G.log = log
-				hero.AttributeChanged:Connect(function(name)
-					table.insert(log, name .. "=" .. tostring(hero:FindFirstChild(hero:GetAttribute(name)) ~= nil))
-				end)
-				hero.ChildAdded:Connect(function(item) table.insert(log, item.Name .. ":" .. tostring(item:GetAttribute("Ready"))) end)
-			]])
-			sim:evalServer("local hall = Instance.new('Folder') hall.Parent = workspace.Halls")
-			sim:step()
-			t.eq(client:eval("return table.concat(_G.log, ' ')"), "Class=false Blade:true Shield:nil Gear=true", "changes to an object that moves arrive in the order they were made")
-			client:eval("workspace.Loot:Destroy()")
-			sim:evalServer("workspace.Loot.Parent = game:GetService('ReplicatedStorage')")
-			sim:step()
-			t.eq(client:eval("local coin = game:GetService('ReplicatedStorage').Loot:FindFirstChild('Coin') return coin and #coin:GetChildren()"), 2, "what a client destroyed comes back whole when the server moves it")
-			sim:evalServer([[
-				Instance.new("Folder", workspace).Name = "Gem"
-				workspace.Halls.ChildAdded:Connect(function(hall)
-					if hall.Name == "Crate" then workspace.Gem.Parent = hall end
-				end)
-				local crate = Instance.new("Folder")
-				crate.Name = "Crate"
-				Instance.new("ObjectValue", crate).Name = "Owner"
-				crate.Parent = workspace
-			]])
-			sim:step()
-			client:eval("local crate = workspace.Crate crate.ChildAdded:Connect(function() _G.phase = crate:GetAttribute('Phase') end)")
-			sim:evalServer([[
-				local crate = workspace.Crate
-				crate.Parent = game:GetService("ServerStorage")
-				crate:SetAttribute("Phase", 2)
-				crate.Owner.Value = Instance.new("Folder", crate)
-				crate.Owner.Value = workspace.Halls
-				crate.Parent = workspace.Halls
-			]])
-			sim:step()
-			t.eq(client:eval("return _G.phase"), 2, "what moves into an object on its way back finds it up to date")
-			t.eq(client:eval("return workspace.Halls.Crate.Owner.Value.Name"), "Halls", "the last of several references wins")
-			client:eval("workspace.Halls.Crate:Destroy()")
-			sim:evalServer([[
-				local crate = workspace.Halls.Crate
-				workspace.Halls.ChildAdded:Once(function() crate:SetAttribute("Phase", 3) end)
-				crate.Parent = game:GetService("ServerStorage")
-				crate.Parent = workspace.Halls
-			]])
-			sim:step()
-			t.eq(client:eval("return workspace.Halls.Crate:GetAttribute('Phase')"), 3, "a new copy has what listeners changed meanwhile")
-			sim:evalServer([[
-				local guard = Instance.new("Folder", workspace)
-				guard.Name = "Guard"
-				guard.ChildAdded:Connect(function() guard.Parent.Parent = workspace.Field end)
-				Instance.new("Folder", workspace).Name = "Camps"
-				Instance.new("Folder", workspace).Name = "Field"
-			]])
-			sim:step()
-			sim:evalServer([[
-				workspace.Camps.ChildAdded:Once(function(wave)
-					local squad = Instance.new("Folder")
-					squad.Name = "Squad"
-					squad.Parent = wave
-					workspace.Guard.Parent = squad
-					local sword = Instance.new("Folder")
-					sword.Name = "Sword"
-					sword.Parent = squad.Guard
-				end)
-				Instance.new("Folder", workspace.Camps)
-			]])
-			sim:step()
-			t.ok(client:eval("return workspace.Field.Squad.Guard:FindFirstChild('Sword')"), "a new item whose arrival moves its holder's container on is not lost")
-			client:eval("workspace.Field.Squad:Destroy()")
-			client:eval("workspace.Camps.ChildAdded:Connect(function(squad) squad:SetAttribute('Mine', true) end)")
-			sim:evalServer([[
-				local squad = workspace.Field.Squad
-				squad.Parent = workspace.Camps
-				squad.Parent = workspace.Field
-			]])
-			sim:step()
-			t.ok(client:eval("return workspace.Field.Squad:GetAttribute('Mine') and workspace.Field.Squad.Guard.Sword"), "a new copy is sent once, however often the server moves the object")
-			client:eval("workspace.Field.Squad:Destroy()")
-			sim:evalServer([[
-				local squad = workspace.Field.Squad
-				squad.ChildAdded:Once(function(gem)
-					squad.Parent = workspace.Camps
-					gem:SetAttribute("Worth", 5)
-				end)
-				local gem = Instance.new("Folder")
-				gem.Name = "Gem"
-				gem.Parent = squad
-			]])
-			sim:step()
-			t.eq(client:eval("return workspace.Camps.Squad.Gem:GetAttribute('Worth')"), 5, "a new copy of the holder does not cost a new item its later changes")
-			client:eval([[
-				workspace.Camps.Squad:Destroy()
-				workspace.Bag.ChildAdded:Connect(function(gem)
-					_G.gem = `{workspace:FindFirstChild("Bag", true)} {gem.Parent.Parent} {gem:GetAttribute("Worth")}`
-				end)
-			]])
-			sim:evalServer([[
-				local squad, bag = workspace.Camps.Squad, workspace.Bag
-				bag.Parent = squad
-				bag.ChildAdded:Once(function(gem)
-					squad.Parent = workspace.Field
-					gem:SetAttribute("Worth", 7)
-				end)
-				Instance.new("Folder", bag)
-			]])
-			sim:step()
-			t.eq(client:eval("return _G.gem"), "Bag Squad 7", "what the client kept arrives in the new copy before its new contents")
+			client:eval("for _ = 1, 20 do local _ = _G.frame.AbsoluteSize end")
+			t.eq(passes, 0)
+			t.eq(client:eval("return _G.shown.AbsoluteSize.X"), 120)
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()

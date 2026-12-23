@@ -1,0 +1,67 @@
+plain move = kept: p1 in Other | now: true in Other same=true mine=true kids=1 | log=
+storage and back = kept: p2 in Other | now: true in Other same=true mine=nil kids=1 | log=
+nil and back = kept: p3 in Other | now: true in Other same=true mine=nil kids=1 | log=
+nil and back to the same parent = kept: p4 in Home | now: true in Home same=true mine=nil kids=1 | log=
+storage, later back = kept: p5 in Other | now: true in Other same=true mine=nil kids=1 | log=
+through unparented new box = kept: p6 in Nb | now: true in Nb same=true mine=nil kids=1 | log=
+into parented new box = kept: p7 in Nb2 | now: true in Nb2 same=true mine=true kids=1 | log=
+three values in one step = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=1 | log=p8.V=3 in Home
+value changed and put back = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=1 | log=p8.V=3 in Home
+two attributes, one twice = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=1 | log=p8.V=7 in Home; p8.Z=1 in Home
+IntValue twice = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=0 | log=changed 2
+IntValue changed and put back = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=0 | log=
+renamed and back = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=0 | log=changed 4
+moved and back in one step = kept: p7 in Nb2 | now: true in Home same=false mine=nil kids=1 | log=m1 anc Other; m1 anc Home
+moved twice in one step = kept: p7 in Nb2 | now: true in Ob same=false mine=nil kids=1 | log=m2 anc Other; m2 anc Ob
+value, child out, move, value = kept: p7 in Nb2 | now: true in Other same=false mine=nil kids=0 | log=m3.V=1 in Home; m3 anc Other; m3.Q=1 in Other
+live object into destroyed one = kept: lv in x1 | now: gone | log=
+and out again = kept: lv in Other | now: true in Other same=true mine=nil kids=1 | log=
+new object made in destroyed one, moved out = kept: lv in Other | now: true in Other same=false mine=nil kids=0 | log=
+child of a destroyed one moved out = kept: lv in Other | now: true in p4 same=false mine=nil kids=0 | log=
+destroyed, nil, later back = kept: lv in Other | now: gone | log=
+destroyed, storage, back inside a new object = kept: lv in Other | now: gone | log=
+reference to destroyed = x6
+unparented, attribute and child = kept: lv in Other | now: gone | log=
+then moved = kept: lv in Other | now: true in Other same=false mine=nil kids=2 | log=
+ClearAllChildren, moved = kept: lv in Other | now: true in Other same=false mine=nil kids=0 | log=
+grip timing S| char+A; A.Ancestry Char; mouse=Mouse; A.Equipped(Instance) parent=Char grip=false; grip right after false
+grip timing C| char+A
+ungrip timing S| bag+A; A.Unequipped parent=Backpack; A.Ancestry Backpack; grip right after false
+ungrip timing C| bag+A
+activate in backpack S|
+activate in backpack C|
+activate and deactivate S| A.Activated; A.Deactivated
+activate and deactivate C|
+activate twice S| A.Activated; A.Activated
+activate twice C|
+deactivate S| A.Deactivated
+deactivate C|
+deactivate again S| A.Deactivated
+deactivate again C|
+activate while disabled S|
+activate while disabled C|
+client activate and deactivate = ok
+client tap S| A.Activated; A.Deactivated
+client tap C|
+manual only = ok
+manual tap S| A.Activated; A.Deactivated
+manual tap C|
+handle destroyed while equipped S| A.Unequipped parent=Char
+handle destroyed while equipped C|
+grip = nil
+unequip without handle S| bag+A; A.Ancestry Backpack
+unequip without handle C| bag+A
+handle added while equipped S| Late.Equipped(Instance) parent=Char grip=false
+handle added while equipped C| bag+Late; char+Late
+grip = RightGrip
+grip changed while equipped = 0, 0, 2
+handle = anchored=false massless=false collide=false near=true
+dropped into workspace S| bag+Late; Late.Unequipped parent=Backpack; Late.Ancestry Backpack; bag+G; G.Ancestry Backpack; char+G; G.Ancestry Char; G.Equipped(Instance) parent=Char grip=false; G.Unequipped parent=Workspace; G.Ancestry Workspace
+dropped into workspace C| bag+Late; bag+G; char+G
+grip = nil
+touched on the ground = Char
+pickup S| char+G; G.Ancestry Char; G.Equipped(Instance) parent=Char grip=false
+pickup C| char+G
+equip while dead S| bag+Own; Own.Unequipped parent=Backpack; Own.Ancestry Backpack; char+Stay; Stay.Ancestry Char; Stay.Equipped(Instance) parent=Char grip=false; dead equip -> Char
+equip while dead C| bag+G; bag+Own; char+Own; bag+Own; char+Stay
+respawned = same backpack=false old bag parent=nil tools=Pack own=nil gear=0

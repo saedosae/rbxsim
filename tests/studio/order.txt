@@ -1,0 +1,23 @@
+prebuilt tree = d+t1; tag+Tg t1; Other+t1{}1nil; d+p1; t1+p1{}; d+q1; d+p2; t1+p2{}; primary=p2; d+q2; d+p3; t1+p3{}; d+q3; d+r; t1+r{}p3
+tree built after Parent = d+t2; Other+t2{}nil; d+s1; t2+s1{}; d+s2; t2+s2{}
+to storage = Deep:anc k1->nil; Fx:anc k1->nil; k1:anc k1->nil kept=k1
+back from storage = k1-Fx; Deep:anc Fx->nil; Fx:anc Fx->nil; d+k1; d+LC; Other+k1{LC}; k1:anc k1->Other; Fx-Deep; Deep:anc Deep->nil; d+Fx; k1+Fx; Fx:anc Fx->k1; d+Deep; Fx+Deep; Deep:anc Deep->Fx kept=k1
+storage and back at once = Fx:anc k2->nil; k2:anc k2->nil; k2-Fx; Fx:anc Fx->nil; d+k2; d+LC; Other+k2{LC}; k2:anc k2->Other; d+Fx; k2+Fx; Fx:anc Fx->k2 kept=k2
+changed while away = Fx:anc k3->nil; k3:anc k3->nil; k3-Fx; Fx:anc Fx->nil; d+k3; Other+k3{}; k3:anc k3->Other; d+Fx; k3+Fx; Fx:anc Fx->k3
+child left while away = Fx:anc k4->nil; k4:anc k4->nil; k4-Fx; d+Fx; Other+Fx{}; Fx:anc Fx->Other; d+k4; Other+k4{}; k4:anc k4->Other
+server destroys = k5 destroying; Deep:anc k5->nil; Fx:anc k5->nil; k5:anc k5->nil; Fx destroying; Deep:anc Fx->nil; Fx:anc Fx->nil; Deep destroying; Deep:anc Deep->nil
+value, remote, value = k6.V=2 in Home; remote k6 k6 V=2 kids=0 in=Home
+new object, remote with it, value, child = d+k7; Other+k7{}; remote k7 k7 V=2 kids=0 in=Other; d+Kid
+remote, then new object = remote early nil V=nil kids=nil in=nil; d+k8; Other+k8{}
+new object moved again = d+k9; Other+k9{}; Other-k9
+new object put away again = d+k10; Other+k10{}; Other-k10
+new object away and back = d+k11; Other+k11{}; Other-k11; d+k11; Other+k11{}
+tags = tag+Tg2 k12
+tag off and on =
+reference to hidden =
+then shown = d+target; Other+target{}; changed target
+reference set before its target is shown, same step = d+tg2; Other+tg2{}; changed tg2
+reference to one put away = changed target
+target destroyed =  value=target
+nesting turned around = k13-In; In:anc In->Home; In+k13; k13:anc k13->In
+ClearAllChildren and a new child = b destroying; k14-b; b:anc b->nil; a destroying; k14-a; a:anc a->nil; k14+c

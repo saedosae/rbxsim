@@ -1,0 +1,15 @@
+L parent tree = Home d+r; tag+r; Home d+x; tag+x; Home d+y; Home d+z; Home+r; y:anc r->Home; x:anc r->Home; z:anc r->Home; r:anc r->Home; r Changed Parent; r prop Parent
+L move tree = Home d-r; Home d-x; Home d-y; Home d-z; Home-r; Other d+r; Other d+x; Other d+y; Other d+z; Other+r; y:anc r->Other; x:anc r->Other; z:anc r->Other; r:anc r->Other; r Changed Parent; r prop Parent
+L unparent tree = Other d-r; tag-r; Other d-x; tag-x; Other d-y; Other d-z; Other-r; y:anc r->nil; x:anc r->nil; z:anc r->nil; r:anc r->nil; r Changed Parent; r prop Parent
+L clear = z destroying; r d-z; Other d-z; r-z; z:anc z->nil; z Changed Parent; z prop Parent; x destroying; r d-x; Other d-x; tag-x; r d-y; Other d-y; r-x; y:anc x->nil; x:anc x->nil; x Changed Parent; x prop Parent; y destroying; x d-y; x-y; y:anc y->nil; y Changed Parent; y prop Parent
+L destroy = r destroying; Other d-r; tag-r; Other d-x2; Other d-y2; Other-r; y2:anc r->nil; x2:anc r->nil; r:anc r->nil; r Changed Parent; r prop Parent; x2 destroying; r d-x2; r d-y2; r-x2; y2:anc x2->nil; x2:anc x2->nil; x2 Changed Parent; x2 prop Parent; y2 destroying; x2 d-y2; x2-y2; y2:anc y2->nil; y2 Changed Parent; y2 prop Parent
+L attributes = at.V=1; at.V=nil; at2 Changed Name
+L moved in listener = Home d+mv; second mv in par; first mv
+server respawn = A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; server CharacterAdded kids=20 parent=nil; load returned
+client respawn = ws-ME; A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; ws+ME kids=0 isChar=false; CharacterRemoving ME parent=nil; CharacterAdded ME kids=0 hum=false parent=Workspace bag=true
+custom character, set then parented = ws-ME; ws+NewChar kids=0 isChar=false; CharacterRemoving ME parent=nil; CharacterAdded NewChar kids=0 hum=false parent=Workspace bag=true
+custom character, parented then set = ws+NewChar2 kids=0 isChar=false; ws-NewChar; CharacterRemoving NewChar parent=nil; CharacterAdded NewChar2 kids=2 hum=true parent=Workspace bag=true
+character nil = ws-NewChar2; CharacterRemoving NewChar2 parent=nil
+gui from server = gui+SG kids=1
+three trees = +many1{}; later many1 0; +many2{}; +many3{}; later many2 1; later many3 1
+large tree = +big{}; later big 80

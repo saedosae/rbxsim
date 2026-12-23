@@ -1,0 +1,29 @@
+ChildAdded Wait then move = woke; in p; finally p
+WaitForChild then move = listener; finally p; woke; in Other
+WaitForChild and a rename = before rename; after rename; woke
+destroy the parent in ChildAdded = p nil c p; finally p nil c p; later c Other
+clear the parent in ChildAdded = c p; finally c p
+set Parent in Destroying = d Home; false Home; finally nil
+save the child in Destroying = k in nil
+tag signals = tag+ c in Home live true; tag- c in Home live true; tag+ c in Home live true; tag- c in Home live true
+move in the removed signal = tag+ c in Home live true; tried Home; tag- c in Home live true; finally nil
+write in Changed = b1=1; b2=2; b3=3; a3=3; a2=3; a1=3
+change the tree in Descendant events = d-r; d-y; y gone; d-z; d+r; d+n; n made; d+z; d+n
+client destroys on arrival = a1 destroying; Home+a1 destroy -> Home | home=Home(a1(k1(k2))) other=Other
+  then the server moves it = a1 destroying; Other+a1 destroy -> Other | home=Home other=Other(a1)
+  then it changes =  | home=Home other=Other(a1[V=1](late))
+client unparents on arrival = Home+a2 nil -> Home; a2 anc Home; a2+k1 | home=Home(a2(k1(k2))) other=Other(a1[V=1](late))
+  then it changes = a2.V; a2+late | home=Home(a2[V=1](k1(k2) late)) other=Other(a1[V=1](late))
+  then the server moves it = Other+a2 nil -> Other; a2 anc Other; a2 anc Other | home=Home other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+client moves on arrival = Home+a3 other -> Home; a3 anc Home; a3+k1 | home=Home(a3(k1(k2))) other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+  then it changes = a3.V; a3+late | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+client destroys deferred = a4 anc Home; a4+k1; a4 destroying; a4 anc nil; Home+a4 defer -> nil | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+  then the server moves it =  | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+client waits and destroys = Home+a5; woke kids=1; -> nil | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late))
+new and moved = Home+a6; Other+a6 | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late) a6(k1(k2)))
+new and moved, client destroys on arrival = a7 destroying; Home+a7 destroy -> Home; a7 destroying; Other+a7 destroy -> Other | home=Home(a3[V=1](k1(k2) late)) other=Other(a1[V=1](late) a2[V=1](k1(k2) late) a6(k1(k2)) a7)
+server respawn with tools = CharacterRemoving parent=Workspace bag={A,B,NoHandle,Free,Own} me.Character=true; ws-; me-Backpack; A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; me+Backpack {}; CharacterAdded bag={Start,Gear} parent=nil me.Character=true; Character changed ME; ws+ kids=27 bag={Start,Gear}; returned bag={Start,Gear}
+client respawn with tools = ws-; me-Backpack; A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; me+Backpack {}; bag+Start; bag+Gear; ws+; CharacterRemoving bag={Start,Gear}; CharacterAdded bag={Start,Gear}
+respawn with a tool in hand = CharacterRemoving parent=Workspace bag={Gear} me.Character=true; ws-; me-Backpack; me+Backpack {}; CharacterAdded bag={Start,Gear} parent=nil me.Character=true; Character changed ME; ws+ kids=27 bag={Start,Gear}
+client respawn with a tool in hand = ws-; me-Backpack; me+Backpack {}; bag+Start; bag+Gear; ws+; CharacterRemoving bag={Start,Gear}; CharacterAdded bag={Start,Gear}
+server Character nil = CharacterRemoving parent=Workspace bag={Start,Gear} me.Character=true; ws-; Character changed nil; bag={Start,Gear}
