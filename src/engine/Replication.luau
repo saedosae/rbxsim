@@ -185,10 +185,14 @@ local function apply(change)
 			dest[key]=mapped
 			if mapped then dest.CharacterAdded:Fire(mapped) end
 		elseif type(mapped)=="string" and mapped:match("^rbxassetid://") then
-			client.ctx.receiving=true
+			client.ctx.receiving=dest
 			dest[key]=mapped
 			client.ctx.receiving=nil
-		else dest:_rawSet(key,mapped) end
+		else
+			client.ctx.receiving=dest
+			dest:_rawSet(key,mapped)
+			client.ctx.receiving=nil
+		end
 	elseif kind=="attr" then dest:SetAttribute(key,transfer(value,map))
 	elseif kind=="tag" then
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end

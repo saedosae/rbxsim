@@ -2091,6 +2091,37 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Coverage: a client leaves a rig the server moves alone until a local script changes a joint", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:evalServer([[
+				local a = Instance.new("Part")
+				a.Name, a.Anchored, a.Position, a.Parent = "A", true, Vector3.new(0, 20, 0), workspace
+				local b = Instance.new("Part")
+				b.Name, b.Parent = "B", workspace
+				local joint = Instance.new("Motor6D")
+				joint.Part0, joint.Part1, joint.C0, joint.Parent = a, b, CFrame.new(0, 3, 0), a
+				Instance.new("ParticleEmitter", a)
+				game:GetService("RunService").Heartbeat:Connect(function() a.Position += Vector3.new(0.1, 0, 0) end)
+			]])
+			sim:advance(0.5, 30)
+			local solves, solve = 0, client.physics._solveJoints
+			client.physics._solveJoints = function(self, index)
+				if index.vm == client then solves += 1 end
+				return solve(self, index)
+			end
+			client:eval("workspace.A.ParticleEmitter.Enabled = false")
+			sim:advance(0.5, 30)
+			t.eq(solves, 0, "frames solved for parts only the server moves")
+			t.near(client:eval("return workspace.B.Position.Y"), 23, 1e-3)
+			client:eval("workspace.A.Motor6D.C0 = CFrame.new(0, 6, 0)")
+			sim:advance(0.5, 30)
+			client.physics._solveJoints = solve
+			t.near(client:eval("return workspace.B.Position.Y"), 26, 1e-3, "a local change outlasts later server updates")
+			t.near(client:eval("return workspace.B.Position.X - workspace.A.Position.X"), 0, 1e-3)
+		end)
+	end)
+
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
 		withProject({
 			["default.project.json"] = ROJO_PROJECT,

@@ -1266,7 +1266,7 @@ end
 
 function Physics:_build(ws)
 	local isPart, constraints = {}, {}
-	local index = {owner=self,vm=type(ws)=="table" and rawget(ws,"__ctx") and ws.__ctx.vm,pending={},pendingCount=0,size=0,rejoin=true,
+	local index = {owner=self,vm=type(ws)=="table" and rawget(ws,"__ctx") and ws.__ctx.vm,pending={},pendingCount=0,checked=0,size=0,rejoin=true,
 		order={},next={},prev={},isPart=isPart,constraints=constraints,kinds={Part=isPart,Mover={},Align={},WeldConstraint={},Rigid={}},
 		grid={},static={},movingSet={},shifted={},anchored={},loose={},linked={},jointed={},partToAsm={}}
 	index.order[index] = 0
@@ -1286,7 +1286,7 @@ end
 -- Apply only what was added, removed, re-anchored or re-jointed since the last query.
 function Physics:_update(index,ws)
 	local pending, seen, arrived = index.pending, {}, {}
-	index.pending, index.pendingCount = {}, 0
+	index.pending, index.pendingCount, index.checked = {}, 0, 0
 	local inside = {[ws]=true}
 	local function isInside(node)
 		local known = inside[node]
@@ -1333,6 +1333,21 @@ function Physics:_index(ws)
 	observe(ws)
 	index = self:_build(ws)
 	rawset(ws,"__physicsIndex",index)
+	return index
+end
+
+-- The index with its joints current. Other pending changes wait for the next query, which a
+-- client that never raycasts may not make.
+function Physics:_jointIndex(ws)
+	local index = rawget(ws,"__physicsIndex")
+	if not index or index.owner ~= self or not index.pending then return self:_index(ws) end
+	for i = index.checked+1, #index.pending do
+		for _, node in index.pending[i] do
+			local kind = kindOf(node)
+			if kind == "WeldConstraint" or kind == "Rigid" or index.linked[node] then return self:_index(ws) end
+		end
+	end
+	index.checked = #index.pending
 	return index
 end
 

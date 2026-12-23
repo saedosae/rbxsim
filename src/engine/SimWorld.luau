@@ -171,16 +171,20 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
-			elseif kind=="prop" and not ctx.receiving then
+			elseif kind=="prop" and ctx.receiving~=obj then
 				local index=placed[key] and rawget(ctx.workspace,"__physicsIndex")
-				if jointInputs[key] or (index and index.jointed[obj]) then ctx._animDirty=true end
+				if index and index.jointed[obj] then ctx._animDirty=true
+				elseif jointInputs[key] and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
+					-- The server keeps sending its own pose for these parts, so solve from now on.
+					ctx.jointsChanged=true
+				end
 			end
 		end
 		if world.measuring and obj.__className=="Highlight" and (kind=="parent" or key=="Enabled") then
 			samplePeaks(world)
 		end
 		if role=="server" and #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
-		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and not ctx.receiving then
+		if kind=="prop" and type(value)=="string" and value:match("^rbxassetid://") and ctx.receiving~=obj then
 			local ok,err=pcall(Services.asset,ctx,obj.ClassName.."."..key,value)
 			if not ok then
 				if world.project then error(err,2) else record(world,vm,nil,"error",err,err) end
@@ -911,7 +915,7 @@ local function sampleBetweenSteps(world)
 end
 
 local function ownsJoints(client)
-	local joints=client.physics:_index(client.workspace).joints
+	local joints=client.physics:_jointIndex(client.workspace).joints
 	if client.jointsSeen~=joints then
 		client.jointsSeen,client.jointsOwned=joints,false
 		for _,joint in joints do
@@ -1103,11 +1107,11 @@ function World:step(dt)
 	finish("schedulerMs")
 	self.replication:flush()
 	-- Solve joints after server CFrames arrive: while something animates, after a local change, and
-	-- always for joints only this client has. Replicated rigs at rest are already in place.
+	-- always for joints this client made or changed. Replicated rigs at rest are already in place.
 	for _,client in self.clients do
 		local ctx=client.ctx
-		if ctx._animDirty or ownsJoints(client) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
-			client.physics:_solveJoints(client.physics:_index(client.workspace))
+		if ctx._animDirty or ctx.jointsChanged or ownsJoints(client) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
+			client.physics:_solveJoints(client.physics:_jointIndex(client.workspace))
 			ctx._animDirty=false
 		end
 	end
