@@ -63,7 +63,7 @@ end
 -- change in turn arrives after it.
 local function replicate(self, ...)
 	local callback = self.__ctx.onReplicate
-	if callback then callback(self, ...) end
+	return if callback then callback(self, ...) else nil
 end
 
 function Instance.new(className, context)
@@ -324,7 +324,7 @@ local function setParent(self, parent, silent)
 	if gui then invalidate(self, "Parent") end
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
 	if silent then return end
-	replicate(self, "parent", parent)
+	local placing = replicate(self, "parent", parent)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
 		fire(parent.__signals, "ChildAdded", self)
@@ -334,6 +334,8 @@ local function setParent(self, parent, silent)
 	for _, node in nodes do fire(node.__signals, "AncestryChanged", self, parent) end
 	changed(self, "Parent", parent, old)
 	mutate(self, "parent", parent, old)
+	-- After the tag listeners, which mutate runs.
+	if placing then replicate(self, "placed", placing) end
 	if scripts then
 		for _, node in scripts do self.__ctx.onScriptParented(node) end
 	end
@@ -1383,7 +1385,12 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	local quiet = eventMode and tostring(eventMode):find("FireCFrameChanged") ~= nil
 	for i = 1, count do
 		local part, cf = partList[i], cframeList[i]
-		if part and cf then Methods._rawSet(part, "CFrame", cf, quiet) end
+		if part and cf then
+			local old = part.__props.CFrame
+			Methods._rawSet(part, "CFrame", cf, quiet)
+			-- Quiet for listeners only: clients still get the move.
+			if quiet and old ~= cf then replicate(part, "prop", "CFrame", cf, old) end
+		end
 	end
 	local p = self.__ctx and self.__ctx.profiler
 	if p then

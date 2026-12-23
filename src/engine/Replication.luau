@@ -36,6 +36,12 @@ local function receive(ctx,dest,key,value,assign)
 	if assign then dest[key]=value else dest:_rawSet(key,value) end
 	ctx.receiving,ctx.receivingKey,ctx.receivingValue=nil,nil,nil
 end
+-- A new character announces itself, whether it or the reference to it arrives first.
+local function setCharacter(player,character)
+	if player.Character then player.CharacterRemoving:Fire(player.Character) end
+	player.Character=character
+	if character then player.CharacterAdded:Fire(character) end
+end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
@@ -45,7 +51,9 @@ local function pair(client,a,b)
 		client.pendingRefs[a]=nil
 		for _,ref in waiting do
 			if not ref.dest.__destroyed and ref.src.__props[ref.key]==a and ref.dest.__props[ref.key]==nil then
-				receive(client.ctx,ref.dest,ref.key,b)
+				-- A character is announced once it is complete: see materialize.
+				if ref.key=="Character" and ref.src:IsA("Player") then client.newCharacters[ref.dest]=b
+				else receive(client.ctx,ref.dest,ref.key,b) end
 			end
 		end
 	end
@@ -62,13 +70,27 @@ local function property(client,src,dest,key,value)
 	return mapped
 end
 
+local function capture(item)
+	local obj=item.obj
+	item.props,item.tags,item.attrs,item.moves=table.clone(obj.__props),obj:GetTags(),obj:GetAttributes(),rawget(obj,"__moves")
+end
+-- What listeners change on an object while it is being placed belongs to its snapshot.
+local function settle(client,entries)
+	for _,item in entries do
+		if client.placing[item.obj]~=item then continue end
+		client.placing[item.obj]=nil
+		if item.changed then capture(item) end
+	end
+end
 -- Capture the tree at send time. Allocate all replicas before resolving cross references.
 local function snapshot(client,root)
 	local entries={}
 	local function add(obj)
 		if not visible(client,obj) then return end
 		client.sent[obj]=true
-		table.insert(entries,{obj=obj,parent=obj.Parent,props=table.clone(obj.__props),tags=obj:GetTags(),attrs=obj:GetAttributes(),moves=rawget(obj,"__moves")})
+		local item={obj=obj,parent=obj.Parent}
+		capture(item)
+		table.insert(entries,item)
 		for _,child in obj:GetChildren() do add(child) end
 	end
 	add(root)
@@ -76,6 +98,7 @@ local function snapshot(client,root)
 end
 local function materialize(client,entries)
 	local map=client.serverToClient
+	settle(client,entries)
 	for _,item in entries do
 		local src=item.obj
 		if map[src] and map[src].__destroyed then
@@ -83,6 +106,7 @@ local function materialize(client,entries)
 			map[src]=nil
 		end
 		if not map[src] then
+			item.created=true
 			client.ctx.receiving=true
 			local copy=Instance.new(src.ClassName,client.ctx)
 			client.ctx.receiving=nil
@@ -93,6 +117,15 @@ local function materialize(client,entries)
 		local src=item.obj
 		local dest=map[src]
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
+		if not item.created then
+			-- A replica that was only taken out keeps its identity, not its old state.
+			for k,v in dest.__props do
+				if item.props[k]==nil and type(v)=="table" and rawget(v,"__rbxType")=="Instance" then dest.__props[k]=nil end
+			end
+			for _,tag in dest:GetTags() do
+				if not table.find(item.tags,tag) then dest:RemoveTag(tag) end
+			end
+		end
 		for k,v in item.props do
 			if type(v)~="function" and not hiddenSource(k,src) then
 				-- Plain and frozen values cross unchanged; only references and tables need work.
@@ -120,12 +153,18 @@ local function materialize(client,entries)
 	end
 	for i=#entries,1,-1 do attach(entries[i].obj) end
 	if entries[1] and not client.roots[entries[1].obj] then attach(entries[1].parent) end
+	for player,character in client.newCharacters do
+		client.newCharacters[player]=nil
+		setCharacter(player,character)
+	end
 end
 
 function Replication:join(client)
 	local server=self.world.server
 	-- Visibility at the tail of the queue can differ from delivered replicas under latency.
 	client.sent={}
+	-- Objects whose Parent listeners are running, and characters that arrived after their reference.
+	client.placing,client.newCharacters={},{}
 	client.serverToClient,client.clientToServer,client.roots={},{},{}
 	pair(client,server.game,client.game)
 	local entries={}
@@ -148,8 +187,13 @@ function Replication:join(client)
 end
 
 function Replication:mutate(kind,obj,key,value)
-	if kind=="create" or type(value)=="function" or hiddenSource(key,obj) then return end
+	if type(value)=="function" or hiddenSource(key,obj) then return end
+	local placing
 	for _,client in self.world.clients do
+		if kind=="placed" then
+			if key[client] then settle(client,key[client]) end
+			continue
+		end
 		local entries
 		if kind=="parent" and visible(client,obj) then
 			local replica=client.serverToClient[obj]
@@ -158,14 +202,21 @@ function Replication:mutate(kind,obj,key,value)
 				continue
 			end
 			entries=snapshot(client,obj)
+			placing=placing or {}
+			placing[client]=entries
+			for _,item in entries do client.placing[item.obj]=item end
 		elseif not client.sent[obj] then
 			continue
 		elseif kind=="parent" or kind=="destroy" then
-			client.sent[obj]=nil
-			for _,node in obj:_rawDescendants() do client.sent[node]=nil end
+			client.sent[obj],client.placing[obj]=nil,nil
+			for _,node in obj:_rawDescendants() do client.sent[node],client.placing[node]=nil,nil end
+		elseif client.placing[obj] and kind~="emit" then
+			client.placing[obj].changed=true
+			continue
 		end
 		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries,moves=rawget(obj,"__moves")})
 	end
+	return placing
 end
 local function apply(change)
 	local client,obj,kind,key,value=change.client,change.obj,change.kind,change.key,change.value
@@ -173,10 +224,8 @@ local function apply(change)
 	local map=client.serverToClient
 	local dest=map[obj]
 	if change.entries then
-		if not dest or dest.__destroyed then
-			materialize(client,change.entries)
-			if obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
-		else dest.Parent=map[key] end
+		materialize(client,change.entries)
+		if map[obj]~=dest and obj:IsA("Player") then client.services.Players.PlayerAdded:Fire(map[obj]) end
 		return
 	end
 	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
@@ -186,18 +235,25 @@ local function apply(change)
 		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
 		local nodes=dest:_rawDescendants()
 		table.insert(nodes,dest)
+		-- What the server has sent again since is on its way back: take it out and keep it.
+		local kept={}
 		for _,node in nodes do
 			local original=client.clientToServer[node]
-			if original then map[original],client.clientToServer[node]=nil,nil end
+			if original and client.sent[original] then kept[node]=true
+			elseif original then map[original],client.clientToServer[node]=nil,nil end
 		end
-		dest:Destroy()
+		-- One by one: they may come back nested the other way round.
+		for _,node in nodes do
+			if kept[node] then node.Parent=nil end
+		end
+		for _,node in nodes do
+			if not kept[node] and not node.__destroyed and (node==dest or kept[node.Parent]) then node:Destroy() end
+		end
 	elseif kind=="prop" then
 		local mapped=property(client,obj,dest,key,value)
 		if change.moves then rawset(dest,"__moves",change.moves) end
 		if key=="Character" and obj:IsA("Player") then
-			if dest.Character then dest.CharacterRemoving:Fire(dest.Character) end
-			dest[key]=mapped
-			if mapped then dest.CharacterAdded:Fire(mapped) end
+			setCharacter(dest,mapped)
 		elseif type(mapped)=="string" and mapped:match("^rbxassetid://") then
 			receive(client.ctx,dest,key,mapped,true)
 		else receive(client.ctx,dest,key,mapped) end

@@ -160,7 +160,7 @@ local function newVM(world,role,id)
 	if role=="server" then
 		ctx.onReplicate=function(obj,kind,key,value,old)
 			if kind=="prop" and walked(obj,key,value,old) then rawset(obj,"__moves",(rawget(obj,"__moves") or 0)+1) end
-			if #world.clients>0 then world.replication:mutate(kind,obj,key,value) end
+			return if #world.clients>0 then world.replication:mutate(kind,obj,key,value) else nil
 		end
 	end
 	ctx.onMutate=function(kind,obj,key,value,old)

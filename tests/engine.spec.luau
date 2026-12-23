@@ -2547,6 +2547,70 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(sim:getClient(1):eval(cf), sim:evalServer(cf))
 		end)
 	end)
+	t.test("Coverage: listeners that place, rescue or dress an object leave clients with the same object", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			sim:advance(0.2, 30)
+			sim:evalServer([[
+				local arena = Instance.new("Folder", workspace)
+				arena.Name = "Arena"
+				Instance.new("IntValue", arena).Name = "Trophy"
+				local ref = Instance.new("ObjectValue", workspace)
+				ref.Name, ref.Value = "Ref", arena.Trophy
+				Instance.new("Folder", workspace).Name = "Tiles"
+			]])
+			sim:step()
+			client:eval([[
+				_G.trophy, _G.log = workspace.Arena.Trophy, {}
+				game:GetService("CollectionService"):GetInstanceAddedSignal("Pickup"):Connect(function(item)
+					table.insert(_G.log, item:GetAttribute("Cost"))
+				end)
+				game.Players.LocalPlayer.CharacterAdded:Connect(function(char)
+					table.insert(_G.log, char.Name .. #char:GetChildren())
+				end)
+			]])
+			sim:evalServer([[
+				local conn
+				conn = workspace.ChildRemoved:Connect(function(child)
+					conn:Disconnect()
+					child.Trophy.Parent = workspace
+				end)
+				workspace.Arena.Parent = game:GetService("ServerStorage")
+				workspace.Tiles.ChildAdded:Connect(function(tile)
+					tile:SetAttribute("Cost", 37)
+					workspace:BulkMoveTo({ tile }, { CFrame.new(80, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)
+				end)
+				local tile = Instance.new("Part")
+				tile.Name, tile.Anchored = "Tile", true
+				tile:AddTag("Pickup")
+				tile.Parent = workspace.Tiles
+				local player = game.Players:GetPlayers()[1]
+				local wolf = Instance.new("Model")
+				wolf.Name = "Wolf"
+				Instance.new("Part", wolf)
+				player:GetPropertyChangedSignal("Character"):Once(function() wolf.Parent = workspace end)
+				player.Character = wolf
+			]])
+			sim:step()
+			t.ok(client:eval("return workspace.Trophy == _G.trophy and workspace.Ref.Value == _G.trophy"), "a rescued item stays the same object")
+			t.eq(client:eval("return workspace:FindFirstChild('Arena')"), nil)
+			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 80)
+			t.eq(client:eval("return table.concat(_G.log, ',')"), "37,Wolf1")
+			sim:evalServer([[
+				local trophy = workspace.Trophy
+				trophy:AddTag("Old")
+				trophy.Parent = nil
+				trophy:RemoveTag("Old")
+				trophy.Value = 7
+				trophy.Parent = workspace
+			]])
+			sim:step()
+			t.eq(client:eval("return table.concat({ tostring(workspace.Trophy == _G.trophy), workspace.Trophy.Value, #workspace.Trophy:GetTags() }, ' ')"), "true 7 0", "out and back in one go")
+			sim:evalServer("workspace:BulkMoveTo({ workspace.Tiles.Tile }, { CFrame.new(90, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)")
+			sim:step()
+			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 90, "a quiet bulk move reaches clients")
+		end)
+	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
 		withProject({
 			["default.project.json"] = ROJO_PROJECT,
