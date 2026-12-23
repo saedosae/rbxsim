@@ -2140,7 +2140,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				end
 				model.PrimaryPart, model.Parent = model.Root, workspace
 				local clip = Instance.new("KeyframeSequence")
-				for _, time in { 0, 10 } do
+				for _, time in { 0, 1 } do
 					local frame, root, arm = Instance.new("Keyframe"), Instance.new("Pose"), Instance.new("Pose")
 					frame.Time, root.Name, arm.Name, arm.CFrame = time, "Root", "Arm", CFrame.new(5, 0, 0)
 					arm.Parent, root.Parent, frame.Parent = root, frame, clip
@@ -2148,6 +2148,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				local track = Instance.new("AnimationController", model):LoadAnimation(clip)
 				track.Looped = true
 				track:Play(0)
+				track:AdjustSpeed(0) -- a constant pose is sent only once
 				game:GetService("RunService").Heartbeat:Connect(function() model.Root.Position += Vector3.new(0, 0, 0.1) end)
 			]])
 			sim:advance(0.3, 30)
