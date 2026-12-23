@@ -43,6 +43,7 @@ NEAR = 0.1
 
 
 _RICH_TAG_RE = re.compile(r"<[^>]+>")
+_warned_old_billboards = False  # once per run, not once per frame
 
 
 def strip_richtext(text):
@@ -66,15 +67,16 @@ def graphemes(text):
     return out
 
 
-def dilate(mask, pixels):
+def dilate(values, pixels):
+    """Each pixel takes the largest value within `pixels` 4-neighbour steps."""
     for _ in range(pixels):
-        grown = mask.copy()
-        grown[1:] |= mask[:-1]
-        grown[:-1] |= mask[1:]
-        grown[:, 1:] |= mask[:, :-1]
-        grown[:, :-1] |= mask[:, 1:]
-        mask = grown
-    return mask
+        grown = values.copy()
+        np.maximum(grown[1:], values[:-1], out=grown[1:])
+        np.maximum(grown[:-1], values[1:], out=grown[:-1])
+        np.maximum(grown[:, 1:], values[:, :-1], out=grown[:, 1:])
+        np.maximum(grown[:, :-1], values[:, 1:], out=grown[:, :-1])
+        values = grown
+    return values
 
 
 def clamp(x, a=0.0, b=1.0):
@@ -650,7 +652,7 @@ class Renderer:
 
     @staticmethod
     def draw_sorted(canvas, items):
-        for _, fn in sorted(items, key=lambda t: -t[0]):
+        for _, fn in sorted(items, key=lambda t: t[0]):
             canvas = fn(canvas)
         return canvas
 
@@ -1166,9 +1168,12 @@ class Renderer:
 
     def _draw_highlights(self):
         """Fill over the covered parts plus a 2px outline around their combined silhouette."""
-        for highlight, shapes in zip(self.highlights, self.highlight_shapes):
-            if not shapes:
-                continue
+        def nearness(entry):  # mean 1/depth, so the sort paints far Highlights first
+            invz = [1.0 / s[3] if isinstance(s, tuple) else sum(v[2] for v in s) / len(s) for s in entry[1]]
+            return sum(invz) / len(invz)
+
+        drawn = [entry for entry in zip(self.highlights, self.highlight_shapes) if entry[1]]
+        for highlight, shapes in sorted(drawn, key=nearness):
             bounds = [self._shape_bounds(shape) for shape in shapes]
             left, top, right, bottom = zip(*bounds)
             x0, x1 = max(0, math.floor(min(left)) - 2), min(self.width, math.ceil(max(right)) + 3)
@@ -1179,11 +1184,16 @@ class Renderer:
             for shape, box in zip(shapes, bounds):
                 self._cover_shape(cover, x0, y0, shape, box)
             silhouette = cover > 0
-            shown = silhouette
-            if not highlight.get("alwaysOnTop", True):
-                shown = silhouette & (cover * np.float32(1.001) >= self.zbuf[y0:y1, x0:x1])
+            zbuf = self.zbuf[y0:y1, x0:x1]
+            on_top = highlight.get("alwaysOnTop", True)
+            shown = silhouette if on_top else silhouette & (cover * np.float32(1.001) >= zbuf)
+            near = dilate(np.where(shown, cover, 0), 2)
+            outline = (near > 0) & ~silhouette
+            if not on_top:
+                # Keep off geometry in front; the 3% slack keeps the outline where feet meet the floor.
+                outline &= near * np.float32(1.03) >= zbuf
             rgb = self.rgba[y0:y1, x0:x1, :3]
-            for mask, key, default in ((shown, "fill", 0.5), (dilate(shown, 2) & ~silhouette, "outline", 0.0)):
+            for mask, key, default in ((shown, "fill", 0.5), (outline, "outline", 0.0)):
                 alpha = round(255 * clamp(1 - highlight.get(key + "Transparency", default)))
                 if alpha > 0:
                     self._blend_rgb(rgb, mask, c255(highlight.get(key, [1, 1, 1])), alpha)
@@ -1458,6 +1468,13 @@ class Renderer:
         self._blend_rgb(self.rgba[y0:y1, x0:x1, :3], visible, col, alpha)
 
     def add_billboard(self, bb):
+        if "canvasSize" not in bb:
+            global _warned_old_billboards
+            if not _warned_old_billboards:
+                _warned_old_billboards = True
+                print("warning: skipping BillboardGuis saved by an older rbxsim (snapshot version 1); "
+                      "capture again to draw them", file=sys.stderr)
+            return
         offset = bb.get("studsOffset") or (0, 0, 0)
         pos = tuple(bb["pos"][i] + self.right[i] * offset[0] + self.up[i] * offset[1]
                     - self.look[i] * offset[2] for i in range(3))
@@ -1468,7 +1485,10 @@ class Renderer:
         if pc is None:
             return
         px, py, depth = pc
-        bw, bh = bb["canvasSize"]
+        canvas_w, canvas_h = bb["canvasSize"]
+        # The canvas was laid out for the snapshot's viewport; keep its share of the screen at any render size.
+        k = self.height / ((self.snap.get("meta") or {}).get("viewport") or [0, self.height])[1]
+        bw, bh = max(1, round(canvas_w * k)), max(1, round(canvas_h * k))
         # SizeOffset is a fraction of the billboard's size, +Y up.
         sx, sy = bb.get("sizeOffset") or (0, 0)
         left, top = round(px + (sx - 0.5) * bw), round(py - (sy + 0.5) * bh)
@@ -1479,16 +1499,18 @@ class Renderer:
         on_top = bool(bb.get("alwaysOnTop"))
 
         def fn(canvas):
-            layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+            layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
             for item in _as_list(bb.get("items")):
                 layer = self.draw_gui_item(layer, item)
+            if (bw, bh) != layer.size:
+                layer = layer.resize((bw, bh), Image.Resampling.BILINEAR)
             tile = np.array(layer.crop((x0 - left, y0 - top, x1 - left, y1 - top)))
             if not on_top:
                 tile[1.001 / depth < self.zbuf[y0:y1, x0:x1], 3] = 0
             canvas.alpha_composite(Image.fromarray(tile, "RGBA"), (x0, y0))
             return canvas
 
-        self.billboards.append((0 if on_top else depth, fn))
+        self.billboards.append(((on_top, -depth), fn))  # AlwaysOnTop last; each group far to near
 
     # -- 2D GUI ------------------------------------------------------------
 
@@ -1507,9 +1529,11 @@ class Renderer:
         cx, cy = g["center"]
         half_w, half_h = w / 2, h / 2
         if g.get("text"):  # unwrapped text can stick out of the box
-            font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")),
-                                                 str(g["text"]), w, h))
-            text_w = text_width(font, strip_richtext(str(g["text"])).replace("\n", " "))
+            text = str(g["text"])
+            if g.get("richText"):
+                text = strip_richtext(text)
+            font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
+            text_w = text_width(font, text.replace("\n", " "))
             half_w = max(half_w, min(text_w, canvas.width))
             half_h = max(half_h, line_height(font) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") else 0)))
         reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
@@ -1622,7 +1646,7 @@ class Renderer:
             lines = wrap_text(text, font, max_w) if twrap else [text]
             lh = line_height(font)
             total_h = lh * len(lines)
-            limit, position = g.get("maxGraphemes"), 0
+            limit, end = g.get("maxGraphemes"), 0
             for i, ln in enumerate(lines):
                 tw = text_width(font, ln)
                 if txalign == "Center":
@@ -1639,8 +1663,9 @@ class Renderer:
                     ty = y0 + (h - total_h) / 2.0 + i * lh
                 if limit is not None:
                     # Laid out from the full text above; only the glyphs past the limit are left out.
-                    position = max(position, text.find(ln, position))
-                    ln = "".join(graphemes(ln)[:max(0, limit - len(graphemes(text[:position])))])
+                    start = text.find(ln, end)  # wrapped lines are consecutive slices of the text
+                    end = start + len(ln)
+                    ln = "".join(graphemes(ln)[:max(0, limit - len(graphemes(text[:start])))])
                     if not ln:
                         continue
                 ts_w = float(g.get("textStrokeThickness", 0.0))

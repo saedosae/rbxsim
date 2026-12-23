@@ -407,6 +407,25 @@ def test_max_visible_graphemes_hides_glyphs_without_moving_them():
     assert (some != full).any()
     assert np.array_equal(draw(99), full)
 
+    # A later line that also occurs in an earlier one must not restart the count.
+    def lines(text, limit):
+        label = gui_item([100, 100, 62, 200], bgTransparency=1, text=text, textColor=[0, 0, 0], textSize=30,
+                         textWrapped=True, textXAlign="Left", textYAlign="Top", maxGraphemes=limit)
+        return (shot(gui=[label])[1] != blank).any(axis=2)
+
+    for text, limit in (("abc abc", 3), ("foo foo foo", 2)):
+        rows = np.where(lines(text, limit))[0]
+        assert rows.size and rows.max() < 145, f"{text!r} drew past its first line"
+
+    # RichText markup must not shrink or grow a rotated TextScaled label.
+    seen = []
+    real = Renderer._gui_font_size
+    rich = gui_item([200, 200, 100, 40], text='<font color="#ff0000">Hi</font>', richText=True, textScaled=True,
+                    rotation=20, center=[250, 220])
+    with patch.object(Renderer, "_gui_font_size", lambda self, *a: seen.append(a[2]) or real(self, *a)):
+        shot(gui=[rich])
+    assert set(seen) == {"Hi"}, seen
+
 
 def test_billboard_draws_every_item_and_honours_size_offset():
     items = [gui_item([0, 0, 40, 40], bgColor=[1, 0, 0]), gui_item([40, 0, 40, 40], bgColor=[0, 0, 1])]
@@ -417,6 +436,27 @@ def test_billboard_draws_every_item_and_honours_size_offset():
     assert tuple(shifted[220, 340]) == (255, 0, 0), "SizeOffset (0.5, 0.5) anchors the bottom-left"
     _, hidden = shot([wall(5.0)], fx={"billboards": [board]})
     assert tuple(hidden[240, 300]) != (255, 0, 0), "a wall occludes the billboard"
+
+    near = dict(board, pos=[0, 2, -5], alwaysOnTop=True, items=[items[0] | {"rect": [0, 0, 80, 40]}])
+    far = dict(board, pos=[0, 2, -30], alwaysOnTop=True, items=[items[1] | {"rect": [0, 0, 80, 40]}])
+    for order in ([near, far], [far, near]):
+        _, stacked = shot(fx={"billboards": order})
+        assert tuple(stacked[240, 320]) == (255, 0, 0), "the nearer on-top billboard covers the farther one"
+    _, mixed = shot(fx={"billboards": [far, dict(near, alwaysOnTop=False)]})
+    assert tuple(mixed[240, 320]) == (0, 0, 255), "AlwaysOnTop covers occluded ones"
+
+    # Rendered at half the snapshot's viewport, a billboard keeps its share of the screen.
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "parts": [], "fx": {"billboards": [board]}}
+    half = np.array(Renderer(snap, W // 2, H // 2, no_telemetry=True).render().convert("RGB")).astype(int)
+    red = (half == (255, 0, 0)).all(axis=2)
+    assert 18 * 18 < red.sum() <= 20 * 20, red.sum()  # 4x that without scaling
+
+    # Snapshots saved by the previous build have no canvas: skipped with one warning, not a crash.
+    old = {"pos": [0, 2, -10], "text": "hi", "sizePx": [80, 40]}
+    with patch("sys.stderr", io.StringIO()) as errors:
+        shot(fx={"billboards": [old, old]})
+        shot(fx={"billboards": [old]})
+    assert errors.getvalue().count("older rbxsim") == 1, errors.getvalue()
 
 
 def test_highlight_outline_fill_and_depth_mode():
@@ -432,6 +472,21 @@ def test_highlight_outline_fill_and_depth_mode():
     assert tuple(occluded[240, 320]) != (255, 0, 0), "Occluded hides behind a wall"
     _, on_top = shot([box, wall(10.0)], fx={"highlights": [dict(mark, alwaysOnTop=True)]})
     assert tuple(on_top[240, 320]) == (255, 0, 0)
+
+    # A nearer Highlight's outline survives a farther one, whichever comes first in the list.
+    front = dict(part((0, 2, -10), (3, 3, 1), (0.2, 0.2, 0.2)), id="n")
+    back = dict(part((2.5, 2, -20), (6, 6, 1), (0.2, 0.2, 0.2)), id="f")
+    yellow = dict(mark, parts=["n"], fillTransparency=1, outline=[1, 1, 0])
+    behind = dict(mark, parts=["f"], fillTransparency=0.5, outline=[0, 1, 1])
+    _, alone = shot([front, back], fx={"highlights": [yellow]})
+    ring = (alone == (255, 255, 0)).all(axis=2)
+    for order in ([yellow, behind], [behind, yellow]):
+        _, pair = shot([front, back], fx={"highlights": order})
+        assert np.array_equal(pair[ring], alone[ring]), "farther Highlight painted over the nearer outline"
+    # An Occluded outline stays off geometry in front of its object.
+    base, bare = shot([front, back])
+    _, far_only = shot([front, back], fx={"highlights": [behind]})
+    assert np.array_equal(far_only[base.zbuf > 0.08], bare[base.zbuf > 0.08])
 
 
 def test_viewport_frame_draws_its_parts_inside_the_frame():
