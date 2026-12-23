@@ -2746,13 +2746,16 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				chest.Name = "Chest"
 				Instance.new("Folder", chest).Name = "Coin"
 				Instance.new("Folder", chest).Name = "Lid"
+				Instance.new("Folder", chest).Name = "Key"
 				Instance.new("Folder", workspace).Name = "Loot"
 				Instance.new("Folder", workspace).Name = "Vaults"
 				workspace.Vaults.ChildAdded:Connect(function(round)
-					local coin, lid = chest.Coin, chest.Lid
+					local coin, lid, key = chest.Coin, chest.Lid, chest.Key
 					chest.Parent = round
 					Instance.new("Folder", coin).Name = "Collect"
 					lid.Parent = coin
+					key.Parent = coin
+					key.Parent = chest
 					coin.Parent = workspace.Loot
 					coin:AddTag("Loose")
 				end)
@@ -2762,10 +2765,16 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				game:GetService("CollectionService"):GetInstanceAddedSignal("Loose"):Connect(function(coin)
 					_G.loose = coin.Parent.Name .. #coin:GetChildren()
 				end)
+				_G.stops = ""
+				for _, name in { "Lid", "Key" } do
+					local item = workspace.Chest[name]
+					item:GetPropertyChangedSignal("Parent"):Connect(function() _G.stops ..= name .. ">" .. tostring(item.Parent) .. " " end)
+				end
 			]])
 			sim:evalServer("local round = Instance.new('Folder') round.Parent = workspace.Vaults")
 			sim:step()
 			t.eq(client:eval("return _G.loose"), "Loot2", "what leaves takes along what was put into it")
+			t.eq(client:eval("return _G.stops"), "Lid>Coin Key>Coin Key>Chest ", "clients follow each move between objects they have")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()

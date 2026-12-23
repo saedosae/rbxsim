@@ -164,6 +164,10 @@ function Replication:_release(client,obj,host)
 		end
 	end
 end
+-- Clients follow every move of an object they have. It is nowhere while they lack its new parent.
+function Replication:_shift(client,obj,parent)
+	table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=parent})
+end
 -- Changes that wait for an object the client already has. Replayed in the order they were made.
 function Replication:_wait(lists,client,kind,obj,key,value)
 	self.waits=(self.waits or 0)+1
@@ -335,6 +339,7 @@ function Replication:mutate(kind,obj,key,value)
 				own.gone,again.parent=true,key
 				client.placing[obj]=again
 				table.insert(own.all,again)
+				if own.moved then self:_shift(client,obj,key) end
 				continue
 			end
 			self:_withdraw(client,obj)
@@ -351,12 +356,11 @@ function Replication:mutate(kind,obj,key,value)
 					capture(item)
 					client.placing[obj]=item
 					table.insert(host.all,item)
-					-- It leaves its old place now, and turns up again with the new object.
-					table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="out",obj=obj})
+					self:_shift(client,obj,key)
 					continue
 				end
 				self:_sendFirst(client,key)
-				table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=key})
+				self:_shift(client,obj,key)
 				continue
 			end
 			entries=snapshot(client,obj)
@@ -428,9 +432,7 @@ function apply(change)
 		change.away.applied=true
 	end
 	if not dest or (client.roots[obj] and (kind=="parent" or kind=="destroy")) then return end
-	if kind=="out" then
-		if not dest.__destroyed then dest.Parent=nil end
-	elseif kind=="reparent" then
+	if kind=="reparent" then
 		local home=map[key]
 		local at=if home and home:IsDescendantOf(dest) then home else nil
 		while at and at~=dest do
