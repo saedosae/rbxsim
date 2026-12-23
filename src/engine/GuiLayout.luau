@@ -929,11 +929,23 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 	return result
 end
 
+local function onScreen(inst: any, playerGui: any): boolean
+	local node = inst
+	while node do
+		local parent = get(node, "Parent")
+		if parent == playerGui then
+			return isA(node, "ScreenGui")
+		end
+		node = parent
+	end
+	return false
+end
+
 -- Record lookup; recomputes once if the instance is missing from a stale cache.
 function GuiLayout:_record(inst: any, playerGui: any, viewport: any?, guiInset: any?)
 	local res = self:computeAll(playerGui, viewport, guiInset)
 	local rec = res.records[inst]
-	if rec == nil and res.screens[inst] == nil and res.contentSizes[inst] == nil then
+	if rec == nil and res.screens[inst] == nil and res.contentSizes[inst] == nil and onScreen(inst, playerGui) then
 		self:invalidate()
 		res = self:computeAll(playerGui, viewport, guiInset)
 		rec = res.records[inst]
