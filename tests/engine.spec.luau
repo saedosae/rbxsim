@@ -1949,7 +1949,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 					task.wait(1)
 					camera.CameraType = Enum.CameraType.Custom
 					task.wait(1)
-					camera.CFrame = CFrame.new(500, 0, 0)
+					game:GetService("RunService"):BindToRenderStep("Jump", 100, function()
+						camera.CFrame = CFrame.new(500, 0, 0)
+						game:GetService("RunService"):UnbindFromRenderStep("Jump")
+					end)
+					task.wait(0.2)
+					game:GetService("TweenService"):Create(camera, TweenInfo.new(0.1), { CFrame = CFrame.new(500, 0, 0) }):Play()
 				]]
 				script.Parent = game.Players.LocalPlayer.PlayerGui
 			]==])

@@ -114,7 +114,7 @@ local function newVM(world,role,id)
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
 		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={},
-		prompts={},promptsShown={},promptHolds={}}
+		prompts=setmetatable({},{__mode="k"}),promptsShown={},promptHolds={}}
 	vm.ctx,vm.physics=ctx,world.physics
 	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end
 	else ctx.promptInput=function(prompt,down) promptInput(vm,prompt,down) end end
@@ -163,7 +163,7 @@ local function newVM(world,role,id)
 				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
 				-- stays until the camera is handed back.
 				local by=world.scheduler.contexts[coroutine.running()]
-				if key=="CameraType" or key=="CameraSubject" or (key=="CFrame" and type(by)=="table" and by.script) then
+				if key=="CameraType" or key=="CameraSubject" or (key=="CFrame" and (vm.tweening or type(by)=="table" and by.script)) then
 					rawset(obj,"__userCFrame",false)
 				end
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
@@ -1099,11 +1099,13 @@ function World:step(dt)
 			if a.priority==b.priority then return a.name<b.name end
 			return a.priority<b.priority
 		end)
-		for _,entry in callbacks do self.scheduler:spawn(self.scheduler:_thread(entry.fn,{vm=client}),dt) end
+		for _,entry in callbacks do client.ctx.scheduler:spawn(entry.fn,dt) end
 		stepTouches(self,client,dt)
 		cr.PostSimulation:Fire(dt)
 		cr.Heartbeat:Fire(dt)
+		client.tweening=true
 		client.tweens:step(dt)
+		client.tweening=nil
 	end
 	finish("clientMs")
 	self.scheduler:flushDeferred()
