@@ -94,8 +94,11 @@ local function snapshot(client,root)
 	local function add(obj)
 		if not visible(client,obj) then return end
 		-- Moved into a new object that has moved on itself: the client has this one.
-		local replica=client.serverToClient[obj]
-		local kept=client.sent[obj] and not (replica and replica.__destroyed)
+		local replica,kept=client.serverToClient[obj],client.sent[obj]
+		-- The client destroyed its copy: from here on it is about to get a new one.
+		if replica and replica.__destroyed then
+			client.serverToClient[obj],client.clientToServer[replica],kept=nil,nil,nil
+		end
 		client.sent[obj]=true
 		local away=client.away[obj]
 		client.away[obj]=nil
@@ -117,6 +120,8 @@ function Replication:_withdraw(client,obj,shown)
 	local out={own}
 	for _,node in if own.moved then {} else obj:_rawDescendants() do
 		local item=client.placing[node]
+		-- A new child of something the client has is on its way there by itself.
+		if item and item.all~=own.all then continue end
 		if item and item.moved and (item.back or not shown) then return end
 		if item then table.insert(out,item) end
 	end

@@ -2841,6 +2841,37 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]])
 			sim:step()
 			t.eq(client:eval("return workspace.Halls.Crate:GetAttribute('Phase')"), 3, "a new copy has what listeners changed meanwhile")
+			sim:evalServer([[
+				local guard = Instance.new("Folder", workspace)
+				guard.Name = "Guard"
+				guard.ChildAdded:Connect(function() guard.Parent.Parent = workspace.Field end)
+				Instance.new("Folder", workspace).Name = "Camps"
+				Instance.new("Folder", workspace).Name = "Field"
+			]])
+			sim:step()
+			sim:evalServer([[
+				workspace.Camps.ChildAdded:Once(function(wave)
+					local squad = Instance.new("Folder")
+					squad.Name = "Squad"
+					squad.Parent = wave
+					workspace.Guard.Parent = squad
+					local sword = Instance.new("Folder")
+					sword.Name = "Sword"
+					sword.Parent = squad.Guard
+				end)
+				Instance.new("Folder", workspace.Camps)
+			]])
+			sim:step()
+			t.ok(client:eval("return workspace.Field.Squad.Guard:FindFirstChild('Sword')"), "a new item whose arrival moves its holder's container on is not lost")
+			client:eval("workspace.Field.Squad:Destroy()")
+			client:eval("workspace.Camps.ChildAdded:Connect(function(squad) squad:SetAttribute('Mine', true) end)")
+			sim:evalServer([[
+				local squad = workspace.Field.Squad
+				squad.Parent = workspace.Camps
+				squad.Parent = workspace.Field
+			]])
+			sim:step()
+			t.ok(client:eval("return workspace.Field.Squad:GetAttribute('Mine') and workspace.Field.Squad.Guard.Sword"), "a new copy is sent once, however often the server moves the object")
 		end)
 	end)
 	t.test("Coverage: enabling a script starts a fresh run and disabling it stops its threads and handlers", function()
