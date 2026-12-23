@@ -12,6 +12,7 @@
 ]]
 
 local D = require("../core/Datatypes")
+local Instance = require("../core/Instance")
 local roblox = require("@lune/roblox")
 local Vector3 = D.Vector3
 local CFrame = D.CFrame
@@ -559,6 +560,19 @@ local function cells(lo,hi,pad,limit,visit)
 	return true
 end
 
+-- Every part in traversal order, for the rare query too large for the grid.
+local function allParts(index)
+	if not index.parts then
+		local parts, node = {}, index.next[index]
+		while node do
+			if index.isPart[node] then table.insert(parts,node) end
+			node = index.next[node]
+		end
+		index.parts = parts
+	end
+	return index.parts
+end
+
 local function candidates(index,lo,hi,anchoredOnly)
 	local found,seen = {},{}
 	local function visit(p)
@@ -571,7 +585,7 @@ local function candidates(index,lo,hi,anchoredOnly)
 	if not cells(lo,hi,pad,4096,function(key)
 		local list = index.grid[key]
 		if list then for _,p in list do visit(p) end end
-	end) then return index.parts end
+	end) then return allParts(index) end
 	index.owner:_filterNear(if anchoredOnly then index.anchoredMoving else index.moving, lo, hi, visit)
 	-- Restore workspace traversal order before applying MaxParts.
 	if #found > 1 then table.sort(found,function(a,b) return index.order[a] < index.order[b] end) end
@@ -621,7 +635,7 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 		local nextT = math.min(tx,ty,tz)
 		if nextT > math.min(1,bestT) then break end
 		if i == 8192 then
-			for _,p in index.parts do test(p) end
+			for _,p in allParts(index) do test(p) end
 			break
 		end
 		if tx == nextT then x+=sx tx+=dx end
@@ -762,55 +776,21 @@ local movers = {
 	BodyPosition=true, BodyGyro=true, BodyForce=true,
 }
 
--- Cache classification by class, never by instance. Parenting a sound or effect
--- invalidates __queryParts too, but cannot change the physics traversal.
+-- Cache classification by class, never by instance.
 local kinds = {}
-local function physicsMembers(ws)
-	local desc = if type(ws) == "table" and ws._rawDescendants then ws:_rawDescendants() else ws:GetDescendants()
-	local members = {}
-	for _, d in desc do
-		local class = d.ClassName
-		local kind = kinds[class]
-		if kind == nil then
-			-- Terrain is a BasePart, but its box is the voxel limits, not geometry: no voxels are stored.
-			kind = if class == "Terrain" then false elseif isA(d, "BasePart") then "Part"
-				elseif movers[class] then "Mover"
-				elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
-				elseif class == "WeldConstraint" then class
-				elseif isRigidJoint(d) then "Rigid" else false
-			kinds[class] = kind
-		end
-		if kind then table.insert(members, d) end
+local function kindOf(d)
+	local class = type(d) == "table" and rawget(d, "__className") or d.ClassName
+	local kind = kinds[class]
+	if kind == nil then
+		-- Terrain is a BasePart, but its box is the voxel limits, not geometry: no voxels are stored.
+		kind = if class == "Terrain" then false elseif isA(d, "BasePart") then "Part"
+			elseif movers[class] then "Mover"
+			elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
+			elseif class == "WeldConstraint" then class
+			elseif isRigidJoint(d) then "Rigid" else false
+		kinds[class] = kind
 	end
-	return members
-end
-
-function Physics:_collect(workspace, members)
-	local parts, joints, aligns, constraints, forces = {}, {}, {}, {}, {}
-	local present = {}
-	for _, d in members or physicsMembers(workspace) do
-		local kind = kinds[d.ClassName]
-		if kind == "Part" then
-			table.insert(parts, d)
-			present[d] = true
-		elseif kind == "Mover" then
-			table.insert(forces, d)
-		elseif kind == "Align" then
-			table.insert(aligns, d)
-		else
-			constraints[d] = true
-			local p0, p1 = get(d, "Part0"), get(d, "Part1")
-			if get(d, "Enabled", true) and p0 and p1 and p0 ~= p1 then
-				table.insert(joints, { kind = kind, inst = d, p0 = p0, p1 = p1 })
-			end
-		end
-	end
-	-- Ignore dangling endpoints, including parts stored outside this workspace.
-	local active = {}
-	for _, j in joints do
-		if present[j.p0] and present[j.p1] then table.insert(active, j) end
-	end
-	return parts, active, aligns, constraints, forces
+	return kind
 end
 
 function Physics:_buildAssemblies(parts: { any }, joints: { any })
@@ -884,7 +864,7 @@ end
 function Physics:_jointOrder(index)
 	local adj = self:_jointGraph(index.joints)
 	local visited, order = {}, {}
-	for _, root in index.parts do
+	for _, root in index.assemblyParts do
 		local asm = index.partToAsm[root]
 		if not asm or root ~= asm.root or not adj[root] then continue end
 		local queue = {root}
@@ -1045,35 +1025,28 @@ function Physics:_applyAligns(aligns: { any }, partToAsm: any, dt: number, align
 	end
 end
 
--- Instance clears __queryParts on both ancestor chains before parenting signals.
+-- Instance appends reparented subtrees to index.pending before parenting signals.
 -- Keep topology on the workspace so removed clients can be collected.
 local spatialKeys = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true}
-local function moved(index,obj)
-	if index.static[obj] then
-		index.static[obj] = nil
-		-- Audit M1: evict the part's stale spatial-hash cells so broadphase no
-		-- longer tests it at its pre-move location.
-		for _, key in index.partCells[obj] or {} do
-			local list = index.grid[key]
-			if list then
-				local j = table.find(list, obj)
-				if j then
-					table.remove(list, j)
-				end
-				if #list == 0 then
-					index.grid[key] = nil
-				end
-			end
-		end
-		index.partCells[obj] = nil
-		-- Audit M1: guard against duplicate entries so index.moving cannot grow
-		-- unboundedly when a static part moves (or is re-observed) repeatedly.
-		if not index.movingSet[obj] then
-			index.movingSet[obj] = true
-			table.insert(index.moving,obj)
-			table.insert(index.anchoredMoving,obj)
-		end
+-- Audit M1: a part that moves leaves its grid cells, so broadphase never tests its old location.
+local function evict(index,part)
+	local keys = index.static[part]
+	if not keys then return end
+	index.static[part] = nil
+	for _, key in keys do
+		local list = index.grid[key]
+		table.remove(list,table.find(list,part))
+		if #list == 0 then index.grid[key] = nil end
 	end
+end
+
+local function moved(index,part)
+	if not index.static[part] then return end
+	evict(index,part)
+	index.movingSet[part] = true
+	index.shifted[part] = true
+	table.insert(index.moving,part)
+	table.insert(index.anchoredMoving,part)
 end
 
 local function observe(ws)
@@ -1086,7 +1059,7 @@ local function observe(ws)
 				local root = ctx.workspace or ws
 				local index = rawget(root,"__physicsIndex")
 				-- Contexts can be shared by multiple test workspaces.
-				if not index or (not index.order[obj] and not index.constraints[obj]) then
+				if not index or not index.order[obj] then
 					root = rawget(obj,"__parent")
 					while root and not rawget(root,"__physicsIndex") do root = rawget(root,"__parent") end
 					index = root and rawget(root,"__physicsIndex")
@@ -1095,13 +1068,14 @@ local function observe(ws)
 					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
 						-- A velocity set on any part belongs to its whole assembly.
 						local asm = index.partToAsm[obj]
-						if asm and asm.root ~= obj and not index.stepping then
+						if asm and asm.root ~= obj and not index.stepping and not index.retied then
 							asm.root:_rawSet(key, obj.__props[key], true)
 						end
 					elseif spatialKeys[key] then
 						moved(index,obj)
-					elseif index.order[obj] or index.constraints[obj] then
-						rawset(root,"__physicsIndex",nil)
+					elseif index.constraints[obj] or (key=="Anchored" and index.order[obj]) then
+						index.retied = true
+						Instance.markSpatial(index,{obj})
 					end
 				end
 			end
@@ -1121,64 +1095,220 @@ local function observe(ws)
 	end
 end
 
-function Physics:_index(ws)
-	local cacheable = type(ws)=="table" and rawget(ws,"__ctx") ~= nil
-	local cached = cacheable and rawget(ws, "__physicsIndex")
-	if cached and cached.owner == self and rawget(ws, "__queryParts") == cached.parts then return cached end
-	if cacheable then observe(ws) end
-	local members = physicsMembers(ws)
-	if cached and cached.owner == self and #members == #cached.members then
-		local same = true
-		for i, d in members do
-			if cached.members[i] ~= d then same = false break end
+-- Members keep their traversal order as a rank in a linked list, so adding one part
+-- numbers one part. Ranks start far apart to leave room between neighbours.
+local RANK_GAP = 2^30
+local function lastRanked(index,node)
+	local children = node.__children
+	for i = #children, 1, -1 do
+		local hit = lastRanked(index,children[i])
+		if hit then return hit end
+	end
+	return if index.order[node] then node else nil
+end
+local function rankedBefore(index,ws,node)
+	while node ~= ws do
+		local parent = node.__parent
+		local siblings = parent.__children
+		local at = if siblings[#siblings] == node then #siblings else table.find(siblings,node)
+		for i = at-1, 1, -1 do
+			local hit = lastRanked(index,siblings[i])
+			if hit then return hit end
 		end
-		if same then
-			rawset(ws, "__queryParts", cached.parts)
-			return cached
+		if index.order[parent] then return parent end
+		node = parent
+	end
+	return index
+end
+-- False when there is no room left between two neighbours.
+local function link(index,ws,node)
+	local before = rankedBefore(index,ws,node)
+	local after, low = index.next[before], index.order[before]
+	local gap = if after then index.order[after]-low else 2*RANK_GAP
+	local rank = low + math.min(math.sqrt(gap),gap/2)
+	if rank <= low or (after and rank >= index.order[after]) then return false end
+	index.order[node], index.next[before], index.prev[node], index.next[node] = rank, node, before, after
+	if after then index.prev[after] = node end
+	return true
+end
+local function unlink(index,node)
+	local before, after = index.prev[node], index.next[node]
+	index.next[before], index.order[node], index.prev[node], index.next[node] = after, nil, nil, nil
+	if after then index.prev[after] = before end
+end
+
+local function ranked(index,set)
+	local ranks, byRank, out = {}, {}, {}
+	for node in set do
+		local rank = index.order[node]
+		table.insert(ranks,rank)
+		byRank[rank] = node
+	end
+	table.sort(ranks)
+	for i, rank in ranks do out[i] = byRank[rank] end
+	return out
+end
+
+-- Fixed parts live in the grid; everything else is walked by every query.
+function Physics:_settle(index,part)
+	index.shifted[part] = nil
+	if index.anchored[part] and not index.jointed[part] then
+		local size, keys = get(part,"Size"), {}
+		local bounds = self:_partBounds(part,get(part,"CFrame"),size)
+		if cells(bounds.min,bounds.max,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
+			local list = index.grid[key]
+			if list then table.insert(list,part) else index.grid[key] = {part} end
+			table.insert(keys,key)
+		end) then
+			index.static[part], index.movingSet[part] = keys, nil
+			return
 		end
 	end
-	local parts,joints,aligns,constraints,forces = self:_collect(ws, members)
-	local index = {owner=self,members=members,parts=parts,joints=joints,aligns=aligns,constraints=constraints,forces=forces,
-		grid={},moving={},anchoredMoving={},movingSet={},static={},order={},anchored={},partCells={}}
-	local active = {}
-	for _,j in joints do active[j.p0],active[j.p1] = true,true end
-	local assemblyParts = {}
-	for rank,p in parts do
-		index.order[p] = rank
-		local anchored = get(p,"Anchored",false)
-		if not anchored or active[p] then table.insert(assemblyParts,p) end
-		if anchored then index.anchored[p] = true end
-		if anchored and not active[p] then
-			local size = get(p,"Size")
-			local bounds = self:_partBounds(p,get(p,"CFrame"),size)
-			local pCells = {}
-			if cells(bounds.min,bounds.max,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
-				local list = index.grid[key] or {}
-				index.grid[key] = list
-				table.insert(list,p)
-				table.insert(pCells,key)
-			end) then
-				index.static[p] = true
-				index.partCells[p] = pCells
-				continue
-			end
-		end
-		table.insert(index.moving,p)
-		index.movingSet[p] = true
+	index.movingSet[part] = true
+end
+
+function Physics:_enter(index,node,kind)
+	index.kinds[kind][node] = true
+	if kind ~= "Part" then
+		if kind ~= "Mover" and kind ~= "Align" then index.constraints[node] = true end
+		index.rejoin = true
+		return
 	end
-	index.assemblies,index.partToAsm = self:_buildAssemblies(assemblyParts,joints)
+	local anchored = get(node,"Anchored",false) == true
+	if anchored then index.anchored[node] = true else index.loose[node] = true end
+	if not anchored or index.linked[node] then index.rejoin = true end
+	self:_settle(index,node)
+end
+
+local function leave(index,node,kind)
+	unlink(index,node)
+	index.kinds[kind][node] = nil
+	index.constraints[node] = nil
+	if kind ~= "Part" or index.loose[node] or index.linked[node] then index.rejoin = true end
+	if kind == "Part" then
+		evict(index,node)
+		index.loose[node], index.anchored[node], index.jointed[node] = nil, nil, nil
+		index.movingSet[node], index.shifted[node] = nil, nil
+	end
+end
+
+-- Rebuild joints and assemblies: only loose and jointed parts, never the fixed map.
+function Physics:_rejoin(index)
+	index.rejoin = false
+	index.aligns, index.forces = ranked(index,index.kinds.Align), ranked(index,index.kinds.Mover)
+	local joints, linked, jointed = {}, {}, {}
+	for _, inst in ranked(index,index.constraints) do
+		local p0, p1 = get(inst,"Part0"), get(inst,"Part1")
+		if p0 then linked[p0] = true end
+		if p1 then linked[p1] = true end
+		-- Ignore dangling endpoints, including parts stored outside this workspace.
+		if get(inst,"Enabled",true) and p0 and p1 and p0 ~= p1 and index.isPart[p0] and index.isPart[p1] then
+			table.insert(joints,{kind=kindOf(inst),inst=inst,p0=p0,p1=p1})
+			jointed[p0], jointed[p1] = true, true
+		end
+	end
+	for part, asm in index.partToAsm do
+		-- An assembly with a fixed part counts as fixed; go back to each part's own flag.
+		if index.order[part] then index.anchored[part] = if index.loose[part] then nil else true end
+	end
+	local before = index.jointed
+	index.joints, index.linked, index.jointed = joints, linked, jointed
+	local members = table.clone(index.loose)
+	for part in jointed do
+		members[part] = true
+		evict(index,part)
+		index.movingSet[part], index.shifted[part] = true, nil
+	end
+	for part in before do
+		if not jointed[part] then self:_settle(index,part) end
+	end
+	index.assemblyParts = ranked(index,members)
+	index.assemblies, index.partToAsm = self:_buildAssemblies(index.assemblyParts,joints)
 	chooseRoots(index.assemblies,joints)
 	index.jointOrder = self:_jointOrder(index)
-	for part,asm in index.partToAsm do
+	for part, asm in index.partToAsm do
 		if asm.anchored then index.anchored[part] = true end
 	end
+end
+
+function Physics:_finish(index)
+	if index.rejoin then self:_rejoin(index) end
+	-- New tables, so a caller part-way through the old ones is not disturbed.
+	index.moving, index.anchoredMoving, index.parts = ranked(index,index.movingSet), {}, nil
 	for _, part in index.moving do
 		if index.anchored[part] then table.insert(index.anchoredMoving,part) end
 	end
-	if cacheable then
-		rawset(ws,"__queryParts",parts)
-		rawset(ws,"__physicsIndex",index)
+end
+
+function Physics:_build(ws)
+	local isPart, constraints = {}, {}
+	local index = {owner=self,pending={},pendingCount=0,size=0,rejoin=true,
+		order={},next={},prev={},isPart=isPart,constraints=constraints,kinds={Part=isPart,Mover={},Align={},WeldConstraint={},Rigid={}},
+		grid={},static={},movingSet={},shifted={},anchored={},loose={},linked={},jointed={},partToAsm={}}
+	index.order[index] = 0
+	local last = index
+	for _, node in if type(ws) == "table" and ws._rawDescendants then ws:_rawDescendants() else ws:GetDescendants() do
+		local kind = kindOf(node)
+		if not kind then continue end
+		index.size += 1
+		index.order[node], index.next[last], index.prev[node] = index.size*RANK_GAP, node, last
+		last = node
+		self:_enter(index,node,kind)
 	end
+	self:_finish(index)
+	return index
+end
+
+-- Apply only what was added, removed, re-anchored or re-jointed since the last query.
+function Physics:_update(index,ws)
+	local pending, seen, arrived = index.pending, {}, {}
+	index.pending, index.pendingCount, index.retied = {}, 0, nil
+	local inside = {[ws]=true}
+	local function isInside(node)
+		local known = inside[node]
+		if known == nil then
+			local parent = rawget(node,"__parent")
+			known = parent ~= nil and isInside(parent)
+			inside[node] = known
+		end
+		return known
+	end
+	for _, nodes in pending do
+		for _, node in nodes do
+			local kind = kindOf(node)
+			if not kind or seen[node] or node == ws then continue end
+			seen[node] = true
+			if index.order[node] then
+				leave(index,node,kind)
+				index.size -= 1
+			end
+			if isInside(node) then table.insert(arrived,node) end
+		end
+	end
+	for _, node in arrived do
+		if not link(index,ws,node) then return false end
+		index.size += 1
+		self:_enter(index,node,kindOf(node))
+	end
+	-- Parts that moved once and stopped go back into the grid; the rest stay out of it.
+	for part, last in index.shifted do
+		local cf = part.__props.CFrame
+		if rawequal(last,cf) then self:_settle(index,part) else index.shifted[part] = cf end
+	end
+	self:_finish(index)
+	return true
+end
+
+function Physics:_index(ws)
+	if type(ws) ~= "table" or rawget(ws,"__ctx") == nil then return self:_build(ws) end
+	local index = rawget(ws,"__physicsIndex")
+	if index and index.owner == self and index.pending then
+		if index.pendingCount == 0 then return index end
+		if self:_update(index,ws) then return index end
+	end
+	observe(ws)
+	index = self:_build(ws)
+	rawset(ws,"__physicsIndex",index)
 	return index
 end
 
@@ -1426,9 +1556,11 @@ function Physics:step(workspace: any, dt: number)
 	local dv = Vector3.new(0, -(tonumber(gravity) or DEFAULT_GRAVITY) * dt, 0)
 	local floor = get(workspace, "FallenPartsDestroyHeight", -500)
 	local fallen = {}
-	-- index.parts order, not hash order: contact and removal events must replay identically.
-	for _, first in index.parts do
-		local asm = index.partToAsm[first]
+	-- Traversal order, not hash order: contact and removal events must replay identically.
+	-- A CFrame listener can change the topology meanwhile; finish the step on the assemblies it began with.
+	local partToAsm = index.partToAsm
+	for _, first in index.assemblyParts do
+		local asm = partToAsm[first]
 		if not asm or asm.root ~= first or asm.anchored then continue end
 		if first.CFrame.Position.Y < floor then
 			for _, p in asm.parts do table.insert(fallen, p) end

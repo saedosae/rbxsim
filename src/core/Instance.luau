@@ -257,6 +257,14 @@ local function notifyAncestors(node, event, nodes)
 	end
 end
 
+-- Tell a physics index which nodes to look at again. Past the size of the index a rebuild is
+-- cheaper, and nothing else would release the nodes if no query ever comes.
+function Instance.markSpatial(index, nodes)
+	if not index.pending then return end
+	index.pendingCount += #nodes
+	if index.pendingCount > index.size + 1000 then index.pending = nil else table.insert(index.pending, nodes) end
+end
+
 local function setParent(self, parent, silent)
 	local old = self.Parent
 	if old == parent then return end
@@ -275,13 +283,6 @@ local function setParent(self, parent, silent)
 	rawset(self, "__parent", parent)
 	if parent then table.insert(parent.__children, self) end
 	rawset(self, "__parentChanging", nil)
-	-- A spatial query may cache membership, never transforms or query flags.
-	local function invalidateParts(node)
-		while node do
-			rawset(node, "__queryParts", nil)
-			node = rawget(node, "__parent")
-		end
-	end
 	-- Scoped invalidation: VFX folders, values and GUI reparenting skip the spatial rebuild,
 	-- and non-GUI trees skip the layout cache flush.
 	local scripts, wantScripts = nil, parent ~= nil and self.__ctx.onScriptParented ~= nil
@@ -301,8 +302,13 @@ local function setParent(self, parent, silent)
 		end
 	end
 	if spatial then
-		invalidateParts(old)
-		invalidateParts(parent)
+		for _, node in {old or false, parent or false} do
+			while node do
+				local index = rawget(node, "__physicsIndex")
+				if index then Instance.markSpatial(index, nodes) end
+				node = rawget(node, "__parent")
+			end
+		end
 	end
 	if gui then invalidate(self, "Parent") end
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
@@ -1335,7 +1341,6 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	if type(partList) ~= "table" or type(cframeList) ~= "table" then return end
 	local count = math.min(#partList, #cframeList)
 	local quiet = eventMode and tostring(eventMode):find("FireCFrameChanged") ~= nil
-	-- A CFrame write never touches __queryParts (membership only), so no per-part rebuild.
 	for i = 1, count do
 		local part, cf = partList[i], cframeList[i]
 		if part and cf then Methods._rawSet(part, "CFrame", cf, quiet) end

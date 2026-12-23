@@ -1260,8 +1260,85 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		root.CFrame = CFrame.new(5, 5, 0)
 		physics:step(ws, 1 / 60)
 		t.vec(previous.Position, 5, 11, 0)
+		local cells = index.static
 		part(ctx, ws, "Extra", Vector3.new(30, 0, 0))
-		t.ok(physics:_index(ws) ~= index, "a new part rebuilds the index")
+		t.eq(#physics:getPartBoundsInBox(ws, CFrame.new(30, 0, 0), Vector3.one), 1)
+		t.ok(rawget(ws, "__physicsIndex") == index and index.static == cells, "a new part updates the index in place")
+	end)
+
+	t.test("Physics: after any mix of edits the updated index answers exactly like a rebuilt one", function()
+		for seed = 1, 12 do
+			local ctx, ws, physics = makeEnv()
+			local rng = Datatypes.Random.new(seed)
+			local live, joints, step = {}, {}, 0
+			local function at() return Vector3.new(rng:NextInteger(-60, 60), rng:NextInteger(0, 30), rng:NextInteger(-60, 60)) end
+			local function pick(list) return list[rng:NextInteger(1, math.max(1, #list))] end
+			local function parent() return if rng:NextNumber() < 0.5 then ws else pick(live) or ws end
+			local function move(obj, to) pcall(function() obj.Parent = to end) end -- a cyclic parent is refused
+			local edits = {
+				function()
+					local p = part(ctx, ws, "P" .. step, at(), Vector3.one * rng:NextInteger(1, 12), rng:NextNumber() < 0.7)
+					if rng:NextNumber() < 0.05 then p.Size = Vector3.one * 900 end
+					move(p, parent())
+					table.insert(live, p)
+				end,
+				function() local p = pick(live) if p then p.CFrame = CFrame.new(at()) end end,
+				function() local p = pick(live) if p then p.Size = Vector3.one * rng:NextInteger(1, 12) end end,
+				function() local p = pick(live) if p then p.Anchored = not p.Anchored end end,
+				function() local p = pick(live) if p then move(p, parent()) end end,
+				function() local p = pick(live) if p then move(p, nil) end end,
+				function() local p = pick(live) if p and rng:NextNumber() < 0.4 then p:Destroy() end end,
+				function() local p = pick(live) if p then ws:BulkMoveTo({ p }, { CFrame.new(at()) }, Enum.BulkMoveMode.FireCFrameChanged) end end,
+				function()
+					local j = Instance.new(pick({ "Weld", "WeldConstraint", "Motor6D", "AlignPosition", "BodyVelocity" }), ctx)
+					if j:IsA("JointInstance") or j.ClassName == "WeldConstraint" then
+						j.Part0, j.Part1 = pick(live), pick(live)
+						table.insert(joints, j)
+					end
+					j.Parent = parent()
+				end,
+				function() local j = pick(joints) if j then j.Part1 = pick(live) end end,
+				function() local j = pick(joints) if j and j.ClassName ~= "WeldConstraint" then j.Enabled = not j.Enabled end end,
+				function() local j = pick(joints) if j then move(j, if rng:NextNumber() < 0.5 then nil else parent()) end end,
+			}
+			for _ = 1, 100 do
+				for _ = 1, math.max(1, rng:NextInteger(-4, 6)) do
+					step += 1
+					pick(edits)()
+				end
+				for i = #live, 1, -1 do if live[i].__destroyed then table.remove(live, i) end end
+				local updated = physics:_index(ws)
+				local rebuilt = physics:_build(ws)
+				local function names(list) local out = {} for i, x in list do out[i] = x.__simId end return table.concat(out, ",") end
+				local function show(index)
+					local out = { names(index.assemblyParts), names(index.aligns), names(index.forces) }
+					for _, edge in index.jointOrder do
+						table.insert(out, edge.joint.inst.__simId .. ":" .. edge.parent.__simId .. ">" .. edge.child.__simId)
+					end
+					for _, p in index.assemblyParts do table.insert(out, "root" .. index.partToAsm[p].root.__simId) end
+					local fixed = {}
+					for p in index.anchored do table.insert(fixed, p.__simId) end
+					table.sort(fixed)
+					table.insert(out, "fixed" .. table.concat(fixed, ","))
+					rawset(ws, "__physicsIndex", index)
+					local params = { MaxParts = 5 }
+					for i = 1, 6 do
+						local centre = Vector3.new(i * 20 - 70, 10, i * 15 - 50)
+						table.insert(out, "box" .. names(physics:getPartBoundsInBox(ws, CFrame.new(centre), Vector3.one * 30, params)))
+						local hit = physics:raycast(ws, centre + Vector3.yAxis * 80, Vector3.new(i, -160, 3))
+						table.insert(out, "ray" .. if hit then hit.Instance.__simId .. "@" .. hit.Distance else "-")
+					end
+					table.insert(out, "all" .. names(physics:getPartBoundsInRadius(ws, Vector3.zero, 5000)))
+					return table.concat(out, "|")
+				end
+				local expected, actual = show(rebuilt), show(updated)
+				t.eq(actual, expected, "seed " .. seed .. " edit " .. step)
+				local total = 0
+				for _, list in updated.grid do total += #list end
+				for _, keys in updated.static do total -= #keys end
+				t.eq(total, 0, "no removed part stays in the grid")
+			end
+		end
 	end)
 
 	-----------------------------------------------------------------------
@@ -1297,7 +1374,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			local ctx, ws = makeEnv()
 			local _, emitter = emitterRig(ctx, ws)
 			local engine = ParticleEngine.new({ seed = 7, maxActiveParticles = 100 })
-			for _ = 1, 60 do
+			for _ = 1, 100 do
 				engine:step(ws, 1 / 60)
 			end
 			t.eq(engine:getStats().activeParticles, 30, "Rate 30 over one second")
