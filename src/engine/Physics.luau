@@ -859,14 +859,30 @@ function Physics:_jointGraph(joints: { any })
 	return adj
 end
 
+-- A joint never moves an anchored part. Humanoid rigs are the exception: the simulator anchors players'.
+local function fixed(index, part)
+	if index.loose[part] then return false end
+	local model = part.FindFirstAncestorWhichIsA and part:FindFirstAncestorWhichIsA("Model")
+	return not (model and model:FindFirstChildOfClass("Humanoid"))
+end
+
 -- Compile a deterministic root-to-leaf spanning tree once per topology.
 -- Mark on enqueue so a cycle or redundant weld cannot drive a part twice.
 function Physics:_jointOrder(index)
 	local adj = self:_jointGraph(index.joints)
 	local visited, order = {}, {}
+	for part in index.jointed do
+		if fixed(index, part) then visited[part] = true end
+	end
+	for _, joint in index.joints do
+		-- Both ends stay where scripts put them; take the offset again once one comes loose.
+		if joint.kind == "WeldConstraint" and visited[joint.p0] and visited[joint.p1] then
+			self._weldConstraintOffsets[joint.inst] = nil
+		end
+	end
 	for _, root in index.assemblyParts do
 		local asm = index.partToAsm[root]
-		if not asm or root ~= asm.root or not adj[root] then continue end
+		if not asm or not adj[root] or (root ~= asm.root and not visited[root]) then continue end
 		local queue = {root}
 		visited[root] = true
 		local head = 1
@@ -919,22 +935,28 @@ function Physics:_solveJoints(index)
 end
 
 -- Pick an assembly root: anchored part, else a part that is never a joint Part1.
-local function chooseRoots(assemblies: any, joints: { any })
+-- On a client, a part the server sent leads the parts and joints the client made.
+local function chooseRoots(assemblies: any, joints: { any }, sent: any)
 	local isChild = {}
 	for _, j in joints do
-		isChild[j.p1] = true
+		if not sent or sent[j.inst] then isChild[j.p1] = true end
 	end
 	for _, asm in assemblies do
 		if asm.anchoredPart then
 			asm.root = asm.anchoredPart
 		else
-			local best = asm.parts[1]
+			local best
 			for _, p in asm.parts do
-				if not isChild[p] then
+				if not isChild[p] and (not sent or sent[p]) then
 					best = p
 					break
 				end
 			end
+			for _, p in asm.parts do
+				if best then break end
+				if not isChild[p] then best = p end
+			end
+			best = best or asm.parts[1]
 			asm.root = best
 		end
 	end
@@ -1068,13 +1090,15 @@ local function observe(ws)
 					if (key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity") then
 						-- A velocity set on any part belongs to its whole assembly.
 						local asm = index.partToAsm[obj]
-						if asm and asm.root ~= obj and not index.stepping and not index.retied then
+						if asm and asm.root ~= obj and not index.stepping and index.pendingCount > 0 then
+							asm = index.owner:_index(root).partToAsm[obj]
+						end
+						if asm and asm.root ~= obj and not index.stepping then
 							asm.root:_rawSet(key, obj.__props[key], true)
 						end
 					elseif spatialKeys[key] then
 						moved(index,obj)
 					elseif index.constraints[obj] or (key=="Anchored" and index.order[obj]) then
-						index.retied = true
 						Instance.markSpatial(index,{obj})
 					end
 				end
@@ -1224,7 +1248,7 @@ function Physics:_rejoin(index)
 	end
 	index.assemblyParts = ranked(index,members)
 	index.assemblies, index.partToAsm = self:_buildAssemblies(index.assemblyParts,joints)
-	chooseRoots(index.assemblies,joints)
+	chooseRoots(index.assemblies,joints,index.vm and index.vm.clientToServer)
 	index.jointOrder = self:_jointOrder(index)
 	for part, asm in index.partToAsm do
 		if asm.anchored then index.anchored[part] = true end
@@ -1242,7 +1266,7 @@ end
 
 function Physics:_build(ws)
 	local isPart, constraints = {}, {}
-	local index = {owner=self,pending={},pendingCount=0,size=0,rejoin=true,
+	local index = {owner=self,vm=type(ws)=="table" and rawget(ws,"__ctx") and ws.__ctx.vm,pending={},pendingCount=0,size=0,rejoin=true,
 		order={},next={},prev={},isPart=isPart,constraints=constraints,kinds={Part=isPart,Mover={},Align={},WeldConstraint={},Rigid={}},
 		grid={},static={},movingSet={},shifted={},anchored={},loose={},linked={},jointed={},partToAsm={}}
 	index.order[index] = 0
@@ -1262,7 +1286,7 @@ end
 -- Apply only what was added, removed, re-anchored or re-jointed since the last query.
 function Physics:_update(index,ws)
 	local pending, seen, arrived = index.pending, {}, {}
-	index.pending, index.pendingCount, index.retied = {}, 0, nil
+	index.pending, index.pendingCount = {}, 0
 	local inside = {[ws]=true}
 	local function isInside(node)
 		local known = inside[node]
@@ -1475,22 +1499,22 @@ local function humanoidParams(model, root)
 		__auditGeometry = true } -- CanQuery does not matter for collisions
 end
 
-local function standing(asm, index)
+local function standing(asm, partToAsm)
 	local model = asm.root:FindFirstAncestorWhichIsA("Model")
 	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
 	if not humanoid or humanoid.Health <= 0 or humanoid.PlatformStand or humanoid.Sit then return nil end
 	local state = enumName(humanoid:GetState())
 	if state == "Physics" or state == "Ragdoll" or state == "FallingDown" or state == "Dead" then return nil end
 	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-	if not root or index.partToAsm[root] ~= asm then return nil end
+	if not root or partToAsm[root] ~= asm then return nil end
 	return humanoid, root, model
 end
 
 -- A living humanoid is held at its standing height above whatever is under its root, so it
 -- steps up anything lower than the root's centre.
-function Physics:_stand(workspace, asm, index, v, before, dt)
+function Physics:_stand(workspace, asm, partToAsm, v, before, dt)
 	if v.Y > 0 then return v end
-	local humanoid, root, model = standing(asm, index)
+	local humanoid, root, model = standing(asm, partToAsm)
 	if not humanoid then return v end
 	local height = Physics.standHeight(humanoid, root)
 	local position = root.CFrame.Position
@@ -1580,7 +1604,7 @@ function Physics:step(workspace: any, dt: number)
 		end
 		local before = root.CFrame.Position.Y
 		v = self:_advance(asm, index, v, dt)
-		v = self:_stand(workspace, asm, index, v, before, dt)
+		v = self:_stand(workspace, asm, partToAsm, v, before, dt)
 		for _, p in asm.parts do
 			set(p, "AssemblyLinearVelocity", v)
 			set(p, "AssemblyAngularVelocity", w)

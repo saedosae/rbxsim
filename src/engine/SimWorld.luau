@@ -161,10 +161,12 @@ local function newVM(world,role,id)
 		if role=="client" then
 			if kind=="prop" and obj.__className=="Camera" then
 				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
-				-- stays until the camera is handed back.
-				local by=world.scheduler.contexts[coroutine.running()]
-				if key=="CameraType" or key=="CameraSubject" or (key=="CFrame" and (vm.tweening or type(by)=="table" and by.script)) then
-					rawset(obj,"__userCFrame",false)
+				-- pins the camera until CameraType or CameraSubject is set.
+				if key=="CFrame" then
+					local by=world.scheduler.contexts[coroutine.running()]
+					local scenario=if type(by)=="table" then not by.script else world.scheduler.running==0 and not vm.tweening
+					if scenario then rawset(obj,"__pinned",true) end
+					rawset(obj,"__userCFrame",rawget(obj,"__pinned")==true)
 				end
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
@@ -429,12 +431,12 @@ end
 -- Returns what the code returns, or nil and the message when it fails before it yields.
 local function evaluate(vm,code,...)
 	local fn,err=environment(vm.world,vm,nil).loadstring(code,"eval-"..vm.id)
-	if not fn then record(vm.world,vm,nil,"error",err,err) return nil,(tostring(err):gsub("%s*%[Stack Begin%].*","")) end
+	if not fn then record(vm.world,vm,nil,"error",err,err) return nil,(tostring(err):gsub("%s*%[Stack Begin%].*",""):gsub("%s*stack traceback:.*","")) end
 	local results
-	local thread=vm.scheduler:spawn(vm.scheduler:_thread(function(...) results=table.pack(fn(...)) end,{vm=vm}),...)
+	local label={vm=vm}
+	vm.scheduler:spawn(vm.scheduler:_thread(function(...) results=table.pack(fn(...)) end,label),...)
 	if results then return table.unpack(results,1,results.n) end
-	local last=vm.world.errors[#vm.world.errors]
-	if coroutine.status(thread)=="dead" and last then return nil,last.message end
+	if label.failed~=nil then return nil,tostring(label.failed) end
 end
 function Client:eval(code,...) return evaluate(self,code,...) end
 function World:evalServer(code,...) return evaluate(self.server,code,...) end
@@ -618,7 +620,7 @@ function World:addPlayer(name,userId)
 	local player=Instance.new("Player",self.server.ctx)
 	player.Name,player.DisplayName,player.UserId=name,name,userId or self.nextId
 	for _,class in {"PlayerGui","PlayerScripts","Backpack"} do Instance.new(class,self.server.ctx).Parent=player end
-	for _,key in {"CameraMode","CameraMinZoomDistance","CameraMaxZoomDistance"} do
+	for _,key in {"CameraMode","CameraMaxZoomDistance","CameraMinZoomDistance"} do
 		local value=s.StarterPlayer:_rawGet(key)
 		if value~=nil then player[key]=value end
 	end
@@ -921,117 +923,140 @@ end
 
 -- ProximityPrompt: which prompts a player sees, and holding their key or button.
 local PROMPT_SERVICE_EVENT={Triggered="PromptTriggered",TriggerEnded="PromptTriggerEnded"}
-local function firePrompt(client,prompt,event,arg)
-	local server=client.clientToServer[prompt]
+local function firePrompt(client,prompt,event)
 	local name=PROMPT_SERVICE_EVENT[event] or event
-	-- Shown and Hidden are local to the player who sees the prompt.
-	if server and not arg then
-		server[event]:Fire(client.serverPlayer)
-		client.world.server.game:GetService("ProximityPromptService")[name]:Fire(server,client.serverPlayer)
+	local function fire(vm,target,player)
+		if not target or target.__destroyed then return end
+		target[event]:Fire(player)
+		vm.game:GetService("ProximityPromptService")[name]:Fire(target,player)
 	end
-	if prompt.__destroyed then return end
-	prompt[event]:Fire(arg or client.player)
-	client.game:GetService("ProximityPromptService")[name]:Fire(prompt,arg or client.player)
+	fire(client.world.server,client.clientToServer[prompt],client.serverPlayer)
+	fire(client,prompt,client.player)
 end
 local function promptPosition(prompt)
 	local parent=rawget(prompt,"__parent")
 	if not parent then return nil end
 	if parent:IsA("BasePart") then return parent.__props.Position end
 	if parent:IsA("Attachment") then return parent.WorldPosition end
-	if parent:IsA("Model") then return parent:GetPivot().Position end
+	return parent:IsA("Model") and parent.PrimaryPart and parent.PrimaryPart.Position or nil
+end
+-- Where an enabled prompt is, if the player's character is close enough to use it.
+local function promptInReach(client,prompt,here)
+	-- Runs for every prompt in the game, every frame: read raw and leave the ancestor walk for last.
+	local props=prompt.__props
+	local at=props.Enabled and promptPosition(prompt)
+	if at and (at-here).Magnitude<=props.MaxActivationDistance and prompt:IsDescendantOf(client.workspace) then return at end
 	return nil
 end
-local function promptsInReach(client)
-	local ctx,out=client.ctx,{}
-	local service=client.game:GetService("ProximityPromptService")
+local function promptUser(client)
 	local char=client.player.Character
 	local root=char and char:FindFirstChild("HumanoidRootPart")
-	if not next(ctx.prompts) or not root or service.Enabled==false then return out end
-	local near,here={},root.Position
+	return if client.game:GetService("ProximityPromptService").Enabled~=false then root else nil
+end
+-- keyProperty: the input the prompts share or compete for, KeyboardKeyCode or GamepadKeyCode.
+local function promptsShown(client,keyProperty)
+	local ctx,out,near=client.ctx,{},{}
+	local root=next(ctx.prompts) and promptUser(client)
+	if not root then return out end
+	local here,view=root.Position,client.workspace.CurrentCamera.CFrame
 	for prompt in ctx.prompts do
 		if prompt.__destroyed then ctx.prompts[prompt]=nil continue end
-		-- Every prompt in the game, every frame: read raw and leave the ancestor walk for last.
-		local props=prompt.__props
-		local at=props.Enabled and promptPosition(prompt)
-		if not at then continue end
-		local distance=(at-here).Magnitude
-		if distance<=props.MaxActivationDistance and prompt:IsDescendantOf(client.workspace) then
-			table.insert(near,{prompt=prompt,at=at,distance=distance})
+		local at=promptInReach(client,prompt,here)
+		if at then
+			local offset=at-view.Position
+			table.insert(near,{prompt=prompt,at=at,facing=offset:Dot(view.LookVector)/math.max(offset.Magnitude,1e-6)})
 		end
 	end
+	-- Of prompts that compete, Roblox shows the one the camera points at.
 	table.sort(near,function(a,b)
-		if a.distance==b.distance then return a.prompt.__simId<b.prompt.__simId end
-		return a.distance<b.distance
+		if a.facing==b.facing then return a.prompt.__simId<b.prompt.__simId end
+		return a.facing>b.facing
 	end)
 	local params=D.RaycastParams.new()
 	-- Roblox looks from the camera. Nobody turns the simulated one, so a clear view from the character counts too.
 	local function clear(from,entry) return client.physics:raycast(client.workspace,from,entry.at-from,params)==nil end
-	local usedKeys,global={},false
+	local X=E.ProximityPromptExclusivity
+	local limit,usedKeys,competing,global=client.game:GetService("ProximityPromptService").MaxPromptsVisible,{},false,false
 	for _,entry in near do
+		if #out>=limit then break end
 		local prompt=entry.prompt
-		if #out>=service.MaxPromptsVisible then break end
-		local how,key=prompt.Exclusivity,tostring(prompt.KeyboardKeyCode)
-		if how~=E.ProximityPromptExclusivity.AlwaysShow
-			and (global or usedKeys[key] or (how==E.ProximityPromptExclusivity.OneGlobally and #out>0)) then continue end
+		local how,key,parent=prompt.Exclusivity,tostring(prompt[keyProperty]),prompt.Parent
+		if how~=X.AlwaysShow and (global or usedKeys[key] or (how==X.OneGlobally and competing)) then continue end
 		if prompt.RequiresLineOfSight then
-			local parent=prompt.Parent
-			params.FilterDescendantsInstances={char,if parent:IsA("Attachment") then parent.Parent else parent}
-			if not clear(root.Position+V.new(0,1.5,0),entry) and not clear(client.workspace.CurrentCamera.CFrame.Position,entry) then continue end
+			params.FilterDescendantsInstances={client.player.Character,if parent:IsA("Attachment") then parent.Parent else parent}
+			if not clear(here+V.new(0,1.5,0),entry) and not clear(view.Position,entry) then continue end
 		end
-		if how~=E.ProximityPromptExclusivity.AlwaysShow then
-			usedKeys[key]=true
-			global=how==E.ProximityPromptExclusivity.OneGlobally
-		end
+		if how~=X.AlwaysShow then usedKeys[key],competing,global=true,true,how==X.OneGlobally end
 		table.insert(out,prompt)
 	end
 	return out
 end
-local function releasePrompt(client,index)
-	local held=client.ctx.promptHolds[index]
-	if not held then return end
+local function releasePrompts(client,index)
+	local holds=client.ctx.promptHolds[index]
 	client.ctx.promptHolds[index]=nil
-	if held.prompt.HoldDuration>0 then firePrompt(client,held.prompt,"PromptButtonHoldEnded") end
-	if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
-end
-local function holdPrompt(client,index,prompt)
-	releasePrompt(client,index)
-	local held={prompt=prompt,triggered=false}
-	client.ctx.promptHolds[index]=held
-	local function trigger()
-		if client.removed or client.ctx.promptHolds[index]~=held or prompt.__destroyed then return end
-		held.triggered=true
-		firePrompt(client,prompt,"Triggered")
+	for _,held in holds or {} do
+		if held.timed then firePrompt(client,held.prompt,"PromptButtonHoldEnded") end
+		if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
 	end
-	if prompt.HoldDuration<=0 then return trigger() end
-	firePrompt(client,prompt,"PromptButtonHoldBegan")
-	client.world.scheduler:delay(prompt.HoldDuration,trigger)
+end
+local function holdPrompts(client,index,prompts)
+	releasePrompts(client,index)
+	local holds={}
+	client.ctx.promptHolds[index]=holds
+	for _,prompt in prompts do
+		local held={prompt=prompt,timed=prompt.HoldDuration>0,triggered=false}
+		table.insert(holds,held)
+		local function trigger()
+			if client.removed or client.ctx.promptHolds[index]~=holds or not table.find(holds,held) then return end
+			-- It may have been disabled or left behind during the hold.
+			local root=promptUser(client)
+			if prompt.__destroyed or not root or not promptInReach(client,prompt,root.Position) then return end
+			held.triggered=true
+			firePrompt(client,prompt,"Triggered")
+		end
+		if held.timed then
+			firePrompt(client,prompt,"PromptButtonHoldBegan")
+			client.world.scheduler:delay(prompt.HoldDuration,trigger)
+		else trigger() end
+	end
 end
 function promptInput(client,prompt,down)
-	if down then holdPrompt(client,prompt,prompt) else releasePrompt(client,prompt) end
+	if not down then return releasePrompts(client,prompt) end
+	local root=promptUser(client)
+	if root and promptInReach(client,prompt,root.Position) then holdPrompts(client,prompt,{prompt}) end
 end
 local function stepPrompts(client)
 	local ctx=client.ctx
 	if not next(ctx.prompts) and #ctx.promptsShown==0 then return end
-	local before,now=ctx.promptsShown,promptsInReach(client)
-	ctx.promptsShown=now
 	local mode=ctx.inputMode
+	local before,now=ctx.promptsShown,promptsShown(client,if mode=="gamepad" then "GamepadKeyCode" else "KeyboardKeyCode")
+	ctx.promptsShown=now
 	local input=E.ProximityPromptInputType[if mode=="gamepad" then "Gamepad" elseif mode=="touch" then "Touch" else "Keyboard"]
+	local service=client.game:GetService("ProximityPromptService")
 	for _,prompt in before do
 		if table.find(now,prompt) then continue end
-		for index,held in ctx.promptHolds do if held.prompt==prompt then releasePrompt(client,index) end end
-		firePrompt(client,prompt,"PromptHidden",input)
+		for index,holds in ctx.promptHolds do
+			for _,held in holds do if held.prompt==prompt then releasePrompts(client,index) break end end
+		end
+		if prompt.__destroyed then continue end
+		prompt.PromptHidden:Fire()
+		service.PromptHidden:Fire(prompt)
 	end
 	for _,prompt in now do
-		if not table.find(before,prompt) then firePrompt(client,prompt,"PromptShown",input) end
+		if table.find(before,prompt) then continue end
+		prompt.PromptShown:Fire(input)
+		service.PromptShown:Fire(prompt,input)
 	end
 end
 -- A press reaches the prompts in reach right now, so a scenario may move the character and press at once.
-local function promptKey(client,index,property,key,down)
-	if not down then return releasePrompt(client,index) end
+local function promptKey(client,index,keyProperty,key,down)
+	if not down then return releasePrompts(client,index) end
 	if client.ctx.focus then return end
-	for _,prompt in promptsInReach(client) do
-		if prompt[property]==key then return holdPrompt(client,index,prompt) end
+	local prompts={}
+	for _,prompt in promptsShown(client,keyProperty) do
+		if prompt[keyProperty]==key then table.insert(prompts,prompt) end
 	end
+	if #prompts>0 then holdPrompts(client,index,prompts) end
 end
 
 function World:step(dt)
@@ -1224,7 +1249,7 @@ local function dispatch(client,kind,key,state,processed,opts)
 			local sink=true
 			ctx.scheduler:spawn(ctx.scheduler:_thread(function()
 				sink=action.fn(action.name,state,obj)~=E.ContextActionResult.Pass
-			end,{vm=client}))
+			end,{vm=client,script=client.sources[debug.info(action.fn,"s")]}))
 			if sink then processed=true break end
 		end
 	end
@@ -1835,6 +1860,7 @@ end
 function Client:triggerPrompt(key)
 	local prompt=lookup(self.workspace,key,"ProximityPrompt")
 	-- Fires whatever the distance. A prompt this client made fires only here.
+	assert(self.serverToClient[prompt] or prompt.__ctx==self.ctx,"Prompt is not replicated")
 	firePrompt(self,self.serverToClient[prompt] or prompt,"Triggered")
 end
 function Client:fireRemote(key,...)

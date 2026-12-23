@@ -1266,6 +1266,49 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.ok(rawget(ws, "__physicsIndex") == index and index.static == cells, "a new part updates the index in place")
 	end)
 
+	t.test("Physics: parts added by a listener mid-removal or mid-step do not go missing, linger or drop an NPC", function()
+		local ctx, ws, physics = makeEnv()
+		local store = Instance.new("Folder", ctx)
+		local folder = Instance.new("Folder", ctx)
+		folder.Parent = ws
+		physics:_index(ws)
+		local extra
+		local link = ws.DescendantRemoving:Connect(function()
+			extra = part(ctx, ws, "Extra", Vector3.new(0, 5, 0))
+			extra.Parent = folder
+			physics:_index(ws)
+		end)
+		local down = function() local hit = physics:raycast(ws, Vector3.new(0, 20, 0), Vector3.new(0, -30, 0)) return hit and hit.Instance end
+		folder.Parent = store
+		t.eq(down(), nil, "left with its folder")
+		link:Disconnect()
+		folder.Parent = ws
+		t.eq(down(), extra, "came back with its folder")
+
+		part(ctx, ws, "Floor", Vector3.new(100, -1, 0), Vector3.new(80, 2, 80))
+		local roots = {}
+		for i = 1, 2 do
+			local model = Instance.new("Model", ctx)
+			local root = part(ctx, ws, "HumanoidRootPart", Vector3.new(90 + i * 8, 3, 0), Vector3.new(2, 2, 1), false)
+			root.Parent, model.PrimaryPart = model, root
+			root.CanCollide = false
+			Instance.new("Humanoid", ctx).Parent = model
+			model.Parent = ws
+			roots[i] = root
+		end
+		for _ = 1, 30 do physics:step(ws, 1 / 60) end
+		local height = roots[2].Position.Y
+		roots[1]:GetPropertyChangedSignal("CFrame"):Connect(function()
+			part(ctx, ws, "Debris", Vector3.new(110, 30, 30), Vector3.one, false)
+			physics:_index(ws)
+		end)
+		for i = 1, 30 do
+			roots[1].AssemblyLinearVelocity = Vector3.new(4, 0, 0)
+			physics:step(ws, 1 / 60)
+		end
+		t.near(roots[2].Position.Y, height, 0.01)
+	end)
+
 	t.test("Physics: after any mix of edits the updated index answers exactly like a rebuilt one", function()
 		for seed = 1, 12 do
 			local ctx, ws, physics = makeEnv()
@@ -1919,13 +1962,19 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client:pressKey("F", 0.6)
 			sim:advance(1, 30)
 			t.eq(log(), "HoldTriggered HoldTriggerEnded")
+			client:keyDown("F")
+			client:eval("workspace.Hold.HoldPrompt.Enabled = false")
+			sim:step(0.6)
+			client:keyUp("F")
+			client:eval("workspace.Hold.HoldPrompt.Enabled = true")
+			t.eq(log(), "", "disabled during the hold")
 			client:pressKey("G")
 			t.eq(log(), "", "a wall blocks the line of sight")
 			sim:evalServer("workspace.Tap.Position += Vector3.new(50, 0, 0)")
 			sim:advance(0.1, 30)
 			client:pressKey("E")
 			t.eq(log(), "", "out of MaxActivationDistance")
-			t.eq(table.concat(client.globals.shown, " "):gsub("+HoldPrompt ", ""), "+TapPrompt -TapPrompt")
+			t.eq(table.concat(client.globals.shown, " "):gsub("+HoldPrompt ", ""), "+TapPrompt -HoldPrompt -TapPrompt +HoldPrompt")
 			client:eval([[
 				local mine = Instance.new("ProximityPrompt")
 				mine.Name, mine.Parent = "Mine", workspace.Hold
@@ -1972,9 +2021,17 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client:eval("game.Players.LocalPlayer.CameraMaxZoomDistance = 100")
 			sim:step()
 			t.near(away(), 6, 0.01, "a looser limit does not zoom back out")
-			client:eval("workspace.CurrentCamera.CFrame = CFrame.new(1, 2, 3)")
+			client:eval([==[
+				workspace.CurrentCamera.CFrame = CFrame.new(1, 2, 3)
+				local shake = Instance.new("LocalScript")
+				shake.Source = "game:GetService('RunService').RenderStepped:Connect(function() workspace.CurrentCamera.CFrame *= CFrame.new(0, 1e-5, 0) end)"
+				shake.Parent = game.Players.LocalPlayer.PlayerGui
+			]==])
 			sim:advance(0.2, 30)
-			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 1, 1e-3, "a scenario's camera holds")
+			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 1, 1e-3, "a scenario's camera holds while the game shakes it")
+			client:eval("workspace.CurrentCamera.CameraType = Enum.CameraType.Custom")
+			sim:advance(0.1, 30)
+			t.near(away(), 6, 0.01, "until the scenario hands it back")
 		end)
 	end)
 
@@ -2004,7 +2061,30 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:evalServer("workspace.A.Position = Vector3.new(0, 40, 0)")
 			sim:advance(0.1, 30)
 			t.near(client:eval("return workspace.Hat.Position.Y"), 38, 1e-3, "follows a replicated part")
+			sim:evalServer([[
+				for i, name in { "Frame", "Door" } do
+					local p = Instance.new("Part")
+					p.Name, p.Anchored, p.Position, p.Parent = name, true, Vector3.new(50 + i * 5, 5, 0), workspace
+				end
+				local weld = Instance.new("WeldConstraint")
+				weld.Part0, weld.Part1, weld.Parent = workspace.Frame, workspace.Door, workspace.Frame
+				local npc = Instance.new("Part")
+				npc.Name, npc.Position, npc.Parent = "Npc", Vector3.new(200, 500, 0), workspace
+			]])
+			sim:advance(0.1, 30)
+			client:eval([[
+				workspace.Door.Position += Vector3.yAxis * 10
+				local cap = Instance.new("Part")
+				cap.Name, cap.Parent = "Cap", workspace
+				local weld = Instance.new("Weld")
+				weld.Part0, weld.Part1, weld.C0, weld.Parent = cap, workspace.Npc, CFrame.new(0, -3, 0), cap
+			]])
+			sim:advance(0.1, 30)
+			t.near(client:eval("return workspace.Door.Position.Y"), 15, 1e-3, "a joint does not move an anchored part")
+			t.near(client:eval("return workspace.Npc.Position.X"), 200, 1e-3, "a client's weld does not lead the server's part")
+			t.near(client:eval("return workspace.Cap.Position.Y - workspace.Npc.Position.Y"), 3, 1e-3)
 			t.eq(client:eval("local a, b = ... return a + b", 2, 3), 5)
+			sim:evalServer("game:GetService('ScriptContext').Error:Connect(function(m) if m:find('boom') then error('listener') end end)")
 			local value, problem = sim:evalServer("error('boom')")
 			t.eq(value, nil)
 			t.contains(problem, "boom")

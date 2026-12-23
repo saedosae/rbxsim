@@ -277,7 +277,11 @@ local function setParent(self, parent, silent)
 	local nodes = collect(self, {self})
 	rawset(self, "__parentChanging", true)
 	if old then
-		if not silent then notifyAncestors(old, "DescendantRemoving", nodes) end
+		if not silent then
+			notifyAncestors(old, "DescendantRemoving", nodes)
+			-- A handler may have added or taken parts.
+			nodes = collect(self, {self})
+		end
 		table.remove(old.__children, table.find(old.__children, self))
 	end
 	rawset(self, "__parent", parent)
@@ -624,6 +628,12 @@ function Methods:_rawSet(key, value, silent)
 	if key == "WorldPivot" then self.__pivotSet = true end
 	if key == "Health" and type(value) == "number" and self.__className == "Humanoid" then
 		value = math.clamp(value, 0, math.max(0, props.MaxHealth))
+	elseif key == "CameraMinZoomDistance" and self.__className == "Player" then value = math.min(value, props.CameraMaxZoomDistance)
+	elseif key == "CameraMaxZoomDistance" and self.__className == "Player" then value = math.max(value, props.CameraMinZoomDistance)
+	elseif (key == "CameraType" or key == "CameraSubject") and not silent then
+		-- Handing the camera over counts even when the value stays the same.
+		rawset(self, "__userCFrame", false)
+		rawset(self, "__pinned", false)
 	end
 	if old == value then return end
 	local updates = {}
@@ -666,7 +676,6 @@ function Methods:_rawSet(key, value, silent)
 	elseif kind == "Script" and (key == "Enabled" or key == "Disabled") then
 		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
-		-- SimWorld takes the camera back for the player when a script hands it over.
 		rawset(self, "__userCFrame", true)
 	end
 	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end

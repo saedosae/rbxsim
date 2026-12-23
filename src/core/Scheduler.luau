@@ -28,6 +28,7 @@ function Scheduler:_thread(fn, label)
 	assert(type(fn) == "function", "expected function or thread")
 	local thread = coroutine.create(function(...)
 		xpcall(fn, function(err)
+			if type(label) == "table" then label.failed = err end
 			self:_error(err, debug.traceback(tostring(err), 2), label)
 		end, ...)
 	end)
