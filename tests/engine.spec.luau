@@ -1938,21 +1938,21 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 	end)
 
 	t.test("Coverage: the default camera takes over again after a cutscene and keeps to the zoom limits", function()
-		withProject({
-			["default.project.json"] = ROJO_PROJECT,
-			["src/shared/Empty.luau"] = "return nil",
-			["src/client/Cut.client.luau"] = [[
-				local camera = workspace.CurrentCamera
-				camera.CameraType = Enum.CameraType.Scriptable
-				camera.CFrame = CFrame.new(100, 50, 0) * CFrame.Angles(0, 1, 0)
-				task.wait(1)
-				camera.CameraType = Enum.CameraType.Custom
-				task.wait(1)
-				camera.CFrame = CFrame.new(500, 0, 0)
-			]],
-		}, function(path)
-			local sim = SimWorld.boot(path, { players = 1 })
+		sandbox({ players = 1 }, function(sim)
 			local client = sim:getClient(1)
+			client:eval([==[
+				local script = Instance.new("LocalScript")
+				script.Source = [[
+					local camera = workspace.CurrentCamera
+					camera.CameraType = Enum.CameraType.Scriptable
+					camera.CFrame = CFrame.new(100, 50, 0) * CFrame.Angles(0, 1, 0)
+					task.wait(1)
+					camera.CameraType = Enum.CameraType.Custom
+					task.wait(1)
+					camera.CFrame = CFrame.new(500, 0, 0)
+				]]
+				script.Parent = game.Players.LocalPlayer.PlayerGui
+			]==])
 			local function away() return client:eval("return (workspace.CurrentCamera.CFrame.Position - game.Players.LocalPlayer.Character.HumanoidRootPart.Position).Magnitude") end
 			sim:advance(0.5, 30)
 			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 100, 1e-3)
@@ -1964,10 +1964,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			client:eval("game.Players.LocalPlayer.CameraMaxZoomDistance = 6")
 			sim:step()
 			t.near(away(), 6, 0.01)
+			client:eval("game.Players.LocalPlayer.CameraMaxZoomDistance = 100")
+			sim:step()
+			t.near(away(), 6, 0.01, "a looser limit does not zoom back out")
 			client:eval("workspace.CurrentCamera.CFrame = CFrame.new(1, 2, 3)")
 			sim:advance(0.2, 30)
 			t.near(client:eval("return workspace.CurrentCamera.CFrame.Position.X"), 1, 1e-3, "a scenario's camera holds")
-			sim:destroy()
 		end)
 	end)
 

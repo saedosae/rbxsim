@@ -100,8 +100,9 @@ local promptInput
 local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=true}
 local placed={CFrame=true,Position=true,Orientation=true,Rotation=true}
 local effectClass={ParticleEmitter=true,Smoke=true,Fire=true,Sparkles=true,Trail=true,Explosion=true}
+local CAMERA_ZOOM=V.new(0,4,14).Magnitude
 local function newVM(world,role,id)
-	local vm=setmetatable({world=world,id=id,role=role,inputMode="desktop",globals={},shared={},cache={},loading={},started={},
+	local vm=setmetatable({world=world,id=id,role=role,inputMode="desktop",globals={},shared={},cache={},loading={},started={},cameraZoom=CAMERA_ZOOM,
 		tweens=TweenEngine.new(world.scheduler),layout=GuiLayout.new()},Client)
 	vm.particles=ParticleEngine.new({seed=world.opts.seed or 1})
 	function vm.particles.emit(engine,emitter,count)
@@ -165,6 +166,9 @@ local function newVM(world,role,id)
 				if key=="CameraType" or key=="CameraSubject" or (key=="CFrame" and type(by)=="table" and by.script) then
 					rawset(obj,"__userCFrame",false)
 				end
+			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
+				-- The zoom stays where a limit pushed it after the limit loosens.
+				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
 			elseif kind=="prop" and not ctx.receiving then
 				local index=placed[key] and rawget(ctx.workspace,"__physicsIndex")
 				if jointInputs[key] or (index and index.jointed[obj]) then ctx._animDirty=true end
@@ -574,7 +578,6 @@ local function subjectPosition(obj)
 		return obj:GetPivot().Position
 	end
 end
-local CAMERA_ZOOM=V.new(0,4,14).Magnitude
 local function updateDefaultCamera(client)
 	local cam=client.workspace and client.workspace.CurrentCamera
 	if not cam or rawget(cam,"__userCFrame")==true then return end
@@ -601,8 +604,8 @@ local function updateDefaultCamera(client)
 		client.cameraState=state
 	end
 	local player=client.player
-	local zoom=if player.CameraMode==E.CameraMode.LockFirstPerson then 0.5
-		else math.max(player.CameraMinZoomDistance,math.min(CAMERA_ZOOM,player.CameraMaxZoomDistance))
+	client.cameraZoom=math.max(player.CameraMinZoomDistance,math.min(client.cameraZoom,player.CameraMaxZoomDistance))
+	local zoom=if player.CameraMode==E.CameraMode.LockFirstPerson then 0.5 else client.cameraZoom
 	cam:_rawSet("CFrame",D.CFrame.lookAt(pos-state.look*zoom,pos),true)
 	state.cf=cam:_rawGet("CFrame")
 end
