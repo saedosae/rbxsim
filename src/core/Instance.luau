@@ -1389,7 +1389,8 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 			local old = part.__props.CFrame
 			Methods._rawSet(part, "CFrame", cf, quiet)
 			-- Quiet for listeners only: clients still get the move.
-			if quiet and old ~= cf then replicate(part, "prop", "CFrame", cf, old) end
+			local now = part.__props.CFrame
+			if quiet and old ~= now then replicate(part, "prop", "CFrame", now, old) end
 		end
 	end
 	local p = self.__ctx and self.__ctx.profiler

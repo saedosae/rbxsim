@@ -13,7 +13,7 @@ local function transfer(value,map)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,queue={},head=1,traffic={},trafficTotal=0,latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
+	return setmetatable({world=world,queue={},head=1,open={},traffic={},trafficTotal=0,latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
 local function visible(client,obj)
@@ -45,17 +45,22 @@ end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
-	-- Fill references that replicated before the instance they point at.
+	-- References that replicated before the instance they point at: see resolve.
 	local waiting=client.pendingRefs and client.pendingRefs[a]
 	if waiting then
 		client.pendingRefs[a]=nil
-		for _,ref in waiting do
-			if not ref.dest.__destroyed and ref.src.__props[ref.key]==a and ref.dest.__props[ref.key]==nil then
-				-- A character is announced once it is complete: see materialize.
-				if ref.key=="Character" and ref.src:IsA("Player") then client.newCharacters[ref.dest]=b
-				else receive(client.ctx,ref.dest,ref.key,b) end
-			end
-		end
+		for _,ref in waiting do table.insert(client.arrived,{ref=ref,src=a,dest=b}) end
+	end
+end
+-- Once what arrived is complete and in place, let the references to it be seen.
+local function resolve(client)
+	local arrived=client.arrived
+	client.arrived={}
+	for _,item in arrived do
+		local ref=item.ref
+		if ref.dest.__destroyed or ref.src.__props[ref.key]~=item.src or ref.dest.__props[ref.key]~=nil then continue end
+		if ref.key=="Character" and ref.src:IsA("Player") then setCharacter(ref.dest,item.dest)
+		else receive(client.ctx,ref.dest,ref.key,item.dest) end
 	end
 end
 -- Map a property value. A reference to an instance the client lacks is retried when it arrives.
@@ -88,7 +93,9 @@ local function snapshot(client,root)
 	local function add(obj)
 		if not visible(client,obj) then return end
 		client.sent[obj]=true
-		local item={obj=obj,parent=obj.Parent}
+		local away=client.away[obj]
+		client.away[obj]=nil
+		local item={obj=obj,parent=obj.Parent,missed=if away and not away.applied then away[obj] or {} else nil}
 		capture(item)
 		table.insert(entries,item)
 		for _,child in obj:GetChildren() do add(child) end
@@ -96,6 +103,7 @@ local function snapshot(client,root)
 	add(root)
 	return entries
 end
+local apply
 local function materialize(client,entries)
 	local map=client.serverToClient
 	settle(client,entries)
@@ -117,14 +125,10 @@ local function materialize(client,entries)
 		local src=item.obj
 		local dest=map[src]
 		dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
-		if not item.created then
-			-- A replica that was only taken out keeps its identity, not its old state.
-			for k,v in dest.__props do
-				if item.props[k]==nil and type(v)=="table" and rawget(v,"__rbxType")=="Instance" then dest.__props[k]=nil end
-			end
-			for _,tag in dest:GetTags() do
-				if not table.find(item.tags,tag) then dest:RemoveTag(tag) end
-			end
+		if item.missed and not item.created then
+			-- The client still has this object, with its own changes: it needs only what it missed.
+			for _,change in item.missed do apply(change) end
+			continue
 		end
 		for k,v in item.props do
 			if type(v)~="function" and not hiddenSource(k,src) then
@@ -153,18 +157,15 @@ local function materialize(client,entries)
 	end
 	for i=#entries,1,-1 do attach(entries[i].obj) end
 	if entries[1] and not client.roots[entries[1].obj] then attach(entries[1].parent) end
-	for player,character in client.newCharacters do
-		client.newCharacters[player]=nil
-		setCharacter(player,character)
-	end
+	resolve(client)
 end
 
 function Replication:join(client)
 	local server=self.world.server
 	-- Visibility at the tail of the queue can differ from delivered replicas under latency.
 	client.sent={}
-	-- Objects whose Parent listeners are running, and characters that arrived after their reference.
-	client.placing,client.newCharacters={},{}
+	-- Objects whose Parent listeners are running; removals under way; instances that references waited for.
+	client.placing,client.away,client.arrived={},setmetatable({},{__mode="k"}),{}
 	client.serverToClient,client.clientToServer,client.roots={},{},{}
 	pair(client,server.game,client.game)
 	local entries={}
@@ -186,39 +187,90 @@ function Replication:join(client)
 	client.ctx.playerGui=client.playerGui
 end
 
+-- A new object is sent when its Parent listeners are done, or before anything that depends on it.
+function Replication:_send(change)
+	if change.queued then return end
+	change.queued,change.at=true,self.world.scheduler.now+self.latency
+	table.insert(self.queue,change)
+end
+function Replication:_sendFirst(client,obj)
+	local item=client.placing[obj]
+	if item then self:_send(item.all[1].change) end
+end
+function Replication:_sendOpen()
+	local open=self.open
+	self.open={}
+	for _,change in open do self:_send(change) end
+end
 function Replication:mutate(kind,obj,key,value)
 	if type(value)=="function" or hiddenSource(key,obj) then return end
 	local placing
 	for _,client in self.world.clients do
 		if kind=="placed" then
-			if key[client] then settle(client,key[client]) end
+			local entries=key[client]
+			-- One inside another that is being placed goes with that one.
+			local change=entries and entries[1].change
+			if not change then continue end
+			settle(client,entries)
+			self:_send(change)
+			local at=table.find(self.open,change)
+			if at then table.remove(self.open,at) end
 			continue
 		end
-		local entries
+		local entries,away
 		if kind=="parent" and visible(client,obj) then
 			local replica=client.serverToClient[obj]
 			if client.sent[obj] and not (replica and replica.__destroyed) then
+				self:_sendFirst(client,obj)
+				self:_sendFirst(client,key)
 				table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind="reparent",obj=obj,key=key})
 				continue
 			end
 			entries=snapshot(client,obj)
 			placing=placing or {}
 			placing[client]=entries
-			for _,item in entries do client.placing[item.obj]=item end
+			-- What a listener puts into an object that is being placed arrives with it.
+			local host,fresh=client.placing[key],true
+			for _,item in entries do
+				if item.missed or client.serverToClient[item.obj] then host,fresh=nil,false break end
+			end
+			local all=if host then host.all else entries
+			for _,item in entries do
+				item.all=all
+				if not item.missed then client.placing[item.obj]=item end
+				if host then table.insert(all,item) end
+			end
+			if host then continue end
+			self:_sendFirst(client,key)
+			entries[1].change={client=client,kind=kind,obj=obj,key=key,entries=entries}
+			-- One that comes back gets its changes separately, so it cannot wait.
+			if fresh then table.insert(self.open,entries[1].change) else self:_send(entries[1].change) end
+			continue
 		elseif not client.sent[obj] then
+			away=client.away[obj]
+			if away and not away.applied and kind~="parent" and kind~="destroy" and kind~="emit" then
+				away[obj]=away[obj] or {}
+				table.insert(away[obj],{client=client,kind=kind,obj=obj,key=key,value=value,moves=rawget(obj,"__moves")})
+			end
 			continue
 		elseif kind=="parent" or kind=="destroy" then
-			client.sent[obj],client.placing[obj]=nil,nil
-			for _,node in obj:_rawDescendants() do client.sent[node],client.placing[node]=nil,nil end
+			away={}
+			local nodes=obj:_rawDescendants()
+			table.insert(nodes,obj)
+			for _,node in nodes do
+				self:_sendFirst(client,node)
+				if client.placing[node] then settle(client,{client.placing[node]}) end
+				client.sent[node],client.away[node]=nil,away
+			end
 		elseif client.placing[obj] and kind~="emit" then
 			client.placing[obj].changed=true
 			continue
-		end
-		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries,moves=rawget(obj,"__moves")})
+		else self:_sendFirst(client,obj) end
+		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,away=away,moves=rawget(obj,"__moves")})
 	end
 	return placing
 end
-local function apply(change)
+function apply(change)
 	local client,obj,kind,key,value=change.client,change.obj,change.kind,change.key,change.value
 	if client.removed then return end
 	local map=client.serverToClient
@@ -234,17 +286,20 @@ local function apply(change)
 	elseif kind=="parent" or kind=="destroy" then
 		if obj:IsA("Player") then client.services.Players.PlayerRemoving:Fire(dest) end
 		local nodes=dest:_rawDescendants()
-		table.insert(nodes,dest)
-		-- What the server has sent again since is on its way back: take it out and keep it.
+		table.insert(nodes,1,dest)
+		if change.away then change.away.applied=true end
+		-- What the server has sent again since is on its way back: take it out and keep it, with
+		-- whatever this client put inside.
 		local kept={}
 		for _,node in nodes do
 			local original=client.clientToServer[node]
 			if original and client.sent[original] then kept[node]=true
-			elseif original then map[original],client.clientToServer[node]=nil,nil end
+			elseif original then map[original],client.clientToServer[node]=nil,nil
+			elseif kept[node.Parent] then kept[node]="local" end
 		end
 		-- One by one: they may come back nested the other way round.
 		for _,node in nodes do
-			if kept[node] then node.Parent=nil end
+			if kept[node]==true then node.Parent=nil end
 		end
 		for _,node in nodes do
 			if not kept[node] and not node.__destroyed and (node==dest or kept[node.Parent]) then node:Destroy() end
@@ -272,6 +327,7 @@ local function apply(change)
 end
 -- A joining player bypasses latency without advancing earlier clients' writes.
 function Replication:flushJoin(client)
+	self:_sendOpen()
 	if self.latency<=0 then return self:flush() end
 	local due,future={},{}
 	for i=self.head,#self.queue do
@@ -287,6 +343,7 @@ function Replication:flushJoin(client)
 end
 
 function Replication:flush()
+	self:_sendOpen()
 	-- Sim time is monotonic and latency is fixed. Keep future entries in place.
 	local queue,now=self.queue,self.world.scheduler.now+1e-9
 	local tail=#queue
@@ -345,7 +402,7 @@ local function route(self,client,remote,toServer,invoke,...)
 	assert(client and not client.removed,"Player is not connected")
 	local map=if toServer then client.clientToServer else client.serverToClient
 	local scheduler=self.world.scheduler
-	if not toServer and self.latency==0 and #self.queue>0 then self:flush() end
+	if not toServer and self.latency==0 and (#self.queue>0 or #self.open>0) then self:flush() end
 	local identity=setmetatable({},{__index=function(_,key) return key end})
 	local original=transfer(table.pack(...),identity)
 	-- Bounded: a busy game logs millions of calls in a long soak run.

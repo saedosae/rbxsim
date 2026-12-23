@@ -2562,6 +2562,11 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:step()
 			client:eval([[
 				_G.trophy, _G.log = workspace.Arena.Trophy, {}
+				_G.trophy:SetAttribute("Mine", true)
+				_G.label = Instance.new("Folder", _G.trophy)
+				workspace.Tiles.ChildAdded:Connect(function(tile)
+					table.insert(_G.log, "handle" .. tile.Handle.Value.Position.X)
+				end)
 				game:GetService("CollectionService"):GetInstanceAddedSignal("Pickup"):Connect(function(item)
 					table.insert(_G.log, item:GetAttribute("Cost"))
 				end)
@@ -2573,11 +2578,19 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				local conn
 				conn = workspace.ChildRemoved:Connect(function(child)
 					conn:Disconnect()
-					child.Trophy.Parent = workspace
+					local trophy = child.Trophy
+					trophy.Parent = nil
+					trophy:SetAttribute("Saved", true)
+					trophy.Parent = workspace
 				end)
 				workspace.Arena.Parent = game:GetService("ServerStorage")
 				workspace.Tiles.ChildAdded:Connect(function(tile)
 					tile:SetAttribute("Cost", 37)
+					local handle = Instance.new("Part")
+					handle.Name, handle.Position = "Handle", Vector3.new(90, 5, 0)
+					handle.Parent = workspace
+					local ref = Instance.new("ObjectValue")
+					ref.Name, ref.Value, ref.Parent = "Handle", handle, tile
 					workspace:BulkMoveTo({ tile }, { CFrame.new(80, 10, 0) }, Enum.BulkMoveMode.FireCFrameChanged)
 				end)
 				local tile = Instance.new("Part")
@@ -2595,7 +2608,10 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.ok(client:eval("return workspace.Trophy == _G.trophy and workspace.Ref.Value == _G.trophy"), "a rescued item stays the same object")
 			t.eq(client:eval("return workspace:FindFirstChild('Arena')"), nil)
 			t.eq(client:eval("return workspace.Tiles.Tile.Position.X"), 80)
-			t.eq(client:eval("return table.concat(_G.log, ',')"), "37,Wolf1")
+			t.eq(client:eval("return table.concat(_G.log, ',')"), "handle90,37,Wolf1")
+			t.ok(client:eval([[
+				return _G.label.Parent == _G.trophy and _G.trophy:GetAttribute("Mine") and _G.trophy:GetAttribute("Saved")
+			]]), "it keeps what the client put on it and hears what it missed")
 			sim:evalServer([[
 				local trophy = workspace.Trophy
 				trophy:AddTag("Old")
