@@ -154,7 +154,7 @@ local function newVM(world,role,id)
 		end,
 	},{__index=world.scheduler,__newindex=world.scheduler})
 	vm.tweens._scheduler,vm.tweens._deferred=ctx.scheduler,ctx.signalBehavior=="Deferred"
-	ctx.onMutate=function(kind,obj,key,value)
+	ctx.onMutate=function(kind,obj,key,value,old)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
 		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
 		if kind=="create" and effectClass[obj.__className] then
@@ -162,6 +162,8 @@ local function newVM(world,role,id)
 			ctx.effects[obj]=true
 		end
 		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
+		local walked=kind=="prop" and (key=="Position" or key=="CFrame") and obj.__props.Name=="HumanoidRootPart" and (key=="Position" or value.Position~=old.Position)
+		if walked and role=="server" then rawset(obj,"__moves",(rawget(obj,"__moves") or 0)+1) end
 		if role=="client" then
 			if kind=="create" and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
 				ctx.joints[obj]=true
@@ -181,9 +183,8 @@ local function newVM(world,role,id)
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
 			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
 				if placed[key] then
-					if obj.__props.Name=="HumanoidRootPart" and vm.player and obj.Parent==vm.player.Character and vm.clientToServer[obj] then
-						ctx.selfMoved={root=obj,from=vm.clientToServer[obj].Position}
-					end
+					-- A local move holds until a server move this client had not seen yet: see promptUsable.
+					if walked then rawset(obj,"__movedAfter",rawget(obj,"__moves") or 0) end
 					local index=rawget(ctx.workspace,"__physicsIndex")
 					if not index then ctx.moved[obj]=true
 					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
@@ -1026,11 +1027,10 @@ local function promptUsable(client,prompt)
 	if not at then return false end
 	if original then
 		local char=client.serverPlayer.Character
-		local serverRoot=char and char:FindFirstChild("HumanoidRootPart")
+		local serverRoot=client.clientToServer[root]
 		-- Another character: the server respawned the player.
-		if not serverRoot or serverRoot~=client.clientToServer[root] then return false end
-		local own=client.ctx.selfMoved
-		local there=if own and own.root==root and own.from==serverRoot.Position then here else serverRoot.Position
+		if not char or char~=client.clientToServer[client.player.Character] or not serverRoot or serverRoot.__destroyed then return false end
+		local there=if rawget(root,"__movedAfter")==(rawget(serverRoot,"__moves") or 0) then here else serverRoot.Position
 		if not promptInReach(client.world.server,original,there) then return false end
 	end
 	return promptInSight(client,prompt,at,here)
@@ -1046,18 +1046,18 @@ local function releasePrompts(client,index,only)
 		if held.triggered then firePrompt(client,held.prompt,"TriggerEnded") end
 	end
 	-- A key stays with its prompts until release; InputHoldBegin has no key.
-	if index==only then client.ctx.promptHolds[index]=nil end
+	if index==only and client.ctx.promptHolds[index]==holds then client.ctx.promptHolds[index]=nil end
 end
 local function holdPrompts(client,index,prompts)
 	releasePrompts(client,index)
 	local holds={}
 	client.ctx.promptHolds[index]=holds
 	for _,prompt in prompts do
-		local held={prompt=prompt,root=promptUser(client),timed=prompt.HoldDuration>0,triggered=false}
+		local held={prompt=prompt,char=client.player.Character,timed=prompt.HoldDuration>0,triggered=false}
 		table.insert(holds,held)
 		local function trigger()
 			if client.removed or client.ctx.promptHolds[index]~=holds or not table.find(holds,held) then return end
-			if promptUser(client)~=held.root or not promptUsable(client,prompt) then return end
+			if client.player.Character~=held.char or not promptUsable(client,prompt) then return end
 			held.triggered=true
 			firePrompt(client,prompt,"Triggered")
 		end
@@ -1082,7 +1082,7 @@ local function stepPrompts(client)
 	for index,holds in table.clone(ctx.promptHolds) do
 		for _,held in table.clone(holds) do
 			-- The prompt may have been pressed before it was ever shown. A new character does not go on holding.
-			if promptUser(client)~=held.root or not promptUsable(client,held.prompt) then releasePrompts(client,index,held.prompt) end
+			if client.player.Character~=held.char or not promptUsable(client,held.prompt) then releasePrompts(client,index,held.prompt) end
 		end
 	end
 	for _,prompt in before do

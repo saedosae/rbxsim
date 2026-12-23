@@ -2,7 +2,7 @@ local D = require("../core/Datatypes")
 local Instance=require("../core/Instance")
 local Replication={}
 Replication.__index=Replication
-local roots={"Workspace","ReplicatedFirst","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService"}
+local roots={"Workspace","ReplicatedFirst","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService","ProximityPromptService"}
 
 -- Copy a value across the network boundary, mapping Instances to the receiving side.
 local function transfer(value,map)
@@ -68,7 +68,7 @@ local function snapshot(client,root)
 	local function add(obj)
 		if not visible(client,obj) then return end
 		client.sent[obj]=true
-		table.insert(entries,{obj=obj,parent=obj.Parent,props=table.clone(obj.__props),tags=obj:GetTags(),attrs=obj:GetAttributes()})
+		table.insert(entries,{obj=obj,parent=obj.Parent,props=table.clone(obj.__props),tags=obj:GetTags(),attrs=obj:GetAttributes(),moves=rawget(obj,"__moves")})
 		for _,child in obj:GetChildren() do add(child) end
 	end
 	add(root)
@@ -101,6 +101,7 @@ local function materialize(client,entries)
 			end
 		end
 		if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
+		if item.moves then rawset(dest,"__moves",item.moves) end
 		dest.__attributes=item.attrs
 		for _,tag in item.tags do dest:AddTag(tag) end
 	end
@@ -129,7 +130,7 @@ function Replication:join(client)
 	pair(client,server.game,client.game)
 	local entries={}
 	for _,name in roots do
-		local src,dest=server.services[name],client.services[name]
+		local src,dest=server.game:GetService(name),client.game:GetService(name)
 		client.roots[src]=true
 		pair(client,src,dest)
 		for _,obj in dest:GetChildren() do
@@ -163,7 +164,7 @@ function Replication:mutate(kind,obj,key,value)
 			client.sent[obj]=nil
 			for _,node in obj:_rawDescendants() do client.sent[node]=nil end
 		end
-		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries})
+		table.insert(self.queue,{at=self.world.scheduler.now+self.latency,client=client,kind=kind,obj=obj,key=key,value=value,entries=entries,moves=rawget(obj,"__moves")})
 	end
 end
 local function apply(change)
@@ -192,6 +193,7 @@ local function apply(change)
 		dest:Destroy()
 	elseif kind=="prop" then
 		local mapped=property(client,obj,dest,key,value)
+		if change.moves then rawset(dest,"__moves",change.moves) end
 		if key=="Character" and obj:IsA("Player") then
 			if dest.Character then dest.CharacterRemoving:Fire(dest.Character) end
 			dest[key]=mapped

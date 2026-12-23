@@ -873,7 +873,10 @@ local function isHumanoid(node) return rawget(node,"__className") == "Humanoid" 
 local function fixed(index, part)
 	if index.loose[part] then return false end
 	local model = part.FindFirstAncestorWhichIsA and part:FindFirstAncestorWhichIsA("Model")
-	return not (model and model:FindFirstChildOfClass("Humanoid"))
+	if not model then return true end
+	-- One look per model: a map model can hold hundreds of welded parts.
+	if index.rigs[model] == nil then index.rigs[model] = model:FindFirstChildOfClass("Humanoid") ~= nil end
+	return not index.rigs[model]
 end
 
 -- Compile a deterministic root-to-leaf spanning tree once per topology.
@@ -881,6 +884,7 @@ end
 function Physics:_jointOrder(index)
 	local adj = self:_jointGraph(index.joints, index.vm and index.vm.clientToServer)
 	local visited, order = {}, {}
+	index.rigs = {}
 	for part in index.jointed do
 		if fixed(index, part) then visited[part] = true end
 	end
@@ -1090,6 +1094,8 @@ local function observe(ws)
 			if kind == "prop" and (spatialKeys[key] or key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity" or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
 				local root = ctx.workspace or ws
 				local index = rawget(root,"__physicsIndex")
+				-- A weld takes a new offset when it is tied again, even to the same part.
+				if (key=="Part0" or key=="Part1") and index then index.owner._weldConstraintOffsets[obj] = nil end
 				-- Contexts can be shared by multiple test workspaces.
 				if not index or not index.order[obj] then
 					root = rawget(obj,"__parent")
@@ -1235,8 +1241,6 @@ function Physics:_rejoin(index)
 		local p0, p1 = get(inst,"Part0"), get(inst,"Part1")
 		if p0 then linked[p0] = true end
 		if p1 then linked[p1] = true end
-		-- An untied weld takes a new offset when it is tied again, even to the same part.
-		if not (p0 and p1) then self._weldConstraintOffsets[inst] = nil end
 		-- Ignore dangling endpoints, including parts stored outside this workspace.
 		if get(inst,"Enabled",true) and p0 and p1 and p0 ~= p1 and index.isPart[p0] and index.isPart[p1] then
 			table.insert(joints,{kind=kindOf(inst),inst=inst,p0=p0,p1=p1})

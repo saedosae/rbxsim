@@ -2249,6 +2249,42 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		end)
 	end)
 
+	t.test("Coverage: joints look once per model for a Humanoid, and a weld tied again takes a new offset", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:evalServer([[
+				local map = Instance.new("Model")
+				map.Name = "Map"
+				for i = 1, 20 do
+					local a, b, weld = Instance.new("Part"), Instance.new("Part"), Instance.new("WeldConstraint")
+					a.Anchored, b.Anchored, a.Position, b.Position = true, true, Vector3.new(i * 9, 5, 0), Vector3.new(i * 9, 9, 0)
+					a.Name, a.Parent, b.Parent, weld.Part0, weld.Part1, weld.Parent = "A" .. i, map, map, a, b, a
+				end
+				map.Parent = workspace
+			]])
+			sim:step()
+			local looks, map = 0, sim.server.workspace.Map
+			rawset(map, "FindFirstChildOfClass", function(self, class)
+				looks += 1
+				return sim.server.workspace.FindFirstChildOfClass(self, class)
+			end)
+			sim:evalServer("Instance.new('Part').Parent = workspace")
+			sim:step()
+			t.eq(looks, 1)
+			sim:evalServer([[
+				local weld = workspace.Map.A1.WeldConstraint
+				local b = weld.Part1
+				b.Anchored = false
+				weld.Part1 = nil
+				b.Position = workspace.Map.A1.Position + Vector3.new(0, 7, 0)
+				b.Name, weld.Part1 = "B1", b
+			]])
+			sim:step()
+			sim:evalServer("workspace.Map.A1.Position = Vector3.new(0, 50, 0)")
+			sim:step()
+			t.vec(sim:evalServer("return workspace.Map.B1.Position"), 0, 57, 0)
+		end)
+	end)
+
 	t.test("Coverage: a Humanoid coming or going changes whether joints move anchored parts", function()
 		sandbox({ players = 1 }, function(sim)
 			sim:evalServer([[
@@ -2330,14 +2366,34 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(log(), "Long", "a client owns its character, so its own move counts")
 			move(sim.evalServer, sim, -100)
 			sim:step()
-			client:eval("game.Players.LocalPlayer.Character.HumanoidRootPart.CFrame *= CFrame.Angles(0, 1, 0)")
+			client:eval([[
+				_G.spin = game:GetService("RunService").Stepped:Connect(function()
+					game.Players.LocalPlayer.Character.HumanoidRootPart.CFrame *= CFrame.Angles(0, 0.1, 0)
+				end)
+			]])
 			client:keyDown("E")
 			sim:stepFrames(11, 60)
 			move(sim.evalServer, sim, 100)
 			sim:stepFrames(4, 60)
 			client:keyUp("E")
-			t.eq(log(), "", "a local move from before the server's does not count")
+			t.eq(log(), "", "turning is not moving")
+			client:eval("_G.spin:Disconnect()")
+			move(client.eval, client, -100)
 			move(sim.evalServer, sim, -100)
+			sim:step()
+			client:keyDown("E")
+			sim:stepFrames(11, 60)
+			move(sim.evalServer, sim, 100)
+			sim:stepFrames(4, 60)
+			client:keyUp("E")
+			t.eq(log(), "", "a local move ends with the server's next one, even back to where it was")
+			move(sim.evalServer, sim, -100)
+			sim:evalServer("game:GetService('ProximityPromptService').Enabled = false")
+			sim:step()
+			client:pressKey("E", 0.3)
+			sim:advance(0.4, 60)
+			t.eq(log(), "", "the server turned prompts off")
+			sim:evalServer("game:GetService('ProximityPromptService').Enabled = true")
 			sim:step()
 			client:keyDown("E")
 			sim:stepFrames(11, 60)
