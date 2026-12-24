@@ -57,6 +57,17 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 ## What it does
 
 - The server and clients replicate state and log remote traffic. The simulator includes DataStore, MemoryStore, asset and marketplace services, `Humanoid`, `PivotTo`, welds, motors, and a built-in `PlayerModule` stub.
+- **Event order and replication follow recordings from Roblox Studio** (`tests/studio/`: the scripts that ran there and what they printed). What this means for game code:
+  - The newest listener of an event runs first.
+  - While an object's `ChildAdded`, `ChildRemoved`, `AncestryChanged` or `DescendantAdded` listeners run, that object cannot be moved or destroyed: Roblox warns and leaves it where it is. Use `task.defer`. Its parent can be moved.
+  - `WaitForChild` returns after the code that parented (or renamed) the child has finished.
+  - A new model reaches a client parent first: in `ChildAdded` and `CharacterAdded` it has no children yet and `PrimaryPart` is nil. Use `WaitForChild`. A `ScreenGui` arrives complete.
+  - Several writes to one value in one step reach clients as one change. Changes and remotes arrive in the order they were made.
+  - What a client destroyed does not come back. What the server puts away and brings back is the same object, with the server's values.
+  - A respawn makes a new `Backpack` from `StarterPack` and `StarterGear`; on the server `CharacterAdded` fires before the character is in `workspace`. The first spawn does this too: tools put into the `Backpack` in `PlayerAdded` are lost.
+  - `Humanoid.Died` fires in the next physics step, not inside the code that took the last health, and once per humanoid. It never fires when the model is healed, destroyed or taken out of `workspace` before that, or has no `HumanoidRootPart` or `Torso`. When the server destroys the model inside `Died`, clients do not hear `Died`.
+  - Changes made to an object just before it is destroyed or taken away do not reach clients. Changes made during an `InvokeServer` call are there when it returns.
+- **Tools:** `Humanoid:EquipTool()` and `UnequipTools()` from either side, equipping by parenting, `Equipped`, `Unequipped`, `Activated`, `Deactivated`, the `RightGrip` weld, `RequiresHandle`, and picking a tool up by touch. A tool with a handle needs a right arm to hold it, a disabled tool cannot be activated, and a client cannot equip or unequip for an NPC. A click or tap on the world uses the tool in hand. Not simulated: the backpack bar and its number keys, `Player:GetMouse()`.
 - Supported Roblox APIs include `Terrain:FillCylinder()`, `ReadVoxels()`, and `WriteVoxels()` along with `Lighting:GetSunDirection()` and `GetMoonDirection()`. The simulator provides `GuiService.ReducedMotionEnabled`, `GuiService:IsTenFootInterface()`, `UserInputService:GetStringForKeyCode()`, and `UserInputService:GetImageForKeyCode()`. It also supports `AvatarEditorService`, `MessagingService`, and `TeleportService:ReserveServer()`.
 - **Deterministic time and physics:** virtual-clock scheduler (`os.time()` and `DateTime.now()` follow it), OBB and 3D DDA raycasts, SAT overlaps, collision groups, gravity, restitution, angular velocity, legacy and constraint movers, `Motor6D` chains. `--signal-behavior deferred` queues signal listeners like `SignalBehavior.Deferred`.
 - **Missing APIs are visible:** touching a real Roblox member the simulator lacks raises `[rbxsim-gap]` and is listed under `SIM GAPS` / `simGaps`; a typo raises the normal "not a valid member".
@@ -170,6 +181,7 @@ rbxsim inspect MyGame --act "clickText:Buy; wait:0.5; assert:workspace:GetAttrib
 | Flag | Effect |
 |---|---|
 | `--latency <ms>` | Delay replication and remotes between server and clients |
+| `--epoch <seconds>` | Start `os.time()` at this Unix time. A failed run prints the one it used (`meta.epoch` in JSON): pass it back, with the same `--seed`, to repeat the run |
 | `--fail-assets <pattern>` | Fail matching asset requests (simulated 403); listed under failed assets |
 | `--fail-datastore <pattern>` | Make calls on matching DataStores error; unguarded code fails the run, `pcall` handles it |
 

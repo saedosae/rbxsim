@@ -1,0 +1,17 @@
+client moved a part out, server destroys the folder = P destroying; P:anc P->nil now P in nil kids=0 locked
+client added a part, server destroys the folder = Mine:anc F->nil now Mine in F kids=1 free
+client added a part, server unparents the folder = Mine:anc F->nil now Mine in F kids=1 free
+then destroys it = Mine:anc Mine->Workspace; Mine:anc Mine->F now Mine in F kids=1 free
+client moved a part out, server unparents the folder =  now P in Workspace kids=1 free
+tagged inside DescendantAdded = desc; +Tagme; tagged; |; -Tagme
+tagged inside ChildAdded = child; +Tagme; tagged; |; -Tagme
+untagged inside DescendantRemoving = removing; -Tagme; untagged
+NPC destroyed in Died, client = P:anc P->ReplicatedStorage; P:anc P->Workspace
+tool before the arm = server Equipped; Early.Equipped(Instance) parent=N grip=false client
+arm added after the tool = Equipped; |
+handle named after parenting = Workspace
+client equips a tool it destroyed = server Gone Backpack Hand Backpack client Hand Backpack
+plain death = Died; A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil respawned=true client Died
+character destroyed in Died = Died respawned=false client
+humanoid destroyed in Died = Died respawned=false client
+LoadCharacter in Died = Died respawned=true client Died

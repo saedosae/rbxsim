@@ -1,0 +1,12 @@
+fires at once = true
+connection order = once; c3 a; c2 a; c1 a; after fire; c3 b; c2 b; c1 b; after 2
+move the child in ChildAdded = move child ok; now in p; finally p
+destroy the child in ChildAdded = destroy ok; now in p; finally p
+move the parent in ChildAdded = move parent ok; p in Other c in p; finally p in Other c in p
+put back in ChildRemoved = put back ok; now in Other; finally Other
+move self in AncestryChanged = move self ok; now in Other; finally Other
+move self in Parent changed = move self ok; now in Other; finally Other
+move in DescendantAdded = move it ok; now in p; finally p
+destroy order = q1; q1.1; q1.2; q2; q2.1; q2.2; q3; q3.1; q3.2
+unequip in Equipped = bag+T; char+T; unequip in Equipped ok; in ME; finally ME
+part signals = changed CFrame; sig CFrame; changed Position; sig Position; changed AssemblyCenterOfMass; changed Orientation; changed Rotation; |; changed CFrame; sig CFrame; changed Position; sig Position; changed AssemblyCenterOfMass; changed Orientation; changed Rotation; |; changed Size; changed AssemblyMass; changed Mass; |

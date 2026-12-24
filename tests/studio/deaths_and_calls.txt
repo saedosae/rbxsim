@@ -1,0 +1,21 @@
+died then destroyed = after
+died then unparented =
+dead and healed =
+dead, healed, dead = Died 0 Workspace
+when Died fires = sync; deferred; Died 0 Workspace; next frame
+died outside the world =
+health on the client = 200/200
+disabled in Activated S| Cool.Activated
+disabled in Activated C|
+unequipped in Deactivated S| bag+Cool; Cool.Unequipped parent=Backpack; Cool.Ancestry Backpack; Cool.Deactivated
+unequipped in Deactivated C| bag+Cool; Cool.Unequipped parent=Backpack; Cool.Ancestry Backpack; Cool.Deactivated
+destroyed in Activated S| Cool.Unequipped parent=nil; Cool.Ancestry nil
+destroyed in Activated C| Cool.Unequipped parent=nil; Cool.Ancestry nil
+disabled on the client only S|
+disabled on the client only C| bag+Off; char+Off
+client unequips in Equipped = server Char client Char
+what a call returns = Made Workspace V=7
+reference inside a new gui = bag+Off; char+Off; bag+Off; ref=B
+gear script before respawn =
+character destroyed in CharacterAdded = bag+Off; Off.Unequipped parent=Backpack; Off.Ancestry Backpack; char+Off; Off.Ancestry Char; Off.Equipped(Instance) parent=Char grip=false; bag+Off; Off.Unequipped parent=Backpack; Off.Ancestry Backpack; A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; Off.Ancestry nil; destroyed nil char=true; returned false now=a character parent=nil
+gear script after respawn = Backpack,Backpack

@@ -1,0 +1,17 @@
+killed, healed later, killed = Died 0 Workspace; |
+dead on arrival = |; Died 0 Workspace
+humanoid without parts =
+humanoid in storage =
+lower MaxHealth = 100/50; 100/50; 100/0
+Died on the client = health 0; Died 0 Workspace
+destroyed at death, client =
+unequipped in Activated S| bag+Act; Act.Unequipped parent=Backpack; Act.Ancestry Backpack; Act.Activated
+unequipped in Activated C| bag+Act; Act.Unequipped parent=Backpack; Act.Ancestry Backpack; Act.Activated
+client unequips in its Activated S| bag+Act; Act.Unequipped parent=Backpack; Act.Ancestry Backpack
+client unequips in its Activated C| bag+Act; Act.Unequipped parent=Backpack; Act.Ancestry Backpack; Act.Activated
+client equips an NPC = server Backpack client nil
+client unequips an NPC = server N
+enabled on the client only S|
+enabled on the client only C| Act.Ancestry nil; bag+Act; Act.Ancestry Backpack; char+Act; Act.Ancestry Char; Act.Equipped(Mouse) parent=Char grip=false; Act.Activated
+replaced in CharacterAdded = A.Ancestry nil; B.Ancestry nil; NoHandle.Ancestry nil; Free.Ancestry nil; Act.Ancestry nil; added c1 parent=nil char=true; added c2 parent=nil char=true; first now parent=nil; returned true; now c2 first=nil
+loaded again in CharacterAdded = again; added c3 parent=nil char=true; returned true; added c3 parent=nil char=true; again done; now c3 world=true; bodies 1

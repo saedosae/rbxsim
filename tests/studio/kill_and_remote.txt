@@ -1,0 +1,5 @@
+kill and remote, destroyed in Died = remote N 100
+remote and kill, destroyed in Died = remote N 100
+kill and remote = health 0; remote N 0; Died 0 Workspace
+tagged inside DescendantRemoving = removing; +G; tagged; -G
+called from Stepped = Made Workspace N=1

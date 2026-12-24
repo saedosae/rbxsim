@@ -23,6 +23,12 @@ local SPECS = {
 		end,
 	},
 	{
+		name = "studio",
+		load = function()
+			return require("./studio.spec")
+		end,
+	},
+	{
 		name = "gui_and_visual",
 		load = function()
 			return require("./gui_and_visual.spec")

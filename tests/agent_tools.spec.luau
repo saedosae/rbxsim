@@ -880,6 +880,18 @@ end)
 		end)
 	end)
 
+	t.test("--epoch repeats the clock of an earlier run, and a failed run says how", function()
+		withProject({ ["src/server/Main.server.luau"] = "if os.time() == 1700000000 then error('that second') end" }, function(root)
+			local again = runJson({ "gate", ".", "--seconds", "0.2", "--epoch", "1700000001", "--json" }, 0, root)
+			t.eq(again.meta.epoch, 1700000001)
+			local failed = run({ "gate", ".", "--seconds", "0.2", "--epoch", "1700000000" }, 1, root)
+			t.contains(failed.stdout .. failed.stderr, "--epoch 1700000000")
+			local own = runJson({ "gate", ".", "--seconds", "0.2", "--json" }, 0, root)
+			t.ok(own.meta.epoch > 1700000001, "without it the clock is today's")
+			run({ "gate", ".", "--epoch", "soon" }, 2, root)
+		end)
+	end)
+
 	t.slow("--strict-waits, --strict-perf and --strict only fail when asked", function()
 		withProject({ ["src/server/Main.server.luau"] = HANGING_SERVER }, function(root)
 			local waits = runJson({ "gate", ".", "--seconds", "0.2", "--strict-waits", "--json" }, 1, root)
@@ -1829,6 +1841,58 @@ require(shared.Stuck)]],
 			t.eq(waits[1].parent.Name, "Stuck")
 			sim:destroy()
 		end)
+	end)
+
+	t.test("a require that waits for a remote callback is pending only when that callback hangs", function()
+		withProject({
+			["src/shared/Data.luau"] = "return { data = game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer() }",
+			["src/client/Main.client.luau"] = "require(game:GetService('ReplicatedStorage'):WaitForChild('Data')) shared.done = true",
+			["src/server/Main.server.luau"] = [[
+local get = Instance.new("RemoteFunction")
+get.Name = "Get"
+get.OnServerInvoke = function() if shared.hang then coroutine.yield() end task.wait(shared.wait or 0) return 1 end
+get.Parent = game:GetService("ReplicatedStorage")]],
+		}, function(root)
+			for _, case in { { "shared.wait = 5", 0, 0.5, 0 }, { "shared.wait = 0", 0.2, 0.3, 0 }, { "shared.hang = true", 0, 0.5, 1 }, { "shared.hang = true", 0.1, 0.5, 1 } } do
+				local sim = SimWorld.boot(root, { players = 0, latencySeconds = case[2] })
+				sim:evalServer(case[1])
+				sim:addPlayer()
+				sim:advance(case[3], 30)
+				t.eq(sim:getClient(1):eval("return shared.done"), nil, case[1] .. " is still waiting")
+				t.eq(#AgentTools.pendingWaits(sim), case[4], case[1] .. " at " .. case[2])
+				sim:destroy()
+			end
+		end)
+	end)
+
+	t.test("a require whose loading thread was cancelled during a call is pending", function()
+		for _, case in {
+			{ latency = 0.1, callback = "return 1" },
+			{ latency = 0.1, callback = "task.wait(5) return 1" },
+			{ latency = 0, callback = "task.wait(5) return 1" },
+			{ latency = 0.1, callback = "task.wait(5) return 1", keep = true },
+			{ latency = 0, callback = "task.wait(5) return 1", keep = true },
+		} do
+			withProject({
+				["src/shared/Data.luau"] = "return game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer()",
+				["src/client/Main.client.luau"] = string.gsub([[
+local data = game:GetService("ReplicatedStorage"):WaitForChild("Data")
+local thread = task.spawn(function() require(data) end)
+task.wait(0.15)
+CANCEL
+require(data)]], "CANCEL", if case.keep then "" else "task.cancel(thread)"),
+				["src/server/Main.server.luau"] = string.gsub([[
+local get = Instance.new("RemoteFunction")
+get.Name = "Get"
+get.OnServerInvoke = function() CALLBACK end
+get.Parent = game:GetService("ReplicatedStorage")]], "CALLBACK", case.callback),
+			}, function(root)
+				local sim = SimWorld.boot(root, { players = 1, latencySeconds = case.latency })
+				sim:advance(1, 30)
+				t.eq(#AgentTools.pendingWaits(sim), if case.keep then 0 else 1, `{case.latency} {case.callback}`)
+				sim:destroy()
+			end)
+		end
 	end)
 
 	t.test("fuzz refuses an --allow-remote pattern that matches nothing", function()

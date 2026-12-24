@@ -85,7 +85,9 @@ end
 
 function Signal:Fire(...)
 	if #self.connections == 0 then return end
-	for _, conn in table.clone(self.connections) do
+	local list = table.clone(self.connections)
+	for i = #list, 1, -1 do
+		local conn = list[i]
 		if not conn.Connected then continue end
 		if conn.run and conn.run.stopped then detach(conn) continue end
 		local fn = conn.fn
@@ -107,6 +109,10 @@ function Signal:GetConnectionCount() return #self.connections end
 
 function Signal:Destroy()
 	self.destroyed, self.pending = true, nil
+	self:DisconnectAll()
+end
+
+function Signal:DisconnectAll()
 	for i = #self.connections, 1, -1 do detach(self.connections[i]) end
 	if self.waiters then
 		local pending = self.waiters
