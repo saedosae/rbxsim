@@ -506,7 +506,10 @@ function World:_spawn(player)
 	local char=Services.character(self.server.ctx,player.Name)
 	cloneChildren(self.server.services.StarterPlayer.StarterCharacterScripts,char)
 	self.replication:resetGui(player)
+	local outer=self.midway
+	self.midway=true
 	Instance.setCharacter(player,char,true)
+	self.midway=outer
 	if player.Character==char and player.Parent and not char.__destroyed then char.Parent=self.server.workspace end
 end
 
@@ -672,6 +675,8 @@ function World:addPlayer(name,userId)
 		module.Parent=player.PlayerScripts
 	end
 	local function load()
+		-- Roblox finishes what it is doing, such as firing Died, before it takes the old character away.
+		if self.midway and self.scheduler:canYield() then self.scheduler:wait(0) end
 		self:_spawn(player)
 		local char=player.Character
 		if char and char.__destroyed then error("The Parent property of "..char.Name.." is locked, current parent: NULL, new parent Workspace",2) end
@@ -772,6 +777,8 @@ function World:removePlayer(key)
 			self.scheduler:cancel(thread)
 		end
 	end
+	for _,caller in client.calls do self.scheduler:resumeThread(caller) end
+	table.clear(client.calls)
 	self.server.services.Players.PlayerRemoving:Fire(player)
 	if player.Character then player.CharacterRemoving:Fire(player.Character) player.Character:Destroy() end
 	player:Destroy()
@@ -1152,6 +1159,7 @@ function World:step(dt)
 		phases[key]+=(now-t)*1000
 		t=now
 	end
+	self.stepEnd=self.scheduler.now+dt
 	run.PreAnimation:Fire(dt)
 	Instance.stepAnimations(self.server.ctx,dt)
 	for _,client in self.clients do
@@ -1169,13 +1177,15 @@ function World:step(dt)
 	for _,client in self.clients do stepWalkers(self,client,dt) end
 	self.physics:step(self.server.workspace,dt)
 	stepTouches(self,self.server,dt)
-	Instance.stepDeaths(self.server.ctx)
-	for _,client in self:getClients() do Instance.stepDeaths(client.ctx) end
 	finish("physicsMs")
 	self.scheduler:step(dt)
 	run.PostSimulation:Fire(dt)
 	run.Heartbeat:Fire(dt)
 	self.server.tweens:step(dt)
+	self.scheduler:flushDeferred()
+	self.midway=true
+	Instance.stepDeaths(self.server.ctx)
+	self.midway=false
 	finish("schedulerMs")
 	self.replication:flush()
 	-- Solve joints after server CFrames arrive: while something animates, after a local change, and
@@ -1212,6 +1222,8 @@ function World:step(dt)
 		client.tweening=nil
 	end
 	finish("clientMs")
+	self.scheduler:flushDeferred()
+	for _,client in self:getClients() do Instance.stepDeaths(client.ctx) end
 	self.scheduler:flushDeferred()
 	finish("schedulerMs")
 	p.maxFrameGetDescendants=math.max(p.maxFrameGetDescendants,p.getDescendants-calls)

@@ -290,9 +290,12 @@ local function listening(node, event)
 end
 
 local function announce(node, signals, onTag, added)
+	local tags = if onTag and next(node.__tags) then node:GetTags() else nil
 	for _, sig in signals do sig:Fire(node) end
-	if onTag and next(node.__tags) then
-		for _, tag in node:GetTags() do onTag(node, tag, added) end
+	if tags then
+		for _, tag in tags do
+			if node.__tags[tag] then onTag(node, tag, added) end
+		end
 	end
 	if #node.__children == 0 then return end
 	for _, child in table.clone(node.__children) do
@@ -359,7 +362,7 @@ local function updateTool(tool, arriving)
 	local handle = tool:FindFirstChild("Handle")
 	if handle and not handle:IsA("BasePart") then handle = nil end
 	local ready = parent ~= nil and (handle ~= nil or not tool.RequiresHandle)
-		and parent:FindFirstChildOfClass("Humanoid") ~= nil and rightArm(parent) ~= nil
+		and parent:FindFirstChildOfClass("Humanoid") ~= nil and (handle == nil or rightArm(parent) ~= nil)
 	local pickup = rawget(tool, "__pickup")
 	if pickup and (parent ~= ctx.workspace or rawget(tool, "__pickupHandle") ~= handle) then
 		pickup:Disconnect()
@@ -495,6 +498,10 @@ local function setParent(self, parent, silent, destroying)
 	if self.__props.Name == "Handle" then
 		if old and old.__className == "Tool" then updateTool(old) end
 		if parent and parent.__className == "Tool" then updateTool(parent, true) end
+	elseif parent and rightArm(parent) == self then
+		for _, child in parent:GetChildren() do
+			if child.__className == "Tool" then updateTool(child, true) end
+		end
 	end
 	changed(self, "Parent", parent, old)
 	rawset(self, "__parentChanging", nil)
@@ -573,7 +580,7 @@ function Methods:ClearAllChildren()
 	for i = #children, 1, -1 do children[i]:Destroy() end
 end
 
-function Methods:Destroy()
+local function destroy(self, doomed)
 	if self.__destroyed or self.__destroying then return end
 	rawset(self, "__destroying", true)
 	fire(self.__signals, "Destroying")
@@ -583,7 +590,9 @@ function Methods:Destroy()
 		setParent(self, nil, false, true)
 	end
 	rawset(self, "__destroying", nil)
-	for _, child in self:GetChildren() do child:Destroy() end
+	for _, child in self:GetChildren() do
+		if not doomed or doomed[child] then destroy(child, doomed) end
+	end
 	if not stays then
 		for _, tag in self:GetTags() do self:RemoveTag(tag) end
 	end
@@ -596,6 +605,8 @@ function Methods:Destroy()
 	replicate(self, "destroy")
 	mutate(self, "destroy")
 end
+function Methods:Destroy() destroy(self) end
+Instance.destroyOnly = destroy
 
 function Instance.fromExisting(inst)
 	assert(getmetatable(inst)==Instance and not inst.__destroyed, "Instance.fromExisting expects a live Instance")
@@ -1052,15 +1063,15 @@ local function unequip(humanoid)
 	return free
 end
 local function equip(humanoid, tool)
-	if not humanoid.Parent or not tool or tool.__destroyed then return end
+	if not humanoid.Parent then return end
 	unequip(humanoid)
-	tool.Parent = humanoid.Parent
+	if tool and not tool.__destroyed then tool.Parent = humanoid.Parent end
 end
 function Methods:EquipTool(tool)
 	if type(tool) ~= "table" or rawget(tool, "__rbxType") ~= "Instance" or tool.__className ~= "Tool" then return end
 	local character = self.Parent
 	equip(self, tool)
-	if self.__ctx.vmRole == "client" then relay(self, equip, character, tool) end
+	if self.__ctx.vmRole == "client" then relay(self, equip, character, if tool.__destroyed then nil else tool) end
 end
 function Methods:UnequipTools()
 	local character = self.Parent

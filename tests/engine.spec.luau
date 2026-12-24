@@ -2619,7 +2619,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			]]), "5 6 nil true")
 		end)
 	end)
-	t.test("Coverage: equipping a tool the server destroyed meanwhile keeps the one in hand", function()
+	t.test("Coverage: equipping a tool the server destroyed meanwhile leaves both sides with an empty hand", function()
 		sandbox({ players = 1, latencySeconds = 0.2 }, function(sim)
 			sim:advance(0.5, 30)
 			sim:evalServer([[
@@ -2634,7 +2634,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			sim:getClient(1):eval("local me = game.Players.LocalPlayer me.Character.Humanoid:EquipTool(me.Backpack.B)")
 			sim:evalServer("game.Players:GetPlayers()[1].Backpack.B:Destroy()")
 			sim:advance(1, 30)
-			t.eq(sim:evalServer("return game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('Tool').Name"), "A")
+			local read = [[
+				local me = game.Players:GetPlayers()[1]
+				return `{me.Character:FindFirstChildOfClass("Tool")} {#me.Backpack:GetChildren()} {me.Backpack:FindFirstChild("A")}`
+			]]
+			t.eq(sim:evalServer(read), "nil 1 A")
+			t.eq(sim:getClient(1):eval(read), "nil 1 A")
 			sim:assertNoErrors()
 		end)
 	end)
@@ -2703,6 +2708,73 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				t.eq(#sim.logs, 0, "no warnings")
 			end)
 		end
+	end)
+	t.test("Coverage: a call to a player who leaves fails, and a player's call finishes on the server", function()
+		for _, latency in { 0, 0.1 } do
+			for _, body in { "game:GetService('ReplicatedStorage').ChildAdded:Wait()", "task.wait(0.4)" } do
+				sandbox({ players = 1, latencySeconds = latency }, function(sim)
+					sim:evalServer([[
+						for _, name in { "Down", "Up" } do
+							local call = Instance.new("RemoteFunction")
+							call.Name, call.Parent = name, game:GetService("ReplicatedStorage")
+						end
+						game:GetService("ReplicatedStorage").Up.OnServerInvoke = function() task.wait(0.4) shared.saved = true end
+					]])
+					sim:advance(0.5, 30)
+					sim:getClient(1):eval("local s = game:GetService('ReplicatedStorage') s.Down.OnClientInvoke = function() " .. body .. " return 'late' end task.spawn(function() s.Up:InvokeServer() end)")
+					sim:evalServer([[task.spawn(function()
+						local ok, err = pcall(function() return game:GetService("ReplicatedStorage").Down:InvokeClient(game.Players:GetPlayers()[1]) end)
+						shared.result = `{ok} {string.find(tostring(err), "disconnected") ~= nil}`
+					end)]])
+					sim:advance(0.25, 30)
+					sim:removePlayer(1)
+					sim:advance(1, 30)
+					t.eq(sim:evalServer("return shared.result"), "false true", latency .. " s, " .. body)
+					t.eq(sim:evalServer("return shared.saved"), true, "the server's callback finished")
+					sim:assertNoErrors()
+				end)
+			end
+		end
+	end)
+	t.test("Coverage: an object destroyed soon after still arrives complete on a late client", function()
+		sandbox({ players = 1, latencySeconds = 0.2 }, function(sim)
+			sim:advance(0.5, 30)
+			sim:getClient(1):eval([[
+				shared.seen = {}
+				workspace.ChildAdded:Connect(function(model)
+					task.defer(function() table.insert(shared.seen, `{model.Name} {model:IsA("Model") and model.PrimaryPart}`) end)
+				end)
+				game.Players.LocalPlayer.CharacterAdded:Connect(function() table.insert(shared.seen, "CharacterAdded") end)
+			]])
+			sim:evalServer([[
+				local model, root = Instance.new("Model"), Instance.new("Part")
+				model.Name, root.Name, root.Anchored, root.Parent, model.PrimaryPart, model.Parent = "Brief", "Root", true, model, root, workspace
+				task.delay(0.08, function() model:Destroy() end)
+			]])
+			sim:advance(0.5, 30)
+			sim:evalServer("local p = game.Players:GetPlayers()[1] p:LoadCharacter() task.delay(0.08, function() p:LoadCharacter() end)")
+			sim:advance(1, 30)
+			local seen = sim:getClient(1):eval("return table.concat(shared.seen, ', ')")
+			t.ok(string.find(seen, "Brief Root", 1, true), seen)
+			t.eq(select(2, string.gsub(seen, "CharacterAdded", "")), 2, seen)
+			t.eq(sim:getClient(1):eval("return game.Players.LocalPlayer.Character.Parent == workspace"), true)
+		end)
+	end)
+	t.test("Coverage: a reference that waits is forgotten when its holder leaves", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:evalServer([[
+				local ref, target = Instance.new("ObjectValue"), Instance.new("Folder")
+				ref.Name, target.Name, ref.Value, ref.Parent = "Ref", "Target", target, workspace
+				shared.ref, shared.target = ref, target
+			]])
+			sim:advance(0.2, 30)
+			sim:getClient(1):eval("shared.ref = workspace.Ref")
+			sim:evalServer("shared.ref.Parent = nil shared.ref.Value = nil")
+			sim:advance(0.2, 30)
+			sim:evalServer("shared.target.Parent = workspace")
+			sim:advance(0.2, 30)
+			t.eq(sim:getClient(1):eval("return tostring(shared.ref.Value)"), "nil")
+		end)
 	end)
 	t.test("Coverage: a client keeps nothing for objects the server dropped without destroying", function()
 		sandbox({ players = 1 }, function(sim)

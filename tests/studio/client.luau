@@ -86,4 +86,14 @@ function A.enable(n) me.Character[n].Enabled=true return "ok" end
 function A.deactivate(n) me.Character[n]:Deactivate() return "ok" end
 function A.moveTo(n) me.Backpack[n].Parent=workspace.N return "ok" end
 function A.watchAny(p) local o=workspace for n in p:gmatch("[^/]+") do o=o[n] end o.AttributeChanged:Connect(function(k) L(`{o.Name}.{k}={o:GetAttribute(k)}`) end) o.Changed:Connect(function(v) L(`{o.Name}={v}`) end) o.AncestryChanged:Connect(function(_,q) L(`{o.Name}:anc {q and q.Name}`) end) o.Destroying:Connect(function() L(`{o.Name} destroying`) end) return "ok" end
+local keep={}
+local function state(o) local ok=pcall(function() local q=o.Parent o.Parent=if q==workspace then RS else workspace o.Parent=q end) return `{o.Name} in {o.Parent and o.Parent.Name} kids={#o:GetChildren()} {if ok then "free" else "locked"}` end
+local function follow(o) keep[o.Name]=o o.Destroying:Connect(function() L(`{o.Name} destroying`) end) o.AncestryChanged:Connect(function(x,q) L(`{o.Name}:anc {x.Name}->{q and q.Name}`) end) end
+function A.hold(f,n) follow(workspace[f][n]) return "ok" end
+function A.moveOut(n) keep[n].Parent=workspace table.clear(log) return "ok" end
+function A.addLocal(f) local p=Instance.new("Part") p.Name="Mine" p.Anchored=true Instance.new("Folder").Parent=p p.Parent=workspace[f] follow(p) table.clear(log) return "ok" end
+function A.held(n) return state(keep[n]) end
+function A.watchNext(n) workspace.DescendantAdded:Connect(function(o) if o.Name==n then o.Equipped:Connect(function() L("Equipped") end) end end) return "ok" end
+function A.destroyEquip(n) local t=me.Backpack[n] t:Destroy() me.Character.Humanoid:EquipTool(t) return "ok" end
+function A.watchMine() table.clear(log) me.Character.Humanoid.Died:Connect(function() L("Died") end) return "ok" end
 Ask.OnClientInvoke=function(name,...) local ok,r=pcall(A[name],...) return if ok then r else "ERR "..tostring(r):gsub("^.-:%d+: ","") end

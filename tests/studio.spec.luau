@@ -32,10 +32,14 @@ local DIFFERENT = {
 	npc_tools = {
 		["full NPC grip ="] = "Studio used an R15 avatar",
 		["parented NPC grip ="] = "Studio used an R15 avatar",
-		["full NPC equips C|"] = "a client in Studio does not equip a tool an NPC takes from a backpack, but does when it is parented",
-		["full NPC unequips C|"] = "a client in Studio does not equip a tool an NPC takes from a backpack, but does when it is parented",
+		["full NPC equips C|"] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does",
+		["full NPC unequips C|"] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does",
 	},
-	replaced = { ["loaded again in CharacterAdded ="] = "LoadCharacter does not yield in the simulator" },
+	replaced = { ["enabled on the client only C|"] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does" },
+	destroy_and_died = {
+		["tool before the arm ="] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does",
+		["arm added after the tool ="] = "a humanoid new in the world equips on its first step in Studio, at once in the simulator",
+	},
 	first_spawn = {},
 	arrival = {
 		["server respawn with tools ="] = "Studio used an R15 avatar",
