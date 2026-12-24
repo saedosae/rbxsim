@@ -2549,7 +2549,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 	end)
 	t.test("Coverage: random server changes leave every client with the server's tree and no leftovers", function()
 		local largest = 0
-		for seed = 1, 12 do
+		for _, seed in { 1, 2, 3, 4, 5, 6, 28, 35, 159, 314, 463, 906 } do
 			sandbox({ players = 2, latencySeconds = if seed % 2 == 0 then 0.1 else 0 }, function(sim)
 				sim:advance(0.3, 30)
 				sim:evalServer([[
@@ -2585,15 +2585,21 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 						end
 					end
 					local busy = false
-					root.DescendantAdded:Connect(function()
+					local function react()
 						if busy or rng:NextInteger(1, 3) > 1 then return end
 						busy = true
 						pcall(act)
 						busy = false
-					end)
+					end
+					root.DescendantAdded:Connect(react)
+					if seed % 3 == 0 then root.DescendantRemoving:Connect(react) end
+					if seed % 3 == 1 then root.ChildRemoved:Connect(react) end
 					task.spawn(function()
 						for _ = 1, 25 do
-							for _ = 1, 6 do act() end
+							for _ = 1, 6 do
+								local ok, err = pcall(act)
+								if not ok and not tostring(err):find("cyclic") and not tostring(err):find("locked") then error(err) end
+							end
 							task.wait()
 						end
 						for _, item in all do

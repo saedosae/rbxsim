@@ -14,7 +14,7 @@ local function transfer(value,map)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,open={},queue={},head=1,merged={prop={},attr={},tag={},pose={}},traffic={},trafficTotal=0,
+	return setmetatable({world=world,open={},queue={},head=1,traffic={},trafficTotal=0,
 		latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
@@ -48,6 +48,7 @@ end
 local function pair(client,a,b)
 	client.serverToClient[a]=b
 	client.clientToServer[b]=a
+	rawset(b,"__replicated",true)
 end
 local function property(client,src,dest,key,value)
 	local mapped=transfer(value,client.serverToClient)
@@ -90,7 +91,7 @@ local function build(client,item)
 	if dest and dest.__destroyed then return nil end
 	if dest then
 		for _,child in dest:GetChildren() do
-			if client.clientToServer[child] then child.Parent=nil end
+			if rawget(child,"__replicated") then child.Parent=nil end
 		end
 		for key,value in dest.__props do
 			if isInstance(value) and item.props[key]==nil then dest.__props[key]=nil end
@@ -140,7 +141,6 @@ local function arrive(client,items)
 	if first.__className=="Player" and map[first] then client.services.Players.PlayerAdded:Fire(map[first]) end
 end
 
--- Lists a tree top-down, as it is now. Values are read when the list is sent.
 local function list(client,obj,items)
 	table.insert(items,{obj=obj,parent=obj.Parent})
 	client.sent[obj],client.fresh[obj]=true,true
@@ -149,14 +149,17 @@ local function list(client,obj,items)
 	end
 	return items
 end
-local function unlist(client,obj)
+local function unlist(client,obj,inside)
 	client.sent[obj],client.fresh[obj]=false,nil
 	for _,child in obj.__children do
-		if client.sent[child] then unlist(client,child) end
+		if client.sent[child] then
+			table.insert(inside,child)
+			unlist(client,child,inside)
+		end
 	end
+	return inside
 end
 
--- Each client gets one ordered list of changes per step. Repeated writes to one value share the first entry.
 function Replication:mutate(kind,obj,key,value)
 	if type(value)=="function" or hiddenSource(key,obj) then return end
 	for _,client in self.world.clients do
@@ -166,8 +169,7 @@ function Replication:mutate(kind,obj,key,value)
 			local shown=key~=nil and visible(client,obj)
 			if sent and shown then change={kind="move",key=key}
 			elseif sent then
-				unlist(client,obj)
-				change={kind="leave"}
+				change={kind="leave",inside=unlist(client,obj,{}),destroyed=obj.__destroyed}
 			elseif shown then change={kind="arrive",items=list(client,obj,{})}
 			else continue end
 		elseif kind=="destroy" then
@@ -177,24 +179,19 @@ function Replication:mutate(kind,obj,key,value)
 		elseif not sent or client.fresh[obj] and kind~="emit" then continue
 		elseif kind=="emit" then change={kind="emit",key=key}
 		else
-			local byKey=self.merged[kind]
+			local byKey=client.merged[kind]
 			if angled[key] and (obj:IsA("BasePart") or obj:IsA("Attachment")) then key="CFrame" end
 			local slot=byKey[key]
 			if not slot then
 				slot={}
 				byKey[key]=slot
 			end
-			local byClient=slot[obj]
-			if not byClient then
-				byClient={}
-				slot[obj]=byClient
-			end
-			if byClient[client] then
-				byClient[client].value=value
+			if slot[obj] then
+				slot[obj].value=value
 				continue
 			end
 			change={kind=kind,key=key,value=value}
-			byClient[client]=change
+			slot[obj]=change
 		end
 		change.client,change.obj,change.at=client,obj,self.world.scheduler.now+self.latency
 		table.insert(self.open,change)
@@ -217,7 +214,15 @@ local function apply(change)
 	if kind=="move" then place(dest,map[key])
 	elseif kind=="leave" then
 		if obj.__className=="Player" then client.services.Players.PlayerRemoving:Fire(dest) end
-		if change.destroyed then dest:Destroy() else dest.Parent=nil end
+		if not change.destroyed then
+			dest.Parent=nil
+			return
+		end
+		for _,saved in change.inside do
+			local replica=map[saved]
+			if replica and replica:IsDescendantOf(dest) then replica.Parent=nil end
+		end
+		dest:Destroy()
 	elseif kind=="prop" then
 		local mapped=property(client,obj,dest,key,value)
 		if change.moves then rawset(dest,"__moves",change.moves) end
@@ -240,7 +245,6 @@ local function apply(change)
 	end
 end
 
--- Reads the values of everything listed so far and puts it on its way.
 function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
@@ -253,28 +257,30 @@ function Replication:_send()
 				change.client.fresh[src]=nil
 				item.props,item.tags,item.attrs,item.moves=table.clone(src.__props),src:GetTags(),src:GetAttributes(),rawget(src,"__moves")
 			end
-		elseif kind=="leave" then change.destroyed=obj.__destroyed
+		elseif kind=="leave" then
+			for i=#change.inside,1,-1 do
+				if change.inside[i].__destroyed then table.remove(change.inside,i) end
+			end
 		elseif kind=="prop" then
 			change.value,change.moves=obj:_rawGet(change.key),rawget(obj,"__moves")
-			self.merged.prop[change.key][obj]=nil
 			local world=self.world
 			if obj.__className=="WeldConstraint" and change.value and not world.physics._weldConstraintOffsets[obj] then
 				world.physics:_jointIndex(world.server.workspace)
 			end
 		elseif kind=="attr" then
 			change.value=obj.__attributes[change.key]
-			self.merged.attr[change.key][obj]=nil
 		elseif kind=="tag" then
 			change.value=obj.__tags[change.key]==true
-			self.merged.tag[change.key][obj]=nil
-		elseif kind=="pose" then self.merged.pose[change.key][obj]=nil end
+		end
+		local merged=change.client.merged[kind]
+		if merged then merged[change.key][obj]=nil end
 		table.insert(self.queue,change)
 	end
 end
 
 function Replication:join(client)
 	local server=self.world.server
-	client.sent,client.fresh={},{}
+	client.sent,client.fresh,client.merged={},{},{prop={},attr={},tag={},pose={}}
 	client.pendingRefs=setmetatable({},{__mode="k"})
 	client.serverToClient,client.clientToServer,client.roots={},{},{}
 	pair(client,server.game,client.game)
@@ -423,8 +429,6 @@ local function route(self,client,remote,toServer,invoke,...)
 	if self.latency>0 or scheduler.depth>=8 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
 end
 
--- Repeats what one side did with an object on the other side: a client's on the server, the server's for the
--- player holding the tool.
 function Replication:relay(obj,act,arg)
 	local scheduler,vm=self.world.scheduler,obj.__ctx.vm
 	if vm.role=="client" then

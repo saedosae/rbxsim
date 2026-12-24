@@ -417,6 +417,10 @@ local function setParent(self, parent, silent, destroying)
 		if not silent then
 			local signals = listening(old, "DescendantRemoving")
 			if #signals > 0 or onTag then announce(self, signals, onTag, false) end
+			if parent and parent:IsDescendantOf(self) then
+				rawset(self, "__parentChanging", nil)
+				error("cyclic Parent", 3)
+			end
 		end
 		table.remove(old.__children, table.find(old.__children, self))
 	end
