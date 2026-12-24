@@ -14,7 +14,7 @@ local function transfer(value,map)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,open={},queue={},head=1,traffic={},trafficTotal=0,
+	return setmetatable({world=world,open={},queue={},parked=setmetatable({},{__mode="k"}),head=1,traffic={},trafficTotal=0,
 		latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
@@ -191,10 +191,7 @@ function Replication:mutate(kind,obj,key,value)
 			if sent==nil then continue end
 			client.sent[obj]=nil
 			change={kind="forget"}
-		elseif not sent then continue
-		elseif client.fresh[obj] and kind~="emit" then
-			self.rewritten=self.world.scheduler.now+self.latency
-			continue
+		elseif not sent or client.fresh[obj] and kind~="emit" then continue
 		elseif kind=="emit" then change={kind="emit",key=key}
 		else
 			local byKey=client.merged[kind]
@@ -205,13 +202,13 @@ function Replication:mutate(kind,obj,key,value)
 				byKey[key]=slot
 			end
 			if slot[obj] then
-				slot[obj].value,self.rewritten=value,self.world.scheduler.now+self.latency
+				slot[obj].value=value
 				continue
 			end
 			change={kind=kind,key=key,value=value}
 			slot[obj]=change
 		end
-		change.client,change.obj,change.at=client,obj,self.world.scheduler.now+self.latency
+		change.client,change.obj=client,obj
 		table.insert(self.open,change)
 	end
 end
@@ -280,16 +277,17 @@ function Replication:_apply(change)
 	if not ok then error(err,0) end
 end
 
+function Replication:beginStep()
+	if self.latency>0 and #self.world.server.ctx.dying==0 then self:_send() end
+end
+
 function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
 	self.open={}
-	-- Values are read now, so what they were written after may not arrive later than they do.
-	local last=self.rewritten or 0
-	self.rewritten=nil
+	local at=self.world.scheduler.now+self.latency
 	for _,change in open do
-		last=math.max(last,change.at)
-		change.at=last
+		change.at=at
 		local obj,kind=change.obj,change.kind
 		local merged=change.client.merged[kind]
 		if merged then
@@ -360,7 +358,7 @@ function Replication:flushJoin(client)
 	local due,future={},{}
 	for i=self.head,#self.queue do
 		local change=self.queue[i]
-		table.insert(if change.client==client or change.at<=self.world.scheduler.now+1e-9 then due else future,change)
+		table.insert(if change.client==client and change.kind~="remote" or change.at<=self.world.scheduler.now+1e-9 then due else future,change)
 	end
 	self.queue,self.head=future,1
 	for _,change in due do self:_apply(change) end
@@ -423,23 +421,22 @@ local function callback(self,client,target,key,yieldable)
 	return target:_rawGet(key)
 end
 
--- A death this step comes first: what it destroys is not sent.
 local function flushSoon(self)
 	if #self.world.server.ctx.dying==0 then self:flush() end
 end
--- A call from the server, or its answer to a client, waits in line behind what the server sent before.
 local function travel(self,client,calling)
 	local scheduler,caller=self.world.scheduler,coroutine.running()
 	if calling then table.insert(client.calls,caller) end
-	table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
+	table.insert(self.open,{kind="remote",client=client,deliver=function()
 		local index=table.find(client.calls,caller)
 		if index then table.remove(client.calls,index) end
-		scheduler:resumeThread(caller)
+		if client.ctx.signalBehavior=="Deferred" then scheduler:defer(caller) else scheduler:resumeThread(caller) end
 	end})
+	self.parked[caller]=true
 	coroutine.yield()
+	self.parked[caller]=nil
 end
 
--- What arrives waits until the client is done moving an object.
 local function settle(self,client)
 	local scheduler=self.world.scheduler
 	while (self.applying or (client.ctx.moving or 0)>0) and scheduler:canYield() do
@@ -449,12 +446,11 @@ local function settle(self,client)
 	self:flush()
 end
 
--- Runs a remote callback as the other side's code. A server that waits for a player who leaves gets an error.
 local function answer(self,client,toServer,fn,...)
 	local scheduler,vm=self.world.scheduler,if toServer then self.world.server else client
 	if not scheduler:canYield() then return table.pack(fn(...)) end
 	local caller,out,waiting=coroutine.running(),nil,false
-	scheduler:spawn(scheduler:_thread(function(...)
+	local callee=scheduler:spawn(scheduler:_thread(function(...)
 		out=table.pack(pcall(fn,...))
 		if not waiting then return end
 		local index=table.find(client.calls,caller)
@@ -465,7 +461,9 @@ local function answer(self,client,toServer,fn,...)
 	if not out then
 		waiting=true
 		if not toServer then table.insert(client.calls,caller) end
+		self.parked[caller]=callee
 		repeat coroutine.yield() until out or client.removed
+		self.parked[caller]=nil
 	end
 	assert(not client.removed,"Player disconnected during the call")
 	if not out[1] then error(out[2],0) end
@@ -519,7 +517,7 @@ local function route(self,client,remote,toServer,invoke,...)
 		else fire(signal,table.unpack(args,1,args.n)) end
 	end
 	if not toServer then
-		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=deliver})
+		table.insert(self.open,{kind="remote",client=client,deliver=deliver})
 		if self.latency==0 and scheduler.depth<8 then scheduler:defer(flushSoon,self) end
 		return
 	end
@@ -541,7 +539,7 @@ function Replication:relay(obj,act,character,arg)
 	local owner=self.world.server.services.Players:GetPlayerFromCharacter(character)
 	for _,client in self.world.clients do
 		if owner and client.serverPlayer~=owner then continue end
-		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
+		table.insert(self.open,{kind="remote",client=client,deliver=function()
 			local target=client.serverToClient[obj]
 			if target and not target.__destroyed then act(target) end
 		end})

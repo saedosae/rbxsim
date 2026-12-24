@@ -675,7 +675,6 @@ function World:addPlayer(name,userId)
 		module.Parent=player.PlayerScripts
 	end
 	local function load()
-		-- Roblox finishes what it is doing, such as firing Died, before it takes the old character away.
 		if self.midway and self.scheduler:canYield() then
 			self.scheduler:wait(0)
 			if not player.Parent then return end
@@ -1162,6 +1161,7 @@ function World:step(dt)
 		phases[key]+=(now-t)*1000
 		t=now
 	end
+	self.replication:beginStep()
 	run.PreAnimation:Fire(dt)
 	Instance.stepAnimations(self.server.ctx,dt)
 	for _,client in self.clients do

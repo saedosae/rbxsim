@@ -2831,6 +2831,14 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			check("", "workspace:SetAttribute('Round', 'Loading') workspace:SetAttribute('Left', 60) workspace:SetAttribute('Round', 'Ready')",
 				"workspace:SetAttribute('Left', 59)",
 				string.format(poll, "tostring(workspace:GetAttribute('Round')) .. ' ' .. tostring(workspace:GetAttribute('Left'))"), "Ready 59")
+			check("local value = Instance.new('IntValue') value.Name, value.Parent = 'Away', workspace",
+				"workspace.Away.Value = 1",
+				"local value = workspace.Away workspace:SetAttribute('Start', 42) value.Parent = game:GetService('ServerStorage') value.Value = 2 value.Parent = workspace",
+				string.format(poll, "tostring(workspace:FindFirstChild('Away') and workspace.Away.Value) .. ' ' .. tostring(workspace:GetAttribute('Start'))"), "2 42")
+			check("local part = Instance.new('Part') part.Name, part.Anchored, part.Color, part.Parent = 'Paint', true, Color3.new(0, 1, 0), workspace",
+				"workspace.Paint.Color = Color3.new(1, 0, 0)",
+				"workspace:SetAttribute('Start', 42) workspace.Paint.BrickColor = BrickColor.new('Really blue')",
+				string.format(poll, "workspace.Paint.BrickColor.Name .. ' ' .. tostring(workspace:GetAttribute('Start'))"), "Really blue 42")
 			check([[
 				local npc, root, human = Instance.new("Model"), Instance.new("Part"), Instance.new("Humanoid")
 				npc.Name, root.Name, root.Anchored, root.Parent, human.Parent, npc.Parent = "Npc", "HumanoidRootPart", true, npc, npc, workspace
@@ -2912,6 +2920,50 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 					end
 				end
 				t.ok(checks > 500, "the client compared " .. checks .. " values")
+			end)
+		end
+	end)
+	t.test("Coverage: a call to a joining player takes its latency", function()
+		sandbox({ players = 0, latencySeconds = 0.1 }, function(sim)
+			sim:evalServer([[
+				local call = Instance.new("RemoteFunction")
+				call.Name, call.Parent = "Call", game:GetService("ReplicatedStorage")
+				game.Players.PlayerAdded:Connect(function(player)
+					local start = time()
+					shared.result = call:InvokeClient(player)
+					shared.took = time() - start
+				end)
+			]])
+			sim:addPlayer()
+			sim:getClient(1):eval("task.delay(0.05, function() shared.ready = true end) game:GetService('ReplicatedStorage').Call.OnClientInvoke = function() return shared.ready == true end")
+			sim:advance(1, 30)
+			t.eq(sim:evalServer("return shared.result"), true)
+			t.ok(sim:evalServer("return shared.took") >= 0.2, "both ways take the latency")
+		end)
+	end)
+	t.test("Coverage: with deferred signals and latency a call still comes after the remotes before it", function()
+		for _, latency in { 0.05, 0.1 } do
+			sandbox({ players = 1, latencySeconds = latency, signalBehavior = "Deferred" }, function(sim)
+				sim:evalServer([[
+					local storage = game:GetService("ReplicatedStorage")
+					for name, class in { Event = "RemoteEvent", Down = "RemoteFunction", Up = "RemoteFunction" } do
+						local remote = Instance.new(class)
+						remote.Name, remote.Parent = name, storage
+					end
+					storage.Up.OnServerInvoke = function() storage.Event:FireAllClients("up") return true end
+				]])
+				sim:advance(0.5, 30)
+				sim:getClient(1):eval([[
+					local storage = game:GetService("ReplicatedStorage")
+					storage.Event.OnClientEvent:Connect(function(text) shared.last = text end)
+					storage.Down.OnClientInvoke = function() return shared.last end
+				]])
+				sim:evalServer("task.spawn(function() local s = game:GetService('ReplicatedStorage') s.Event:FireAllClients('down') shared.got = s.Down:InvokeClient(game.Players:GetPlayers()[1]) end)")
+				sim:advance(0.5, 30)
+				t.eq(sim:evalServer("return shared.got"), "down")
+				sim:getClient(1):eval("task.spawn(function() game:GetService('ReplicatedStorage').Up:InvokeServer() shared.got = shared.last end)")
+				sim:advance(0.5, 30)
+				t.eq(sim:getClient(1):eval("return shared.got"), "up")
 			end)
 		end
 	end)

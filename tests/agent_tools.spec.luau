@@ -1841,6 +1841,28 @@ require(shared.Stuck)]],
 		end)
 	end)
 
+	t.test("a require that waits for a remote callback is pending only when that callback hangs", function()
+		withProject({
+			["src/shared/Data.luau"] = "return { data = game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer() }",
+			["src/client/Main.client.luau"] = "require(game:GetService('ReplicatedStorage'):WaitForChild('Data')) shared.done = true",
+			["src/server/Main.server.luau"] = [[
+local get = Instance.new("RemoteFunction")
+get.Name = "Get"
+get.OnServerInvoke = function() if shared.hang then coroutine.yield() end task.wait(shared.wait or 0) return 1 end
+get.Parent = game:GetService("ReplicatedStorage")]],
+		}, function(root)
+			for _, case in { { "shared.wait = 5", 0, 0.5, 0 }, { "shared.wait = 0", 0.2, 0.3, 0 }, { "shared.hang = true", 0, 0.5, 1 }, { "shared.hang = true", 0.1, 0.5, 1 } } do
+				local sim = SimWorld.boot(root, { players = 0, latencySeconds = case[2] })
+				sim:evalServer(case[1])
+				sim:addPlayer()
+				sim:advance(case[3], 30)
+				t.eq(sim:getClient(1):eval("return shared.done"), nil, case[1] .. " is still waiting")
+				t.eq(#AgentTools.pendingWaits(sim), case[4], case[1] .. " at " .. case[2])
+				sim:destroy()
+			end
+		end)
+	end)
+
 	t.test("fuzz refuses an --allow-remote pattern that matches nothing", function()
 		withProject(SHOP, function(root)
 			local sim = SimWorld.boot(root, { players = 1 })
