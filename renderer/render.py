@@ -410,13 +410,25 @@ DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
 
 
 class Renderer:
-    def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False):
+    def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False,
+                 highlight_geom=False, geom_gap=None):
         self.snap = snap
         vp = (snap.get("meta") or {}).get("viewport", [1280, 720])
         self.width = int(width or vp[0])
         self.height = int(height or vp[1])
         self.debug_ui = debug_ui
         self.no_telemetry = no_telemetry
+        self.highlight_geom = bool(highlight_geom)
+        self.geom_gap = float(geom_gap) if geom_gap is not None else None
+        self._is_viewport_renderer = False
+        self._effective_geom_gap = 0.025
+        self._track_trans_zfight = False
+        self.part_id_buf = None
+        self.nbuf = None
+        self.zfight_mask = None
+        self._trans_zbuf = None
+        self._trans_part_id = None
+        self._trans_nbuf = None
 
         cam = snap["camera"]
         self.cpos = tuple(float(x) for x in cam["pos"])
@@ -599,18 +611,103 @@ class Renderer:
 
     # -- top level ---------------------------------------------------------
 
+    def _compute_parts_span(self):
+        parts = _as_list(self.snap.get("parts"))
+        if not parts:
+            return 6.0
+        lo = [math.inf, math.inf, math.inf]
+        hi = [-math.inf, -math.inf, -math.inf]
+        for p in parts:
+            pos = p.get("pos")
+            if not pos:
+                continue
+            size = p.get("visualSize") or p.get("size") or [1, 1, 1]
+            r = 0.5 * math.hypot(float(size[0]), float(size[1]), float(size[2]))
+            for i in range(3):
+                v = float(pos[i])
+                if v - r < lo[i]:
+                    lo[i] = v - r
+                if v + r > hi[i]:
+                    hi[i] = v + r
+        if lo[0] == math.inf:
+            return 6.0
+        return math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+
+    def _geom_gap_at_depth(self, depth):
+        base = np.float32(self._effective_geom_gap)
+        if self._is_viewport_renderer:
+            return base
+        return np.clip(np.maximum(base, depth * np.float32(0.0004)), base, np.float32(0.08))
+
     def _reset_buffers(self, rgba):
         self.opaque_edges = []
         self.trans_faces = []
         self.billboards = []
-        self.highlights = _as_list((self.snap.get("fx") or {}).get("highlights"))
-        self.highlight_of = {part: i for i, h in enumerate(self.highlights) for part in h["parts"]}
+        self.highlights = list(_as_list((self.snap.get("fx") or {}).get("highlights")))
+        if self.highlight_geom:
+            overlay = self.snap.get("geomOverlay") or {}
+            if self.geom_gap is not None:
+                self._effective_geom_gap = self.geom_gap
+            elif overlay.get("gap") is not None:
+                self._effective_geom_gap = float(overlay["gap"])
+            elif self._is_viewport_renderer:
+                self._effective_geom_gap = clamp(self._compute_parts_span() * 0.0035, 0.018, 0.06)
+            else:
+                self._effective_geom_gap = 0.025
+            comp_parts = _as_list(overlay.get("componentClipParts"))
+            if comp_parts:
+                self.highlights.append({
+                    "parts": list(comp_parts),
+                    "fill": [1.0, 0.15, 0.18],
+                    "fillTransparency": 0.72,
+                    "outline": [1.0, 0.12, 0.18],
+                    "outlineTransparency": 0.0,
+                    "alwaysOnTop": True,
+                })
+            turn_parts = _as_list(overlay.get("turntableClipParts"))
+            if turn_parts:
+                self.highlights.append({
+                    "parts": list(turn_parts),
+                    "fill": [0.1, 0.9, 1.0],
+                    "fillTransparency": 0.72,
+                    "outline": [0.0, 0.95, 1.0],
+                    "outlineTransparency": 0.0,
+                    "alwaysOnTop": True,
+                })
+            self.part_id_buf = np.full((self.height, self.width), -1, dtype=np.int32)
+            self.nbuf = np.zeros((self.height, self.width, 3), dtype=np.float32)
+            self.zfight_mask = np.zeros((self.height, self.width), dtype=bool)
+            self._track_trans_zfight = True
+        else:
+            self.part_id_buf = None
+            self.nbuf = None
+            self.zfight_mask = None
+            self._track_trans_zfight = False
+        self._trans_zbuf = None
+        self._trans_part_id = None
+        self._trans_nbuf = None
+        self.highlight_of = {}
+        for i, h in enumerate(self.highlights):
+            for part in h["parts"]:
+                self.highlight_of.setdefault(part, []).append(i)
         self.highlight_shapes = [[] for _ in self.highlights]
         self.rgba = rgba
         self.emissive = None
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
+
+    def _draw_zfight_overlay(self):
+        if not self.highlight_geom or self.zfight_mask is None or not self.zfight_mask.any():
+            return
+        ys, xs = np.nonzero(self.zfight_mask)
+        checker = (((xs // 4) + (ys // 4)) & 1) == 0
+        ym1, xm1 = ys[checker], xs[checker]
+        ym2, xm2 = ys[~checker], xs[~checker]
+        if ym1.size:
+            self.rgba[ym1, xm1] = (255, 0, 220, 255)
+        if ym2.size:
+            self.rgba[ym2, xm2] = (40, 0, 55, 255)
 
     def _draw_translucent(self):
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
@@ -639,6 +736,7 @@ class Renderer:
         self.draw_fx()
         self._draw_translucent()
         self._draw_highlights()
+        self._draw_zfight_overlay()
         for _, payload in sorted(self.on_top, key=lambda t: -t[0]):
             self._raster_surface(*payload)
         if self.emissive is not None:
@@ -710,10 +808,10 @@ class Renderer:
     # -- parts -------------------------------------------------------------
 
     def draw_parts(self):
-        for part in _as_list(self.snap.get("parts")):
-            self.add_part(part)
+        for idx, part in enumerate(_as_list(self.snap.get("parts"))):
+            self.add_part(part, part_idx=idx)
 
-    def add_part(self, part):
+    def add_part(self, part, part_idx=0):
         shape = part.get("shape", "Block")
         pos = tuple(float(x) for x in part["pos"])
         size = tuple(float(x) for x in part.get("size", [1, 1, 1]))
@@ -739,14 +837,14 @@ class Renderer:
         material = part.get("mat") or part.get("material") or ""
         emissive = material in ("Neon", "Glow")
         nearby = self.nearby_lights(pos, rad)
-        highlighted = self.highlight_of.get(part.get("id"))
-        silhouette = None if highlighted is None else self.highlight_shapes[highlighted]
+        hl_indices = self.highlight_of.get(part.get("id"))
+        silhouettes = [self.highlight_shapes[i] for i in hl_indices] if hl_indices else None
 
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
             local_faces = shape_local_faces(shape, size)
         if not local_faces:
-            self.add_ball(pos, size, color, alpha, material, nearby, silhouette)
+            self.add_ball(pos, size, color, alpha, material, nearby, silhouettes, part_id=part_idx)
             return
 
         decals = _as_list(part.get("decals"))
@@ -774,8 +872,9 @@ class Renderer:
             if (max(v[0] for v in verts) < 0 or min(v[0] for v in verts) >= self.width
                     or max(v[1] for v in verts) < 0 or min(v[1] for v in verts) >= self.height):
                 continue
-            if silhouette is not None:
-                silhouette.append(verts)
+            if silhouettes is not None:
+                for sh in silhouettes:
+                    sh.append(verts)
             center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
             base_lit = self.lit_color(color, n, material, center, nearby)
             depth = sum(c[2] for c in clipped) / len(clipped)
@@ -788,12 +887,12 @@ class Renderer:
                 slope = self._face_slope(verts)
                 v0 = verts[0]
                 for i in range(1, len(verts) - 1):
-                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], col, emissive)
+                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], col, emissive, part_idx, n)
                 if outline is not None:
                     for k in range(len(verts)):
                         self.opaque_edges.append((verts[k], verts[(k + 1) % len(verts)], outline, slope))
             else:
-                self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, None, emissive)))
+                self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, None, emissive, part_idx, n)))
             for decal in decals:
                 local_normal = DECAL_NORMALS.get(decal.get("face"))
                 if local_normal is None:
@@ -887,7 +986,7 @@ class Renderer:
         elif emissive:
             self._blend_rgb(region, mask, col, alpha)
 
-    def _raster_tri_opaque(self, v0, v1, v2, col, emissive=False):
+    def _raster_tri_opaque(self, v0, v1, v2, col, emissive=False, part_id=-1, normal=None):
         x0, y0, w0 = v0
         x1, y1, w1 = v1
         x2, y2, w2 = v2
@@ -913,11 +1012,45 @@ class Renderer:
             return
         invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
-        vis = mask & (invz > subz)
-        if vis.any():
-            subz[vis] = invz[vis]
-            self.rgba[miny:maxy + 1, minx:maxx + 1][vis] = (col[0], col[1], col[2], 255)
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive)
+        win = mask & (invz > subz)
+        if not self.highlight_geom:
+            if win.any():
+                subz[win] = invz[win]
+                self.rgba[miny:maxy + 1, minx:maxx + 1][win] = (col[0], col[1], col[2], 255)
+                self._write_emission(miny, maxy + 1, minx, maxx + 1, win, col, emissive)
+            return
+        has_prev = mask & (subz > np.float32(0.0))
+        near_tie = None
+        fight = None
+        if has_prev.any():
+            safe_invz = np.where(has_prev, np.maximum(invz, np.float32(1e-7)), np.float32(1.0))
+            safe_subz = np.where(has_prev, subz, np.float32(1.0))
+            z_new = np.float32(1.0) / safe_invz
+            z_old = np.float32(1.0) / safe_subz
+            gap_at_depth = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+            near_tie = has_prev & (np.abs(z_new - z_old) < gap_at_depth)
+            if near_tie.any() and normal is not None:
+                owner = self.part_id_buf[miny:maxy + 1, minx:maxx + 1]
+                nbuf = self.nbuf[miny:maxy + 1, minx:maxx + 1]
+                ndot = (
+                    nbuf[:, :, 0] * np.float32(normal[0])
+                    + nbuf[:, :, 1] * np.float32(normal[1])
+                    + nbuf[:, :, 2] * np.float32(normal[2])
+                )
+                fight = near_tie & (owner != part_id) & (ndot > np.float32(0.999))
+        zf = self.zfight_mask[miny:maxy + 1, minx:maxx + 1]
+        if win.any():
+            subz[win] = invz[win]
+            self.rgba[miny:maxy + 1, minx:maxx + 1][win] = (col[0], col[1], col[2], 255)
+            self._write_emission(miny, maxy + 1, minx, maxx + 1, win, col, emissive)
+            self.part_id_buf[miny:maxy + 1, minx:maxx + 1][win] = part_id
+            if normal is not None:
+                self.nbuf[miny:maxy + 1, minx:maxx + 1][win] = (normal[0], normal[1], normal[2])
+            clear_mask = win if near_tie is None else (win & ~near_tie)
+            if clear_mask.any():
+                zf[clear_mask] = False
+        if fight is not None and fight.any():
+            zf[fight] = True
 
     def _edge_pixels_visible(self, va, vb, slope):
         seg = self._clip_line_2d(va[0], va[1], va[2], vb[0], vb[1], vb[2])
@@ -986,7 +1119,8 @@ class Renderer:
             self.rgba[py[vis], px[vis]] = colors[edge[vis]]
             first = last
 
-    def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False):
+    def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False,
+                           part_id=-1, normal=None):
         if len(verts) < 3 or alpha <= 0:
             return
         if slope is None:
@@ -1022,7 +1156,56 @@ class Renderer:
                 tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
                 hit |= tmask
                 invz_map[tmask] = tinvz[tmask]
-        vis = hit & (invz_map > self.zbuf[miny:maxy + 1, minx:maxx + 1])
+        subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        if self._track_trans_zfight and normal is not None and part_id >= 0 and hit.any():
+            zf = self.zfight_mask[miny:maxy + 1, minx:maxx + 1]
+            has_opaque = hit & (subz > np.float32(0.0))
+            if has_opaque.any():
+                z_new = np.float32(1.0) / np.where(has_opaque, np.maximum(invz_map, np.float32(1e-7)), np.float32(1.0))
+                z_old = np.float32(1.0) / np.where(has_opaque, subz, np.float32(1.0))
+                gap = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+                near_op = has_opaque & (np.abs(z_new - z_old) < gap)
+                if near_op.any():
+                    owner = self.part_id_buf[miny:maxy + 1, minx:maxx + 1]
+                    nbuf = self.nbuf[miny:maxy + 1, minx:maxx + 1]
+                    ndot = (
+                        nbuf[:, :, 0] * np.float32(normal[0])
+                        + nbuf[:, :, 1] * np.float32(normal[1])
+                        + nbuf[:, :, 2] * np.float32(normal[2])
+                    )
+                    fight_op = near_op & (owner != part_id) & (ndot > np.float32(0.999))
+                    if fight_op.any():
+                        zf[fight_op] = True
+            vis_front = hit & (invz_map >= subz)
+            if vis_front.any():
+                if self._trans_zbuf is None:
+                    self._trans_zbuf = np.zeros((self.height, self.width), dtype=np.float32)
+                    self._trans_part_id = np.full((self.height, self.width), -1, dtype=np.int32)
+                    self._trans_nbuf = np.zeros((self.height, self.width, 3), dtype=np.float32)
+                tz = self._trans_zbuf[miny:maxy + 1, minx:maxx + 1]
+                has_t = vis_front & (tz > np.float32(0.0))
+                if has_t.any():
+                    z_new = np.float32(1.0) / np.where(has_t, np.maximum(invz_map, np.float32(1e-7)), np.float32(1.0))
+                    z_old = np.float32(1.0) / np.where(has_t, tz, np.float32(1.0))
+                    gap = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+                    near_t = has_t & (np.abs(z_new - z_old) < gap)
+                    if near_t.any():
+                        t_owner = self._trans_part_id[miny:maxy + 1, minx:maxx + 1]
+                        t_nbuf = self._trans_nbuf[miny:maxy + 1, minx:maxx + 1]
+                        t_ndot = (
+                            t_nbuf[:, :, 0] * np.float32(normal[0])
+                            + t_nbuf[:, :, 1] * np.float32(normal[1])
+                            + t_nbuf[:, :, 2] * np.float32(normal[2])
+                        )
+                        fight_t = near_t & (t_owner != part_id) & (np.abs(t_ndot) > np.float32(0.999))
+                        if fight_t.any():
+                            zf[fight_t] = True
+                t_win = vis_front & (invz_map > tz)
+                if t_win.any():
+                    tz[t_win] = invz_map[t_win]
+                    self._trans_part_id[miny:maxy + 1, minx:maxx + 1][t_win] = part_id
+                    self._trans_nbuf[miny:maxy + 1, minx:maxx + 1][t_win] = (normal[0], normal[1], normal[2])
+        vis = hit & (invz_map > subz)
         sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
         if outline is not None:
             rim = np.zeros_like(vis)
@@ -1046,7 +1229,7 @@ class Renderer:
         rgb[mask] = np.clip(dst * (1.0 - a) + src * a + 0.5, 0, 255).astype(np.uint8)
 
     def _raster_ball(self, px, py, r, depth, radius, col, alpha, outline, spec, offx, offy,
-                     emissive=False, is_opaque=False):
+                     emissive=False, is_opaque=False, part_id=-1):
         minx = max(0, int(math.floor(px - r - 1.0)))
         maxx = min(self.width - 1, int(math.ceil(px + r + 1.0)))
         miny = max(0, int(math.floor(py - r - 1.0)))
@@ -1069,6 +1252,18 @@ class Renderer:
         smask = vis & (((dx - offx) ** 2 + (dy - offy) ** 2) <= (sr * sr))
         rmask = vis & (r2 >= max(0.0, r - 1.0) ** 2) if outline is not None and r >= 2.2 else None
         if is_opaque:
+            if self.highlight_geom:
+                has_prev = vis & (subz > np.float32(0.0))
+                clear_mask = vis
+                if has_prev.any():
+                    z_new = np.float32(1.0) / np.where(has_prev, np.maximum(invz, np.float32(1e-7)), np.float32(1.0))
+                    z_old = np.float32(1.0) / np.where(has_prev, subz, np.float32(1.0))
+                    near_tie = has_prev & (np.abs(z_new - z_old) < self._geom_gap_at_depth(np.minimum(z_new, z_old)))
+                    clear_mask = vis & ~near_tie
+                if clear_mask.any():
+                    self.zfight_mask[miny:maxy + 1, minx:maxx + 1][clear_mask] = False
+                self.part_id_buf[miny:maxy + 1, minx:maxx + 1][vis] = part_id
+                self.nbuf[miny:maxy + 1, minx:maxx + 1][vis] = (0.0, 0.0, 0.0)
             subz[vis] = invz[vis]
             sub = self.rgba[miny:maxy + 1, minx:maxx + 1]
             sub[vis] = (col[0], col[1], col[2], 255)
@@ -1087,7 +1282,7 @@ class Renderer:
         if is_opaque or emissive:
             self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive, alpha)
 
-    def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouette=None):
+    def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouettes=None, part_id=-1):
         if alpha <= 0:
             return
         radius = max(size) / 2.0
@@ -1098,8 +1293,9 @@ class Renderer:
         r = radius * self.scale / depth
         if r < 0.6:
             return
-        if silhouette is not None:
-            silhouette.append((px, py, r, depth, radius))
+        if silhouettes is not None:
+            for sh in silhouettes:
+                sh.append((px, py, r, depth, radius))
         n_cam = (self.cpos[0] - pos[0], self.cpos[1] - pos[1], self.cpos[2] - pos[2])
         nl = math.sqrt(n_cam[0] ** 2 + n_cam[1] ** 2 + n_cam[2] ** 2)
         if nl > 0:
@@ -1109,7 +1305,6 @@ class Renderer:
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
         outline = (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
-        # spec highlight offset toward sun (screen-space)
         sx = self.sun[0] * self.right[0] + self.sun[1] * self.right[1] + self.sun[2] * self.right[2]
         sy = self.sun[0] * self.up[0] + self.sun[1] * self.up[1] + self.sun[2] * self.up[2]
         sl = math.sqrt(sx * sx + sy * sy)
@@ -1124,7 +1319,7 @@ class Renderer:
             outline = None
         if alpha >= 255:
             self._raster_ball(px, py, r, depth, radius, col, alpha, outline, spec, offx, offy,
-                              emissive=emissive, is_opaque=True)
+                              emissive=emissive, is_opaque=True, part_id=part_id)
         else:
             payload = (px, py, r, depth, radius, col, alpha, outline, spec, offx, offy, emissive)
             self.trans_faces.append((depth, "ball", payload))
@@ -1196,10 +1391,12 @@ class Renderer:
                 # Keep off geometry in front; the 3% slack keeps the outline where feet meet the floor.
                 outline &= near * np.float32(1.03) >= zbuf
             rgb = self.rgba[y0:y1, x0:x1, :3]
+            alpha_ch = self.rgba[y0:y1, x0:x1, 3]
             for mask, key, default in ((shown, "fill", 0.5), (outline, "outline", 0.0)):
                 alpha = round(255 * clamp(1 - highlight.get(key + "Transparency", default)))
-                if alpha > 0:
+                if alpha > 0 and mask.any():
                     self._blend_rgb(rgb, mask, c255(highlight.get(key, [1, 1, 1])), alpha)
+                    alpha_ch[mask] = np.maximum(alpha_ch[mask], alpha)
 
     # -- FX ----------------------------------------------------------------
 
@@ -1618,7 +1815,7 @@ class Renderer:
         if bg_a > 0:
             self._rounded(d, [x0, y0, x1, y1], radius, fill=bg + (bg_a,))
         if scene:
-            content = render_viewport(scene, w, h, group_alpha)
+            content = render_viewport(scene, w, h, group_alpha, highlight_geom=self.highlight_geom)
             if radius > 0:
                 corners = Image.new("L", content.size, 0)
                 self._rounded(ImageDraw.Draw(corners), [0, 0, content.width - 1, content.height - 1],
@@ -1785,10 +1982,15 @@ class Renderer:
 
 
 class ViewportRenderer(Renderer):
-    """Parts only, on a transparent background, under the frame's single directional light."""
-
-    def __init__(self, scene, width, height):
-        super().__init__({"camera": scene["camera"], "parts": scene["parts"]}, width, height, no_telemetry=True)
+    def __init__(self, scene, width, height, highlight_geom=False, geom_gap=None):
+        snap = {
+            "camera": scene["camera"],
+            "parts": scene["parts"],
+            "geomOverlay": scene.get("geomOverlay"),
+            "fx": scene.get("fx"),
+        }
+        super().__init__(snap, width, height, no_telemetry=True, highlight_geom=highlight_geom, geom_gap=geom_gap)
+        self._is_viewport_renderer = True
         direction = [-float(v) for v in scene.get("lightDirection", [-1, -1, -1])]
         length = math.hypot(*direction) or 1.0
         self.sun = tuple(v / length for v in direction)
@@ -1805,32 +2007,119 @@ class ViewportRenderer(Renderer):
         self._reset_buffers(np.zeros((self.height, self.width, 4), dtype=np.uint8))
         self.draw_parts()
         self._draw_opaque_edges()
-        if not self.trans_faces:
-            return Image.fromarray(self.rgba, "RGBA")
-        # Glass over nothing: draw over black and over white to recover colour and coverage.
-        opaque = self.rgba
-        results = []
-        for backdrop in (0, 255):
-            self.rgba = opaque.copy()
-            self.rgba[opaque[:, :, 3] == 0, :3] = backdrop
-            self._draw_translucent()
-            results.append(self.rgba[:, :, :3].astype(np.float32))
-        black, white = results
-        alpha = np.clip(255 - (white - black).max(axis=2), 0, 255)
-        rgb = np.clip(black * 255 / np.maximum(alpha, 1)[:, :, None], 0, 255)
-        return Image.fromarray(np.dstack([rgb, alpha]).astype(np.uint8), "RGBA")
+        if self.trans_faces:
+            opaque = self.rgba
+            results = []
+            for idx, backdrop in enumerate((0, 255)):
+                self.rgba = opaque.copy()
+                self.rgba[opaque[:, :, 3] == 0, :3] = backdrop
+                self._track_trans_zfight = self.highlight_geom and idx == 0
+                self._draw_translucent()
+                results.append(self.rgba[:, :, :3].astype(np.float32))
+            black, white = results
+            alpha = np.clip(255 - (white - black).max(axis=2), 0, 255)
+            rgb = np.clip(black * 255 / np.maximum(alpha, 1)[:, :, None], 0, 255)
+            self.rgba = np.dstack([rgb, alpha]).astype(np.uint8)
+        if self.highlight_geom:
+            self._draw_highlights()
+            self._draw_zfight_overlay()
+        return Image.fromarray(self.rgba, "RGBA")
 
 
-def render_viewport(scene, w, h, group_alpha):
+def render_viewport(scene, w, h, group_alpha, highlight_geom=False):
     width, height = max(1, round(w)), max(1, round(h))
-    k = min(1.0, 512.0 / max(width, height))  # large frames are upscaled
-    image = ViewportRenderer(scene, max(1, round(width * k)), max(1, round(height * k))).image()
+    k = min(1.0, 512.0 / max(width, height))
+    image = ViewportRenderer(
+        scene, max(1, round(width * k)), max(1, round(height * k)),
+        highlight_geom=highlight_geom,
+    ).image()
     if image.size != (width, height):
         image = image.resize((width, height), Image.Resampling.BILINEAR)
     tint = list(scene.get("imageColor", [1, 1, 1])) + [group_alpha * clamp(1 - scene.get("imageTransparency", 0))]
     if tint != [1, 1, 1, 1]:
         image = Image.fromarray((np.asarray(image) * np.array(tint, dtype=np.float32)).astype(np.uint8), "RGBA")
     return image
+
+
+def _rotate_part_y(part, cx, cz, c, s):
+    out = dict(part)
+    pos = part["pos"]
+    dx, dz = float(pos[0]) - cx, float(pos[2]) - cz
+    out["pos"] = [cx + dx * c + dz * s, float(pos[1]), cz - dx * s + dz * c]
+    for key, default in (("right", [1, 0, 0]), ("up", [0, 1, 0]), ("look", [0, 0, -1])):
+        v = part.get(key, default)
+        vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+        out[key] = [vx * c + vz * s, vy, -vx * s + vz * c]
+    return out
+
+
+def make_viewport_sheet(scenes, out, width=None, height=None, max_viewports=16, highlight_geom=False):
+    if not scenes:
+        return
+    chosen = scenes[:max(1, max_viewports)]
+    tile_w = int(width or 320)
+    tile_h = int(height or 320)
+    angles = (0, 90, 180, 270)
+    cols = len(angles)
+    rows = len(chosen)
+    sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), (18, 20, 26))
+
+    def render_row(scene):
+        pivot = scene.get("pivot") or [0.0, 0.0, 0.0]
+        cx, cz = float(pivot[0]), float(pivot[2])
+        stage_ids = set(scene.get("stagePartIds") or [])
+        bg_c = c255(scene.get("bgColor", [0.09, 0.1, 0.13]))
+        bg_a = clamp(1.0 - float(scene.get("bgTransparency", 0.0)))
+        base_bg = tuple(int(round(22 * (1.0 - bg_a) + bg_c[i] * bg_a)) for i in range(3))
+        name = str(scene.get("name") or scene.get("path") or "ViewportFrame")
+        errs = int(scene.get("errors") or 0)
+        warns = int(scene.get("warnings") or 0)
+        no_cam = bool(scene.get("cameraUnavailable"))
+        tiles = []
+        for deg in angles:
+            if deg == 0:
+                rot_parts = scene.get("parts") or []
+            else:
+                rad = math.radians(deg)
+                c, s = math.cos(rad), math.sin(rad)
+                rot_parts = [
+                    p if p.get("id") in stage_ids else _rotate_part_y(p, cx, cz, c, s)
+                    for p in (scene.get("parts") or [])
+                ]
+            rot_scene = dict(scene, parts=rot_parts)
+            vr = ViewportRenderer(rot_scene, tile_w, tile_h, highlight_geom=highlight_geom)
+            fg = vr.image()
+            tile = Image.new("RGBA", (tile_w, tile_h), base_bg + (255,))
+            tile.alpha_composite(fg)
+            tile_rgb = tile.convert("RGB")
+            tags = [f"{name} {deg}deg"]
+            if errs > 0:
+                tags.append(f"err={errs}")
+            elif warns > 0:
+                tags.append(f"warn={warns}")
+            if vr.zfight_mask is not None and vr.zfight_mask.any():
+                tags.append("ZF")
+            if no_cam:
+                tags.append("no_cam")
+            label = " | ".join(tags)
+            font = load_font(11)
+            tw, th = text_width(font, label), line_height(font)
+            draw = ImageDraw.Draw(tile_rgb)
+            draw.rounded_rectangle([2, 4, min(tile_w - 2, tw + 10), th + 9], radius=3, fill=(12, 14, 18))
+            badge_col = (255, 110, 120) if errs > 0 else (255, 235, 110)
+            draw.text((6, 6), label, fill=badge_col, font=font)
+            tiles.append(tile_rgb)
+        return tiles
+
+    with ThreadPoolExecutor(max_workers=min(rows, 4)) as pool:
+        for r_idx, tiles in enumerate(pool.map(render_row, chosen)):
+            for c_idx, tile in enumerate(tiles):
+                sheet.paste(tile, (c_idx * tile_w, r_idx * tile_h))
+    if isinstance(out, (str, os.PathLike)):
+        sheet.save(out)
+    else:
+        sheet.save(out, format="PNG")
+    print(f"wrote {out} ({rows} viewport(s), {rows * cols} tiles)")
 
 
 # --------------------------------------------------------------------------
@@ -1876,7 +2165,7 @@ def _dims(snap, width, height):
     return (width or vp[0], height or vp[1])
 
 
-def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemetry=False):
+def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemetry=False, highlight_geom=False):
     n = len(snaps)
     if n == 0:
         return
@@ -1891,7 +2180,7 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemet
 
     def render_panel(fi):
         snap = snaps[fi]
-        img = Renderer(snap, cw, ch, debug_ui, no_telemetry=True).render().convert("RGB")
+        img = Renderer(snap, cw, ch, debug_ui, no_telemetry=True, highlight_geom=highlight_geom).render().convert("RGB")
         raw_label = snap.get("label")
         if raw_label is None:
             raw_label = (snap.get("camera") or {}).get("label")
@@ -1916,14 +2205,14 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemet
     print(f"wrote {out} ({k} frames)")
 
 
-def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False):
+def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False, highlight_geom=False):
     tmp = tempfile.mkdtemp(prefix="rbxsim_mp4_")
     try:
         cw, ch = None, None
         for i, s in enumerate(snaps):
             if cw is None:
                 cw, ch = _dims(s, width, height)
-            img = Renderer(s, cw, ch, debug_ui, no_telemetry).render().convert("RGB")
+            img = Renderer(s, cw, ch, debug_ui, no_telemetry, highlight_geom=highlight_geom).render().convert("RGB")
             img.save(os.path.join(tmp, f"frame_{i:05d}.png"))
         ff = find_ffmpeg()
         cmd = [
@@ -1966,31 +2255,96 @@ def diff_images(path_a, path_b, out_path=None, threshold=4):
     }
 
 
+def flicker_diff_images(path_a, path_b, out_path=None, threshold=16, min_pixels=24):
+    a = Image.open(path_a).convert("RGB")
+    b = Image.open(path_b).convert("RGB")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    arr_a = np.array(a, dtype=np.int16)
+    arr_b = np.array(b, dtype=np.int16)
+    diff_signed = arr_b - arr_a
+    raw_max = np.max(np.abs(diff_signed), axis=2)
+    raw_mask = raw_max > threshold
+    pad_a = np.pad(arr_a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    h, w = arr_a.shape[:2]
+    min_nb_diff = np.full((h, w), 255, dtype=np.int16)
+    for dy in range(3):
+        for dx in range(3):
+            nb = pad_a[dy:dy + h, dx:dx + w]
+            d = np.max(np.abs(arr_b - nb), axis=2)
+            np.minimum(min_nb_diff, d, out=min_nb_diff)
+    shift_tol_mask = raw_mask & (min_nb_diff > threshold)
+    luma_delta = (diff_signed[:, :, 0] + diff_signed[:, :, 1] + diff_signed[:, :, 2])
+    pos_flip = raw_mask & (luma_delta > threshold)
+    neg_flip = raw_mask & (luma_delta < -threshold)
+    pos_dil = dilate(pos_flip.astype(np.float32), 2) > 0
+    neg_dil = dilate(neg_flip.astype(np.float32), 2) > 0
+    stripe_mask = raw_mask & pos_dil & neg_dil
+    flicker_mask = shift_tol_mask | stripe_mask
+    flicker_pixels = int(flicker_mask.sum())
+    shift_pixels = int(shift_tol_mask.sum())
+    stripe_pixels = int(stripe_mask.sum())
+    raw_pixels = int(raw_mask.sum())
+    total_pixels = int(h * w)
+    if out_path:
+        vis = (arr_a // 2).astype(np.uint8)
+        edge_shift = raw_mask & ~flicker_mask
+        vis[edge_shift] = (140, 125, 45)
+        vis[flicker_mask] = (255, 0, 220)
+        Image.fromarray(vis, "RGB").save(out_path)
+    return {
+        "flickerDetected": flicker_pixels >= int(min_pixels),
+        "flickerPixels": flicker_pixels,
+        "shiftTolerantPixels": shift_pixels,
+        "stripePixels": stripe_pixels,
+        "rawChangedPixels": raw_pixels,
+        "totalPixels": total_pixels,
+        "flickerPercent": round(100.0 * flicker_pixels / max(1, total_pixels), 4),
+        "rawChangedPercent": round(100.0 * raw_pixels / max(1, total_pixels), 4),
+        "threshold": int(threshold),
+        "minPixels": int(min_pixels),
+        "out": out_path,
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="rbxsim headless visual renderer")
     p.add_argument("--input", help="snapshot .json or .jsonl sequence")
     p.add_argument("--diff", nargs=2, metavar=("PNG_A", "PNG_B"), help="visual pixel-diff two PNGs (prints JSON)")
-    p.add_argument("--threshold", type=int, default=4, help="pixel diff threshold (0-255)")
-    p.add_argument("--out", help="output PNG for --diff (alias for --png)")
+    p.add_argument("--flicker-diff", nargs=2, metavar=("PNG_A", "PNG_B"), help="GPU micro-nudge flicker diff two PNGs (prints JSON)")
+    p.add_argument("--threshold", type=int, default=None, help="pixel diff threshold (0-255)")
+    p.add_argument("--min-pixels", type=int, default=24, help="minimum flicker pixels to flag GPU Z-fighting")
+    p.add_argument("--out", help="output PNG for --diff / --flicker-diff (alias for --png)")
     p.add_argument("--png", help="render a single frame to this PNG")
     p.add_argument("--sheet", help="render a contact-sheet grid of frames")
+    p.add_argument("--viewport-sheet", help="render 4-angle turntable sheet of ViewportFrame scenes")
     p.add_argument("--mp4", help="render all frames to H.264 MP4 via ffmpeg")
     p.add_argument("--fps", type=int, default=15, help="MP4 frame rate")
     p.add_argument("--width", type=int, help="override viewport width")
     p.add_argument("--height", type=int, help="override viewport height")
     p.add_argument("--frame", type=int, default=0, help="frame index for --png")
     p.add_argument("--cols", type=int, default=3, help="contact-sheet columns")
-    p.add_argument("--max-frames", type=int, default=12, help="contact-sheet max frames")
+    p.add_argument("--max-frames", type=int, default=None, help="contact-sheet max frames or viewports")
     p.add_argument("--debug-ui", action="store_true", help="draw UI debug overlays")
+    p.add_argument("--highlight-geom", action="store_true", help="highlight coplanar Z-fights and geometry clips")
     p.add_argument("--no-telemetry", action="store_true", help="omit the t/frame/errors pill")
     args = p.parse_args(argv)
 
-    if not args.diff and not args.input:
-        p.error("either --input or --diff is required")
+    if not args.diff and not args.flicker_diff and not args.input:
+        p.error("either --input, --diff, or --flicker-diff is required")
 
     if args.diff:
         out_path = args.out or args.png
-        result = diff_images(args.diff[0], args.diff[1], out_path=out_path, threshold=args.threshold)
+        thresh = 4 if args.threshold is None else args.threshold
+        result = diff_images(args.diff[0], args.diff[1], out_path=out_path, threshold=thresh)
+        print(json.dumps(result))
+        return 0
+
+    if args.flicker_diff:
+        out_path = args.out or args.png
+        thresh = 16 if args.threshold is None else args.threshold
+        result = flicker_diff_images(args.flicker_diff[0], args.flicker_diff[1],
+                                     out_path=out_path, threshold=thresh, min_pixels=args.min_pixels)
         print(json.dumps(result))
         return 0
 
@@ -1999,19 +2353,28 @@ def main(argv=None):
         print("No snapshots loaded from " + args.input, file=sys.stderr)
         return 2
 
+    if args.viewport_sheet:
+        max_vp = 16 if args.max_frames is None else args.max_frames
+        make_viewport_sheet(snaps, args.viewport_sheet, args.width, args.height,
+                            max_viewports=max_vp, highlight_geom=args.highlight_geom)
+
     if args.png:
         idx = min(args.frame, len(snaps) - 1)
         w, h = _dims(snaps[idx], args.width, args.height)
-        img = Renderer(snaps[idx], w, h, args.debug_ui, args.no_telemetry).render()
+        img = Renderer(snaps[idx], w, h, args.debug_ui, args.no_telemetry,
+                       highlight_geom=args.highlight_geom).render()
         img.convert("RGB").save(args.png)
         print(f"wrote {args.png} ({w}x{h}, frame {idx})")
 
     if args.sheet:
-        make_sheet(snaps, args.sheet, args.cols, args.max_frames,
-                   args.width, args.height, args.debug_ui, args.no_telemetry)
+        max_f = 12 if args.max_frames is None else args.max_frames
+        make_sheet(snaps, args.sheet, args.cols, max_f,
+                   args.width, args.height, args.debug_ui, args.no_telemetry,
+                   highlight_geom=args.highlight_geom)
 
     if args.mp4:
-        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui, args.no_telemetry)
+        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui,
+                 args.no_telemetry, highlight_geom=args.highlight_geom)
 
     return 0
 

@@ -18,6 +18,7 @@ local Datatypes = require("../core/Datatypes")
 local Json = require("../core/Json")
 local Types = require("../core/Types")
 local GuiLayout = require("../engine/GuiLayout")
+local GeomAudit = require("../engine/GeomAudit")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
@@ -1362,6 +1363,152 @@ function Snapshot.computeMapCameras(workspace: any): any
 		out[name] = { name = name, label = labels[name], pos = position, position = position, lookAt = center, fov = fov }
 	end
 	return out
+end
+
+function Snapshot.attachGeomOverlay(frame: any, sim: any, view: string?, geomReport: any?)
+	local vm, kind = Snapshot.resolveVM(sim, view or Snapshot.defaultView(sim))
+	local ws = workspaceOf(vm)
+	local wsOverlay = nil
+	local vpOverlays = {}
+	if geomReport and type(geomReport.targets) == "table" then
+		local wanted = if kind == "server" then "Server.Workspace" else "Client.Workspace"
+		for _, t in geomReport.targets do
+			if t.title == wanted then
+				wsOverlay = GeomAudit.overlayFromReport(t)
+			elseif type(t.title) == "string" and t.title:sub(1, 14) == "ViewportFrame:" then
+				vpOverlays[t.title:sub(15)] = GeomAudit.overlayFromReport(t)
+			end
+		end
+	end
+	if not wsOverlay and ws then
+		local wOpts = { mode = "world", allowSunkSupport = true }
+		local solids = GeomAudit.fromInstances(ws, wOpts)
+		wsOverlay = GeomAudit.overlayFromReport(GeomAudit.audit(solids, wOpts))
+	end
+	if wsOverlay then
+		wsOverlay.componentClipParts = Json.array(wsOverlay.componentClipParts)
+		wsOverlay.turntableClipParts = Json.array(wsOverlay.turntableClipParts)
+		frame.geomOverlay = wsOverlay
+	end
+	local itemLists = { frame.gui or {} }
+	local fx = frame.fx or {}
+	for _, list in { fx.billboards or {}, fx.surfaceGuis or {} } do
+		for _, surface in list do
+			if surface.items then table.insert(itemLists, surface.items) end
+		end
+	end
+	local vpById = nil
+	for _, items in itemLists do
+		for _, item in items do
+			if item.viewport3d then
+				local ov = if item.path then vpOverlays[item.path] else nil
+				if not ov then
+					if not vpById then
+						vpById = {}
+						for _, root in { ws, if kind == "client" then playerGuiOf(vm) else nil } do
+							for _, inst in rawDescendants(root) do
+								if rawget(inst, "__className") == "ViewportFrame" then
+									vpById[simId(inst)] = inst
+								end
+							end
+						end
+					end
+					local vpInst = vpById[item.id]
+					if vpInst then
+						local vpRep = GeomAudit.auditViewportFrame(vpInst)
+						if vpRep then
+							ov = GeomAudit.overlayFromReport(vpRep)
+						end
+					end
+				end
+				if ov then
+					ov.componentClipParts = Json.array(ov.componentClipParts)
+					ov.turntableClipParts = Json.array(ov.turntableClipParts)
+					item.viewport3d.geomOverlay = ov
+				end
+			end
+		end
+	end
+	return frame
+end
+
+function Snapshot.captureViewportScenes(sim: any, opts: any?): { any }
+	opts = opts or {}
+	local frames = GeomAudit.collectViewportFrames(sim, opts)
+	local scenes = {}
+	for _, vp in frames do
+		local vpRep = GeomAudit.auditViewportFrame(vp, opts)
+		if not vpRep or not vpRep.allSolids or #vpRep.allSolids == 0 then
+			continue
+		end
+		local partInsts = {}
+		for _, s in vpRep.allSolids do
+			if s.source then
+				table.insert(partInsts, s.source)
+			end
+		end
+		local parts = collectParts(partInsts)
+		if #parts == 0 then
+			continue
+		end
+		local stageIds = Json.array()
+		for _, s in vpRep.stageSolids or {} do
+			if s.simId then
+				table.insert(stageIds, s.simId)
+			end
+		end
+		local modelBounds = GeomAudit.bounds(if vpRep.modelSolids and #vpRep.modelSolids > 0 then vpRep.modelSolids else vpRep.allSolids)
+		local pivot = if modelBounds then modelBounds.center else { 0, 0, 0 }
+		local span = if modelBounds then math.max(0.5, modelBounds.span) else 4
+		local cam = field(vp, "CurrentCamera")
+		if not cam then
+			for _, ch in rawget(vp, "__children") or {} do
+				if rawget(ch, "__className") == "Camera" then
+					cam = ch
+					break
+				end
+			end
+		end
+		local camData
+		local camUnavailable = cam == nil
+		if cam then
+			camData = cameraFrom(cam.CFrame, field(cam, "FieldOfView"))
+		else
+			local center = Vector3.new(pivot[1], pivot[2], pivot[3])
+			local dist = math.max(2, span * 1.45)
+			camData = cameraFrom(CFrame.lookAt(center + Vector3.new(0, span * 0.25, dist), center), 50)
+		end
+		local ov = GeomAudit.overlayFromReport(vpRep)
+		ov.componentClipParts = Json.array(ov.componentClipParts)
+		ov.turntableClipParts = Json.array(ov.turntableClipParts)
+		table.insert(scenes, {
+			name = tostring(field(vp, "Name") or "ViewportFrame"),
+			path = fullPath(vp),
+			camera = camData,
+			cameraUnavailable = camUnavailable,
+			pivot = pivot,
+			stagePartIds = stageIds,
+			parts = parts,
+			ambient = color3(field(vp, "Ambient"), { 0.78, 0.78, 0.78 }),
+			lightColor = color3(field(vp, "LightColor"), { 0.55, 0.55, 0.55 }),
+			lightDirection = arr3(field(vp, "LightDirection") or Vector3.new(-1, -1, -1)),
+			bgColor = color3(field(vp, "BackgroundColor3"), { 0.09, 0.1, 0.13 }),
+			bgTransparency = num(field(vp, "BackgroundTransparency"), 0),
+			imageColor = color3(field(vp, "ImageColor3")),
+			imageTransparency = num(field(vp, "ImageTransparency"), 0),
+			geomOverlay = ov,
+			errors = vpRep.errors,
+			warnings = vpRep.warnings,
+			unsupported = vpRep.unsupported or 0,
+			skippedParked = vpRep.skippedParked or 0,
+		})
+	end
+	table.sort(scenes, function(a, b)
+		if a.errors ~= b.errors then return a.errors > b.errors end
+		if a.warnings ~= b.warnings then return a.warnings > b.warnings end
+		return a.path < b.path
+	end)
+	return scenes
 end
 
 return Snapshot

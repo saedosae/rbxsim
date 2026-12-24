@@ -1309,6 +1309,8 @@ end
 		t.ok(version.stdout:match("%d+%.%d+%.%d+") ~= nil, "version triple printed")
 		local gateHelp = run({ "gate", "--help" }, 0)
 		t.contains(gateHelp.stdout, "rbxsim gate -")
+		t.contains(gateHelp.stdout, "--audit-geometry")
+		t.contains(gateHelp.stdout, "--strict-geometry")
 		for _, flag in { "--baseline", "--strict-waits", "--strict-perf", "--fuzz-remotes", "--diff-overlay", "--probe-module", "--isolate" } do
 			t.contains(gateHelp.stdout, flag)
 		end
@@ -1916,6 +1918,89 @@ require(shared.Stuck)]],
 			t.contains(invoke("--version"), "rbxsim 0.9.0 (abc1234-dirty)")
 			writeFiles(root, { ["BUILD.json"] = '{"sha":"abc1234","dirty":false}' })
 			t.eq(serde.decode("json", invoke("gate", "missing", "--json")).meta.dirty, false)
+		end)
+	end)
+
+	t.slow("gate --audit-geometry/--strict-geometry and capture --viewport-sheet/--highlight-geom", function()
+		withProject({
+			["src/server/Main.server.luau"] = [[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "SameA", true, Vector3.new(6, 2, 6), CFrame.new(0, 1, 0), Color3.fromRGB(200, 60, 60)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "SameB", true, Vector3.new(3, 2, 3), CFrame.new(0, 1, 0), Color3.fromRGB(200, 60, 60)
+b.Parent = workspace
+]],
+		}, function(root)
+			local warnOnly = runJson({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }, 0, root)
+			t.eq(warnOnly.ok, true, "--strict-geometry must pass on warnings only")
+			t.ok(warnOnly.geomAudit.warnings >= 1 and warnOnly.geomAudit.errors == 0)
+
+			writeFiles(root, {
+				["src/server/Main.server.luau"] = [[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "WallA", true, Vector3.new(6, 6, 1), CFrame.new(0, 3, -10), Color3.fromRGB(220, 40, 40)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "WallB", true, Vector3.new(4, 4, 1), CFrame.new(0, 3, -10.005), Color3.fromRGB(40, 40, 220)
+b.Parent = workspace
+]],
+				["src/client/Main.client.luau"] = [[
+local gui = Instance.new("ScreenGui")
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+local vp = Instance.new("ViewportFrame")
+vp.Name = "EggCard"
+vp.Size = UDim2.fromOffset(240, 240)
+local cam = Instance.new("Camera")
+cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 10), Vector3.new(0, 2, 0))
+cam.Parent = vp
+vp.CurrentCamera = cam
+vp.Parent = gui
+local p1 = Instance.new("Part")
+p1.Name, p1.Anchored, p1.Size, p1.CFrame, p1.Color = "Egg", true, Vector3.new(4, 3, 2), CFrame.new(0, 2, 0), Color3.fromRGB(255, 220, 40)
+p1.Parent = vp
+local p2 = Instance.new("Part")
+p2.Name, p2.Anchored, p2.Size, p2.CFrame, p2.Color = "Trim", true, Vector3.new(2, 3, 2), CFrame.new(0, 2, 0.004), Color3.fromRGB(40, 120, 255)
+p2.Parent = vp
+local stage = Instance.new("Part")
+stage.Name, stage.Anchored, stage.Size, stage.CFrame = "StagePedestal", true, Vector3.new(6, 0.4, 6), CFrame.new(0, 0.2, 0)
+stage.Parent = vp
+]],
+			})
+
+			local reportOnly = runJson({ "gate", ".", "--seconds", "0.1", "--audit-geometry", "--json" }, 0, root)
+			t.eq(reportOnly.ok, true)
+			t.ok(reportOnly.geomAudit.errors >= 2)
+			t.eq(reportOnly.geomAudit.viewportsPopulated, 1)
+
+			local strictFail = runJson({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }, 1, root)
+			t.eq(strictFail.ok, false)
+			t.contains(table.concat(strictFail.failReasons, ","), "strictGeometry:")
+
+			local vpCap = runJson({
+				"capture", ".", "--seconds", "0.1", "--viewport-sheet", "vp.png",
+				"--resolution", "160x160", "--highlight-geom", "--json",
+			}, 0, root)
+			t.eq(vpCap.viewports, 1)
+			t.eq(vpCap.frames, 4)
+			t.ok(fs.isFile(root .. "/vp.png"))
+
+			local worldCap = runJson({
+				"capture", ".", "--seconds", "0.1", "--view", "server",
+				"--act", "camera:0,3,0:0,3,-10", "--png", "zf.png",
+				"--resolution", "320x240", "--highlight-geom", "--no-telemetry", "--json",
+			}, 0, root)
+			t.eq(worldCap.ok, true)
+			local verifyPy = process.exec(findPython(), { "-c", [[
+import numpy as np
+from PIL import Image
+vp = Image.open("vp.png").convert("RGB")
+assert vp.size == (640, 160), vp.size
+arr = np.array(Image.open("zf.png").convert("RGB"))
+mag = (arr[:, :, 0] == 255) & (arr[:, :, 1] == 0) & (arr[:, :, 2] == 220)
+assert mag.sum() > 30, f"expected magenta z-fight overlay, got {mag.sum()}"
+]] }, { cwd = root })
+			t.ok(verifyPy.ok, verifyPy.stderr)
 		end)
 	end)
 

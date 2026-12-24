@@ -751,6 +751,9 @@ function World:auditMap(opts) return SceneAudits.auditMap(self.server.workspace,
 function World:auditVfx(opts)
 	return SceneAudits.auditVfx(self,opts)
 end
+function World:auditGeometry(opts)
+	return SceneAudits.auditGeometry(self,opts)
+end
 
 function World:removePlayer(key)
 	local client=assert(self:getClient(key),"Player not found")
@@ -2117,33 +2120,38 @@ function World:auditUI(index,opts)
 				table.insert(issues,{severity="warning",kind="safe_margin_bottom",path=row.path,rect=row.rect,message="Control extends into bottom safe margin"})
 			end
 		end
-		return issues
+		local geom = nil
+		if opts.auditGeometry then
+			local gOpts = if type(opts.auditGeometry) == "table" then table.clone(opts.auditGeometry) else {}
+			gOpts.client = index or 1
+			gOpts.viewportsOnly = true
+			geom = self:auditGeometry(gOpts)
+		end
+		return issues, geom
 	end
 	local prevViewport=c.viewport
 	if not opts.viewport or opts.responsive==false or (vp-prevViewport).Magnitude<=1e-3 then return audit() end
-	local ok,issues=pcall(function()
+	local ok,issues,geom=pcall(function()
 		c:setViewport(vp)
 		return audit()
 	end)
 	local restored,restoreError=pcall(c.setViewport,c,prevViewport)
 	if not ok then error(issues,0) end
 	if not restored then error(restoreError,0) end
-	return issues
+	return issues,geom
 end
--- Audit one client as a device preset (or its current device when preset is nil) with the
--- touch/console rules on, then restore the client's previous device state.
 function World:auditDevice(index,preset,opts)
 	if type(index)=="string" then index,preset,opts=1,index,preset end
 	opts=opts or {}
 	local c=assert(self:getClient(index),"No client")
 	local saved=c:getDeviceState()
-	local ok,issues=pcall(function()
+	local ok,issues,geom=pcall(function()
 		if preset then
 			c:setDevicePreset(preset)
 			if opts.stepFrame~=false then self:stepFrames(opts.settleFrames or 1,60) end
 		end
 		self.scheduler:flushDeferred()
-		return self:auditUI(index,{deviceRules=true,safeMarginBottom=opts.safeMarginBottom})
+		return self:auditUI(index,{deviceRules=true,safeMarginBottom=opts.safeMarginBottom,auditGeometry=opts.auditGeometry})
 	end)
 	local state=c:getDeviceState()
 	if preset then
@@ -2152,7 +2160,7 @@ function World:auditDevice(index,preset,opts)
 		if ok and not restored then error(restoreError,0) end
 	end
 	if not ok then error(issues,0) end
-	return issues,state
+	return issues,state,geom
 end
 function World:getHapticLog()
 	local out={}

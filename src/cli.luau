@@ -254,6 +254,10 @@ local BOOLEAN = {
 	["audit-map"] = true,
 	["strict-map"] = true,
 	["audit-vfx"] = true,
+	["audit-geometry"] = true,
+	["strict-geometry"] = true,
+	["highlight-geom"] = true,
+	["all-viewports"] = true,
 	["no-smoke"] = true,
 }
 local VALUE_OPTS = {
@@ -273,6 +277,8 @@ local VALUE_OPTS = {
 	["map-sheet"] = true,
 	["anim-sheet"] = true,
 	["vfx-sheet"] = true,
+	["viewport-sheet"] = true,
+	["geom-budget"] = true,
 	frames = true,
 	step = true,
 	["signal-behavior"] = true,
@@ -331,7 +337,7 @@ local NUMERIC = {
 	step = { 0, false, true }, cols = { 1, true }, latency = { 0 }, steps = { 0, true }, ["fuzz-steps"] = { 0, true },
 	seed = { -math.huge, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
 	["max-frame-instances"] = { 0, true }, ["max-frame-descendants"] = { 0 }, ["max-avg-step-ms"] = { 0 },
-	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 },
+	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 }, ["geom-budget"] = { 0, true },
 }
 
 local function checkNumber(name: string, value: string)
@@ -361,7 +367,8 @@ local COMMON = "players seconds fps overlay fail-assets fail-datastore latency n
 local COMMAND_OPTIONS = {
 	gate = optionSet(COMMON, "resolutions analyze analyze-scope analyze-max strict-analyze luau-lsp allow-missing-analyzer",
 		"mobile-touch scenario capture-dir no-telemetry view max-frame-descendants max-avg-step-ms max-frame-instances",
-		"audit-map strict-map audit-vfx no-smoke strict-ui strict-waits strict-perf strict act baseline write-baseline",
+		"audit-map strict-map audit-vfx audit-geometry strict-geometry highlight-geom geom-budget all-viewports no-smoke",
+		"strict-ui strict-waits strict-perf strict act baseline write-baseline",
 		"diff-overlay fuzz-remotes fuzz-steps steps allow-remote deny-remote remote-types probe-module isolate",
 		"console device-matrix _isolated-worker _diag-dir"),
 	inspect = optionSet(COMMON, "scenario act diff-act filter max-gui audit no-telemetry view"),
@@ -369,7 +376,7 @@ local COMMAND_OPTIONS = {
 	fuzz = optionSet(COMMON, "steps fuzz-steps exploit-remotes no-churn allow-remote deny-remote remote-types act no-telemetry view"),
 	boot = optionSet(COMMON, "audit-resolutions"),
 	capture = optionSet(COMMON, "view script overview png out sheet cols mp4 debug-ui no-telemetry no-hud act map-sheet",
-		"anim-sheet vfx-sheet frames step"),
+		"anim-sheet vfx-sheet viewport-sheet highlight-geom all-viewports frames step"),
 	eval = optionSet(COMMON, "dm code file"),
 	serve = optionSet(COMMON, "port watch no-watch view"),
 	proto = optionSet("template port force help version"),
@@ -453,7 +460,8 @@ Usage:
                            [--resolutions 1280x720,800x450,667x375] [--analyze] [--capture-dir DIR]
                            [--analyze-scope touched|all] [--analyze-max N] [--scenario file.luau] [--no-telemetry]
                            [--luau-lsp PATH] [--strict-analyze] [--mobile-touch] [--act STR]...
-                           [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+                           [--audit-map] [--strict-map] [--audit-vfx] [--audit-geometry] [--strict-geometry]
+                           [--geom-budget N] [--all-viewports] [--highlight-geom] [--signal-behavior immediate|deferred]
                            [--max-frame-instances N] [--no-smoke]
                            [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--strict-waits]
                            [--strict-perf] [--strict] [--baseline none|boot|FILE] [--write-baseline FILE]
@@ -466,8 +474,9 @@ Usage:
                            [--profile] [--allow-errors] [--json]
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
-                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png] [--frames N] [--step S]
-                           [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--no-hud] [--overview]
+                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png | --viewport-sheet out.png]
+                           [--frames N] [--step S] [--sheet sheet.png] [--cols N] [--mp4 out.mp4]
+                           [--debug-ui] [--highlight-geom] [--all-viewports] [--no-telemetry] [--no-hud] [--overview]
                            --map-sheet defaults to --view server. --no-hud hides screen GUI in client captures.
   rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]... [--diff-act]
@@ -513,7 +522,8 @@ Usage:
           [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N]
           [--strict-analyze] [--luau-lsp PATH] [--allow-missing-analyzer] [--mobile-touch] [--scenario FILE]
           [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N]
-          [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+          [--audit-map] [--strict-map] [--audit-vfx] [--audit-geometry] [--strict-geometry]
+          [--geom-budget N] [--all-viewports] [--highlight-geom] [--signal-behavior immediate|deferred]
           [--max-frame-instances N] [--no-smoke]
           [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--act STR]... [--latency MS]
           [--fail-datastore PAT]... [--baseline none|boot|FILE] [--write-baseline FILE]
@@ -529,7 +539,8 @@ thumbstick_overlap. --json reports them under deviceMatrix.
 Fails on: analyze errors (--analyze), a failed scenario/act, runtime errors, new UI issues (--strict-ui),
 new hanging waits (--strict-waits), perf budget breaches (--strict-perf), diff regressions (--diff-overlay),
 or fuzz crashes (--fuzz-remotes). --strict includes UI and waits. Only --strict-map fails on map issues.
---audit-vfx fails on errors. The 255 Highlight hard cap applies even without --strict-perf.
+--audit-vfx fails on errors. --strict-geometry fails on geometry errors (severity == "error" only).
+The 255 Highlight hard cap applies even without --strict-perf.
 Always fails on: a syntax error in any mapped script (also one nobody requires), an --overlay that maps no file
 into the project, no script running at all, and --timeout S (default 600; add --isolate to get the script's name).
 ]],
@@ -924,6 +935,7 @@ local function render(snapshotPath: string, opts: any): any
 	end
 	add("--png", opts.png)
 	add("--sheet", opts.sheet)
+	add("--viewport-sheet", opts.viewportSheet)
 	add("--cols", opts.cols)
 	add("--max-frames", opts.maxFrames)
 	add("--mp4", opts.mp4)
@@ -934,6 +946,9 @@ local function render(snapshotPath: string, opts: any): any
 	if opts.debugUi then
 		table.insert(args, "--debug-ui")
 	end
+	if opts.highlightGeom then
+		table.insert(args, "--highlight-geom")
+	end
 	if opts.noTelemetry then
 		table.insert(args, "--no-telemetry")
 	end
@@ -941,11 +956,15 @@ local function render(snapshotPath: string, opts: any): any
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
 
-local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?): string
-	-- Agents share a project's _preview/ folder, so two runs may capture to the same PNG at once.
+local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?, extraOpts: any?): string
 	local unique = if keep then "" else string.format(".%08x", math.random(0, 0x7ffffffe))
 	local jsonPath = string.gsub(outPng, "%.png$", "") .. unique .. ".snapshot.json"
-	fs.writeFile(jsonPath, serde.encode("json", require("./visual/Snapshot").capture(sim, view)))
+	local Snapshot = require("./visual/Snapshot")
+	local frame = Snapshot.capture(sim, view)
+	if extraOpts and extraOpts.highlightGeom then
+		Snapshot.attachGeomOverlay(frame, sim, view, extraOpts.geomReport)
+	end
+	fs.writeFile(jsonPath, serde.encode("json", frame))
 	return jsonPath
 end
 
@@ -954,19 +973,18 @@ local function ensureParent(path: string?)
 	if parent and not fs.isDir(parent) then fs.writeDir(parent) end
 end
 
--- Renders a snapshot file to a PNG and removes the snapshot. With opts.snapshot unset, captures `view` from the
--- sim's current state first.
 local function captureOne(sim: any, outPng: string, opts: any): any
 	opts = opts or {}
 	local jsonPath = opts.snapshot
 	local ok, r = pcall(function()
 		ensureParent(outPng)
-		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
+		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot, opts)
 		return render(jsonPath, {
 			png = outPng,
 			width = opts.width,
 			height = opts.height,
 			debugUi = opts.debugUi,
+			highlightGeom = opts.highlightGeom,
 			noTelemetry = opts.noTelemetry,
 		})
 	end)
@@ -1169,6 +1187,9 @@ function commands.capture(parsed): number
 	end
 
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
+	if parsed.opts["viewport-sheet"] and seconds > 0 then
+		stepFor(sim, seconds, fps)
+	end
 	if parsed.opts.script then
 		local okScript, errScript = runScenario(parsed.opts.script, scenarioContext(SimWorld, projectPath, parsed, sim))
 		if not okScript then
@@ -1188,19 +1209,75 @@ function commands.capture(parsed): number
 		local eye, target = Snapshot.computeOverviewCamera(sim, view)
 		sim:setCamera(eye, target)
 	end
+	local highlightGeom = parsed.opts["highlight-geom"] == true
 	local function snap(label)
 		local frame = Snapshot.capture(sim, view)
+		if highlightGeom then
+			Snapshot.attachGeomOverlay(frame, sim, view)
+		end
 		if type(label) == "string" and label ~= "" then frame.label = label end
 		if parsed.opts["no-hud"] then frame.gui = {} end
 		table.insert(lines, serde.encode("json", frame))
 	end
 	local mapSheet, animSheet, vfxSheet = parsed.opts["map-sheet"], parsed.opts["anim-sheet"], parsed.opts["vfx-sheet"]
+	local viewportSheet = parsed.opts["viewport-sheet"]
 	local sheet = mapSheet or animSheet or vfxSheet or parsed.opts.sheet
 	local sheetCount = 0
-	for _, key in { "map-sheet", "anim-sheet", "vfx-sheet", "sheet" } do
+	for _, key in { "map-sheet", "anim-sheet", "vfx-sheet", "viewport-sheet", "sheet" } do
 		if parsed.opts[key] then sheetCount += 1 end
 	end
 	assert(sheetCount <= 1, "Choose one contact sheet per capture")
+	if viewportSheet then
+		local scenes = Snapshot.captureViewportScenes(sim, {
+			allViewports = parsed.opts["all-viewports"] == true,
+		})
+		if #scenes == 0 then
+			local msg = "no populated ViewportFrames found (pass --act to open preview UI or --all-viewports)"
+			local summary = summarize(sim, parsed)
+			if parsed.opts.json then
+				emitJson({ ok = false, viewports = 0, frames = 0, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
+			else
+				print("rbxsim capture: " .. msg)
+			end
+			return 1
+		end
+		for _, scene in scenes do
+			table.insert(lines, serde.encode("json", scene))
+		end
+		fs.writeFile(framesPath, table.concat(lines, "\n") .. "\n")
+		ensureParent(viewportSheet)
+		local r = render(framesPath, {
+			viewportSheet = viewportSheet,
+			maxFrames = parsed.opts.frames,
+			width = width,
+			height = height,
+			highlightGeom = highlightGeom,
+		})
+		pcall(fs.removeFile, framesPath)
+		local summary = summarize(sim, parsed)
+		if parsed.opts.json then
+			emitJson({
+				ok = r.ok,
+				viewports = #scenes,
+				frames = #scenes * 4,
+				view = view or Snapshot.defaultView(sim),
+				viewportSheet = viewportSheet,
+				highlightGeom = highlightGeom,
+				errors = summary.errors,
+				simGaps = summary.simGaps,
+				error = if r.ok then nil else r.stderr,
+			})
+			return if r.ok then 0 else 1
+		end
+		printGaps(summary.simGaps)
+		if not r.ok then
+			print("render failed (exit " .. tostring(r.code) .. "):\n" .. r.stdout .. r.stderr)
+			return 1
+		end
+		print("[rbxsim] wrote " .. viewportSheet)
+		print(string.format("[rbxsim] %d viewport(s) (%d turntable tiles), %d error(s)", #scenes, #scenes * 4, #summary.errors))
+		return 0
+	end
 	if mapSheet then
 		local vm = Snapshot.resolveVM(sim, view)
 		local cameras = Snapshot.computeMapCameras(vm.workspace)
@@ -1239,6 +1316,7 @@ function commands.capture(parsed): number
 		width = width,
 		height = height,
 		debugUi = parsed.opts["debug-ui"] == true,
+		highlightGeom = highlightGeom,
 		noTelemetry = parsed.opts["no-telemetry"] == true,
 	})
 	pcall(fs.removeFile, framesPath)
@@ -1899,16 +1977,18 @@ local function devicePlan(parsed): { any }
 	return {}
 end
 
--- Audits client 1 as each planned device (touch/console rules on); returns audits + matrix rows.
-local function runDeviceAudits(sim: any, plan: { any }): ({ any }, { any })
-	local audits, matrix = Json.array(), Json.array()
+local function runDeviceAudits(sim: any, plan: { any }, geomOpts: any?): ({ any }, { any }, { any })
+	local audits, matrix, responsiveGeom = Json.array(), Json.array(), Json.array()
 	if #plan == 0 or #(sim.clients or {}) == 0 then
-		return audits, matrix
+		return audits, matrix, responsiveGeom
 	end
 	for _, device in plan do
-		local issues, state = sim:auditDevice(1, device.preset)
+		local issues, state, geom = sim:auditDevice(1, device.preset, if geomOpts then { auditGeometry = geomOpts } else nil)
 		Fingerprint.tagAuditIssues(device.label, issues)
 		table.insert(audits, { resolution = device.label, device = device.preset, issues = Json.array(issues) })
+		if geom and geom.viewportsPopulated > 0 then
+			table.insert(responsiveGeom, { resolution = device.label, device = device.preset, report = geom })
+		end
 		local counts, kinds = {}, Json.array()
 		for _, issue in issues do
 			counts[issue.kind] = (counts[issue.kind] or 0) + 1
@@ -1930,37 +2010,43 @@ local function runDeviceAudits(sim: any, plan: { any }): ({ any }, { any })
 			issues = Json.array(issues),
 		})
 	end
-	return audits, matrix
+	return audits, matrix, responsiveGeom
 end
 
-local function runAudits(sim, resolutions, mobileTouch, plan)
-	local audits = Json.array()
+local function runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
+	local audits, responsiveGeom = Json.array(), Json.array()
 	local total = 0
 	local client = sim.clients[1]
 	if client then
 		for _, r in resolutions do
 			local saved = if mobileTouch and r.w < 900 then client:getDeviceState() else nil
-			local ok, issues = pcall(function()
+			local ok, issues, geom = pcall(function()
 				if saved then
 					client:setInputMode("touch")
 					sim.scheduler:flushDeferred()
 				end
-				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h) })
+				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h), auditGeometry = geomOpts })
 			end)
 			if saved then client:restoreDeviceState(saved) end
 			sim.scheduler:flushDeferred()
 			if not ok then error(issues, 0) end
 			Fingerprint.tagAuditIssues(r.label, issues)
 			table.insert(audits, { resolution = r.label, issues = Json.array(issues) })
+			if geom and geom.viewportsPopulated > 0 then
+				table.insert(responsiveGeom, { resolution = r.label, report = geom })
+			end
 			total += #issues
 		end
 	end
-	local deviceAudits, matrix = runDeviceAudits(sim, plan)
+	local deviceAudits, matrix, deviceGeom = runDeviceAudits(sim, plan, geomOpts)
 	for _, audit in deviceAudits do
 		total += #audit.issues
 		table.insert(audits, audit)
 	end
-	return audits, matrix, total
+	for _, entry in deviceGeom do
+		table.insert(responsiveGeom, entry)
+	end
+	return audits, matrix, total, responsiveGeom
 end
 
 local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
@@ -2254,11 +2340,71 @@ function commands.gate(parsed): number
 	local actResult = applyActions(sim, parsed, fps, { noTelemetry = noTelemetry })
 
 	local measured = sim:endMeasuredWindow()
-	local mapAudit = if parsed.opts["audit-map"] or parsed.opts["strict-map"] then sim:auditMap() else nil
+	local wantGeom = parsed.opts["audit-geometry"] == true or parsed.opts["strict-geometry"] == true
+	local geomOpts = if wantGeom then {
+		maxParts = if parsed.opts["geom-budget"] then tonumber(parsed.opts["geom-budget"]) else nil,
+		allViewports = parsed.opts["all-viewports"] == true,
+	} else nil
+	local geomAudit = if wantGeom then sim:auditGeometry(geomOpts) else nil
+	local serverGeomReport = if geomAudit then geomAudit._serverReport else nil
+	if geomAudit then geomAudit._serverReport = nil end
+	local mapAudit = if parsed.opts["audit-map"] or parsed.opts["strict-map"]
+		then sim:auditMap(if serverGeomReport then { geomReport = serverGeomReport } else nil) else nil
 	local vfxAudit = if parsed.opts["audit-vfx"] then sim:auditVfx({ maxFrameInstances = maxInstances }) else nil
 	if mapAudit then Json.array(mapAudit.issues) end
 	if vfxAudit then Json.array(vfxAudit.issues) end
-	local audits, deviceMatrix, totalUiIssues = runAudits(sim, resolutions, mobileTouch, plan)
+	local audits, deviceMatrix, totalUiIssues, responsiveGeom = runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
+	if geomAudit then
+		local seenKey = {}
+		local function findingKey(f)
+			return string.format("%s|%s|%s|%s|%s",
+				tostring(f.target or ""), tostring(f.kind or ""),
+				tostring(f.nameA or ""), tostring(f.nameB or ""), tostring(f.detail or ""))
+		end
+		for _, f in geomAudit.issues do
+			seenKey[findingKey(f)] = true
+		end
+		local respRows = Json.array()
+		for _, entry in responsiveGeom do
+			local rep = entry.report
+			local newErrors, newWarnings = 0, 0
+			for _, f in rep.issues do
+				local k = findingKey(f)
+				if not seenKey[k] then
+					seenKey[k] = true
+					local row = table.clone(f)
+					row.resolution = entry.resolution
+					table.insert(geomAudit.issues, row)
+					geomAudit.counts[f.kind] = (geomAudit.counts[f.kind] or 0) + 1
+					if f.severity == "error" then
+						geomAudit.errors += 1
+						newErrors += 1
+						geomAudit.ok = false
+					else
+						geomAudit.warnings += 1
+						newWarnings += 1
+					end
+					geomAudit.total += 1
+				end
+			end
+			table.insert(respRows, {
+				resolution = entry.resolution,
+				device = entry.device,
+				viewportsPopulated = rep.viewportsPopulated,
+				errors = rep.errors,
+				warnings = rep.warnings,
+				newErrors = newErrors,
+				newWarnings = newWarnings,
+				cameraUnavailable = rep.cameraUnavailable,
+			})
+		end
+		geomAudit.responsiveViewports = respRows
+		Json.array(geomAudit.issues)
+		Json.array(geomAudit.targets)
+		for _, t in geomAudit.targets do
+			Json.array(t.findings)
+		end
+	end
 
 	local summary = summarize(sim, parsed)
 	local syntaxErrors = findSyntaxErrors(sim)
@@ -2416,10 +2562,15 @@ function commands.gate(parsed): number
 		-- Snapshots are taken in order while the client changes device; rendering them is independent work
 		-- (20s a frame on a big map), so it runs afterwards in parallel.
 		local jobs = {}
+		local highlightGeom = parsed.opts["highlight-geom"] == true
 		local function capture(name, preset, row)
 			local entry = { name = name, path = outDir .. "/" .. name, ok = false, device = preset, stderr = "not rendered" }
 			table.insert(captures, entry)
-			table.insert(jobs, { entry = entry, row = row, snapshot = writeSnapshot(sim, entry.path, "client:1") })
+			table.insert(jobs, {
+				entry = entry,
+				row = row,
+				snapshot = writeSnapshot(sim, entry.path, "client:1", false, { highlightGeom = highlightGeom, geomReport = geomAudit }),
+			})
 			return entry
 		end
 		-- Only client 1 changes. The server and all other clients keep their viewports.
@@ -2464,7 +2615,7 @@ function commands.gate(parsed): number
 				while jobs[nextJob] do
 					local job = jobs[nextJob]
 					nextJob += 1
-					local r = captureOne(nil, job.entry.path, { snapshot = job.snapshot, noTelemetry = noTelemetry })
+					local r = captureOne(nil, job.entry.path, { snapshot = job.snapshot, noTelemetry = noTelemetry, highlightGeom = highlightGeom })
 					job.entry.ok, job.entry.code, job.entry.stderr = r.ok, r.code, if r.ok then nil else r.stderr
 					if r.ok and job.row then job.row.capture = job.entry.path end
 				end
@@ -2505,6 +2656,15 @@ function commands.gate(parsed): number
 	if mapAudit and parsed.opts["strict-map"] and #mapAudit.issues > 0 then
 		table.insert(failReasons, "strictMap:" .. #mapAudit.issues)
 	end
+	if geomAudit and parsed.opts["strict-geometry"] then
+		local geomErrors = 0
+		for _, finding in geomAudit.issues do
+			if finding.severity == "error" then geomErrors += 1 end
+		end
+		if geomErrors > 0 then
+			table.insert(failReasons, "strictGeometry:" .. geomErrors)
+		end
+	end
 	for _, finding in perfFlagsStructured do
 		if finding.severity ~= "error" then continue end
 		if finding.metric == "peakHighlightsPerView" then
@@ -2538,7 +2698,7 @@ function commands.gate(parsed): number
 	if #syntaxErrors > 0 then
 		table.insert(failReasons, string.format("syntax:%d", #syntaxErrors))
 	end
-	if countStartedScripts(sim) == 0 and not (mapAudit or runAnalyze or probeResult or scenarioResult or actResult) then
+	if countStartedScripts(sim) == 0 and not (mapAudit or geomAudit or runAnalyze or probeResult or scenarioResult or actResult) then
 		table.insert(failReasons, "nothingTested: no Script or LocalScript ran")
 	end
 	if strictUi and not skipStrictUiWait and #uiPartition.new > 0 then
@@ -2582,6 +2742,7 @@ function commands.gate(parsed): number
 			simGaps = gaps,
 			mapAudit = mapAudit,
 			vfxAudit = vfxAudit,
+			geomAudit = geomAudit,
 			act = actResult,
 			errors = summary.errors,
 			syntaxErrors = syntaxErrors,
@@ -2628,6 +2789,31 @@ function commands.gate(parsed): number
 			local m = vfxAudit.metrics
 			print(string.format("    instances=%d BulkMoveTo=%d (%d parts) highlights=%d enabled=%d particles=%d",
 				m.instancesCreated, m.bulkMoveCalls, m.bulkMoveParts, m.residentHighlights, m.enabledHighlights, m.activeParticles))
+		end
+		if geomAudit then
+			print("  geom: " .. geomAudit.summary)
+			local c = geomAudit.counts or {}
+			print(string.format("    z_coplanar=%d z_trans=%d dup=%d buried=%d clip=%d turntable=%d viewport=%d hidden=%d",
+				c.z_fight_coplanar or 0, c.z_fight_transparent or 0, c.duplicate_part or 0,
+				c.buried_dead or 0, c.component_clip or 0, c.turntable_clip or 0,
+				c.viewport_precision or 0, geomAudit.hiddenFlicker or 0))
+			local ordered = {}
+			for _, f in geomAudit.issues do
+				if f.severity == "error" then table.insert(ordered, f) end
+			end
+			for _, f in geomAudit.issues do
+				if f.severity ~= "error" then table.insert(ordered, f) end
+			end
+			local shown = 0
+			for _, f in ordered do
+				shown += 1
+				if shown > 20 then
+					print(string.format("    ... (+%d more geom issues; use --json for full list)", #ordered - 20))
+					break
+				end
+				local resTag = if f.resolution then " @" .. f.resolution else ""
+				print(string.format("    %s [%s]%s %s: %s", f.severity, f.kind, resTag, tostring(f.target or f.path), f.detail))
+			end
 		end
 		if probeResult then
 			print(string.format("  probe: %s (%s, %.1fms)",

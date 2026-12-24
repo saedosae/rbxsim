@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import Renderer, make_sheet  # noqa: E402
+from render import Renderer, ViewportRenderer, flicker_diff_images, make_sheet, make_viewport_sheet  # noqa: E402
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -521,6 +521,112 @@ def test_viewport_frame_draws_its_parts_inside_the_frame():
     glass = dict(scene, parts=[part((0, 2, -6), (3, 3, 1), (1, 0, 0), 0.5)])
     _, through = shot(gui=[dict(frame, viewport3d=glass)])
     assert 90 < through[200, 200][0] < 170 and 90 < through[200, 200][2] < 170, "glass blends with the frame"
+
+
+def test_highlight_geom_zfight_and_occlusion_clearing():
+    a = dict(part((0, 2, -10), (4, 4, 1), (0.8, 0.2, 0.2)), id="a")
+    b = dict(part((0.5, 2, -10.008), (4, 4, 1), (0.2, 0.2, 0.8)), id="b")
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "lighting": {"clockTime": 14.0}, "parts": [a, b]}
+    clean_r = Renderer(snap, no_telemetry=True, highlight_geom=False)
+    clean_arr = np.array(clean_r.render().convert("RGB"))
+    assert clean_r.zfight_mask is None
+
+    for order in ([a, b], [b, a]):
+        s = dict(snap, parts=order)
+        r = Renderer(s, no_telemetry=True, highlight_geom=True)
+        arr = np.array(r.render().convert("RGB"))
+        assert r.zfight_mask is not None and r.zfight_mask.sum() > 200, "coplanar pair must flag zfight_mask"
+        magenta = ((arr[:, :, 0] == 255) & (arr[:, :, 1] == 0) & (arr[:, :, 2] == 220))
+        assert magenta.sum() > 50, "magenta checkerboard must composite onto fighting pixels"
+        assert not np.array_equal(arr, clean_arr)
+
+    blocker = dict(part((0, 2, -5), (10, 10, 0.5), (0.2, 0.8, 0.2)), id="wall")
+    for order in ([a, b, blocker], [blocker, a, b]):
+        s = dict(snap, parts=order)
+        r = Renderer(s, no_telemetry=True, highlight_geom=True)
+        r.render()
+        assert int(r.zfight_mask.sum()) == 0, f"closer wall must clear occluded zfight_mask (got {r.zfight_mask.sum()})"
+
+    ball_blocker = dict(part((0, 2, -5), (8, 8, 8), (0.2, 0.8, 0.2)), id="ball", shape="Ball")
+    r_ball = Renderer(dict(snap, parts=[a, b, ball_blocker]), no_telemetry=True, highlight_geom=True)
+    r_ball.render()
+    row, col = px(r_ball, (0, 2, -1))
+    assert not r_ball.zfight_mask[row, col], "closer opaque ball must clear occluded zfight_mask behind it"
+
+    perp_a = dict(part((0, 0, -10), (10, 0.5, 10), (0.5, 0.5, 0.5)), id="pa")
+    perp_b = dict(part((0, 2, -10), (0.5, 6, 8), (0.2, 0.6, 0.8)), id="pb")
+    r_perp = Renderer(dict(snap, parts=[perp_a, perp_b]), no_telemetry=True, highlight_geom=True)
+    r_perp.render()
+    assert int(r_perp.zfight_mask.sum()) == 0, "perpendicular intersecting parts must not trigger zfight_mask"
+
+
+def test_highlight_geom_clip_outlines_and_viewport_renderer():
+    clip_a = dict(part((-1.2, 2, -12), (3, 3, 1), (0.3, 0.3, 0.3)), id="ca")
+    clip_b = dict(part((1.2, 2, -12), (3, 3, 1), (0.3, 0.3, 0.3)), id="cb")
+    overlay = {"gap": 0.025, "componentClipParts": ["ca"], "turntableClipParts": ["cb"]}
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "lighting": {"clockTime": 14.0},
+            "parts": [clip_a, clip_b], "geomOverlay": overlay}
+    r = Renderer(snap, no_telemetry=True, highlight_geom=True)
+    arr = np.array(r.render().convert("RGB"))
+    red_outline = (arr[:, :, 0] > 230) & (arr[:, :, 1] < 50) & (arr[:, :, 2] < 60)
+    cyan_outline = (arr[:, :, 0] < 30) & (arr[:, :, 1] > 220) & (arr[:, :, 2] > 230)
+    assert red_outline.sum() > 50, "component_clip red outline missing"
+    assert cyan_outline.sum() > 50, "turntable_clip cyan outline missing"
+
+    vp_a = dict(part((0, 2, -8), (3, 3, 1), (0.9, 0.1, 0.1)), id="va")
+    vp_b = dict(part((0.4, 2, -8.005), (3, 3, 1), (0.1, 0.1, 0.9)), id="vb")
+    vp_stage = dict(part((0, -0.2, -8), (5, 0.4, 5), (0.2, 0.2, 0.2)), id="vs")
+    scene = {
+        "name": "EggCard",
+        "path": "PlayerGui.Shop.EggCard",
+        "camera": BASE_CAMERA,
+        "pivot": [0, 2, -8],
+        "stagePartIds": ["vs"],
+        "parts": [vp_a, vp_b, vp_stage],
+        "geomOverlay": {"gap": 0.025, "componentClipParts": ["va"], "turntableClipParts": ["vs"]},
+        "errors": 2,
+        "warnings": 0,
+    }
+    vr = ViewportRenderer(scene, 200, 200, highlight_geom=True)
+    vp_img = np.array(vr.image())
+    assert vr.zfight_mask is not None and vr.zfight_mask.sum() > 50
+    mag_vp = (vp_img[:, :, 0] == 255) & (vp_img[:, :, 1] == 0) & (vp_img[:, :, 2] == 220) & (vp_img[:, :, 3] == 255)
+    assert mag_vp.sum() > 20, "ViewportRenderer must composite opaque magenta z-fight pixels"
+    cyan_vp = (vp_img[:, :, 0] < 30) & (vp_img[:, :, 1] > 220) & (vp_img[:, :, 2] > 230) & (vp_img[:, :, 3] == 255)
+    assert cyan_vp.sum() > 10, "ViewportRenderer must render opaque cyan turntable_clip outline"
+
+    buf = io.BytesIO()
+    make_viewport_sheet([scene], buf, width=160, height=160, highlight_geom=True)
+    sheet = Image.open(io.BytesIO(buf.getvalue()))
+    assert sheet.size == (640, 160), f"expected 4-angle sheet 640x160, got {sheet.size}"
+    tiles = [sheet.crop((i * 160, 0, (i + 1) * 160, 160)).tobytes() for i in range(4)]
+    assert len(set(tiles)) == 4, "4 turntable angles must produce 4 distinct tiles"
+
+
+def test_flicker_diff_tolerates_1px_shift_and_flags_gpu_zfight():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pa = os.path.join(tmp, "a.png")
+        pb_shift = os.path.join(tmp, "b_shift.png")
+        pb_flicker = os.path.join(tmp, "b_flicker.png")
+        p_out = os.path.join(tmp, "diff.png")
+        base = np.full((120, 160, 3), 40, dtype=np.uint8)
+        base[30:90, 40:120] = (200, 60, 60)
+        shifted = np.full((120, 160, 3), 40, dtype=np.uint8)
+        shifted[30:90, 41:121] = (200, 60, 60)
+        flick = base.copy()
+        flick[42:78, 55:105] = (40, 80, 230)
+        Image.fromarray(base).save(pa)
+        Image.fromarray(shifted).save(pb_shift)
+        Image.fromarray(flick).save(pb_flicker)
+
+        clean = flicker_diff_images(pa, pb_shift, threshold=16, min_pixels=24)
+        assert not clean["flickerDetected"] and clean["flickerPixels"] == 0, f"1px shift false-flagged: {clean}"
+        assert clean["rawChangedPixels"] > 50
+
+        dirty = flicker_diff_images(pa, pb_flicker, out_path=p_out, threshold=16, min_pixels=24)
+        assert dirty["flickerDetected"] and dirty["flickerPixels"] > 1000, f"GPU flicker missed: {dirty}"
+        assert os.path.isfile(p_out)
 
 
 if __name__ == "__main__":

@@ -242,6 +242,9 @@ local function runAction(sim, token, opts)
 	elseif command == "auditMap" or command == "auditVfx" then
 		assert(arg == "", command .. " takes no arguments")
 		return if command == "auditMap" then sim:auditMap() else sim:auditVfx()
+	elseif command == "auditGeometry" then
+		assert(arg == "" or arg == "viewports", "Expected auditGeometry or auditGeometry:viewports")
+		return sim:auditGeometry(if arg == "viewports" then { viewportsOnly = true } else nil)
 	elseif command == "auditAnim" then
 		local fields = string.split(arg, ":")
 		local path = trim(fields[1]):gsub("/", "."):gsub("^game%.", ""):gsub("^[Ww]orkspace%.", "")
