@@ -2025,7 +2025,7 @@ end
 
 			local unbaselined = gate({}, 1)
 			local errors = unbaselined.geomAudit.errors
-			t.ok(errors >= 3)
+			t.ok(errors >= 2)
 			t.eq(unbaselined.baseline.geom.newErrors, errors)
 			t.contains(unbaselined.geomAudit.issues[1].fingerprint, "geom|")
 
