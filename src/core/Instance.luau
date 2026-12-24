@@ -498,7 +498,7 @@ local function setParent(self, parent, silent, destroying)
 	if self.__props.Name == "Handle" then
 		if old and old.__className == "Tool" then updateTool(old) end
 		if parent and parent.__className == "Tool" then updateTool(parent, true) end
-	elseif parent and rightArm(parent) == self then
+	elseif parent and (self.__props.Name == "Right Arm" or self.__props.Name == "RightHand") then
 		for _, child in parent:GetChildren() do
 			if child.__className == "Tool" then updateTool(child, true) end
 		end
