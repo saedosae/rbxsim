@@ -1864,25 +1864,33 @@ get.Parent = game:GetService("ReplicatedStorage")]],
 	end)
 
 	t.test("a require whose loading thread was cancelled during a call is pending", function()
-		withProject({
-			["src/shared/Data.luau"] = "return game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer()",
-			["src/client/Main.client.luau"] = [[
+		for _, case in {
+			{ latency = 0.1, callback = "return 1" },
+			{ latency = 0.1, callback = "task.wait(5) return 1" },
+			{ latency = 0, callback = "task.wait(5) return 1" },
+			{ latency = 0.1, callback = "task.wait(5) return 1", keep = true },
+			{ latency = 0, callback = "task.wait(5) return 1", keep = true },
+		} do
+			withProject({
+				["src/shared/Data.luau"] = "return game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer()",
+				["src/client/Main.client.luau"] = string.gsub([[
 local data = game:GetService("ReplicatedStorage"):WaitForChild("Data")
 local thread = task.spawn(function() require(data) end)
 task.wait(0.15)
-task.cancel(thread)
-require(data)]],
-			["src/server/Main.server.luau"] = [[
+CANCEL
+require(data)]], "CANCEL", if case.keep then "" else "task.cancel(thread)"),
+				["src/server/Main.server.luau"] = string.gsub([[
 local get = Instance.new("RemoteFunction")
 get.Name = "Get"
-get.OnServerInvoke = function() return 1 end
-get.Parent = game:GetService("ReplicatedStorage")]],
-		}, function(root)
-			local sim = SimWorld.boot(root, { players = 1, latencySeconds = 0.1 })
-			sim:advance(1, 30)
-			t.eq(#AgentTools.pendingWaits(sim), 1)
-			sim:destroy()
-		end)
+get.OnServerInvoke = function() CALLBACK end
+get.Parent = game:GetService("ReplicatedStorage")]], "CALLBACK", case.callback),
+			}, function(root)
+				local sim = SimWorld.boot(root, { players = 1, latencySeconds = case.latency })
+				sim:advance(1, 30)
+				t.eq(#AgentTools.pendingWaits(sim), if case.keep then 0 else 1, `{case.latency} {case.callback}`)
+				sim:destroy()
+			end)
+		end
 	end)
 
 	t.test("fuzz refuses an --allow-remote pattern that matches nothing", function()

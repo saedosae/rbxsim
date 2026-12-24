@@ -669,7 +669,7 @@ function AgentTools.pendingWaits(sim)
 	for _, vm in vms do
 		for module, loading in vm.loading or {} do
 			local owner, parked = loading.owner, sim.replication.parked
-			while type(parked[owner]) == "thread" do owner = parked[owner] end
+			while type(parked[owner]) == "thread" and coroutine.status(owner) ~= "dead" do owner = parked[owner] end
 			if not accounted[owner] and (not parked[owner] or coroutine.status(owner) == "dead") then
 				table.insert(stuck, { vmId = vm.id, parent = module, name = "require()", kind = "require" })
 			end
