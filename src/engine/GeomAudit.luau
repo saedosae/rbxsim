@@ -2962,13 +2962,14 @@ function GeomAudit.auditWorld(sim, opts)
 	}
 	local targets = {}
 	local issues = {}
-	local wsIssueByKey = {}
+	local serverWsQueue = {}
 	local serverRawReport = nil
 
 	local function wsDedupKey(f)
 		local a, b = tostring(f.nameA or ""), tostring(f.nameB or "")
 		if a > b then a, b = b, a end
-		return tostring(f.kind or "") .. "|" .. tostring(f.severity or "") .. "|" .. a .. "|" .. b .. "|" .. tostring(f.detail or "")
+		local posKey = if f.at then string.format("%.2f,%.2f,%.2f", f.at[1], f.at[2], f.at[3]) else ""
+		return tostring(f.kind or "") .. "|" .. tostring(f.severity or "") .. "|" .. a .. "|" .. b .. "|" .. posKey .. "|" .. tostring(f.detail or "")
 	end
 
 	local function recordTarget(label, scopeKind, rep)
@@ -2998,10 +2999,13 @@ function GeomAudit.auditWorld(sim, opts)
 			end
 			return
 		end
+		local isClientWs = label == "Client.Workspace"
 		for _, f in plain.findings do
 			local dk = wsDedupKey(f)
-			local existing = wsIssueByKey[dk]
-			if existing then
+			local bucket = serverWsQueue[dk]
+			if isClientWs and bucket and bucket.used < #bucket.rows then
+				bucket.used += 1
+				local existing = bucket.rows[bucket.used]
 				if not existing.targets then
 					existing.targets = { existing.target }
 				end
@@ -3012,7 +3016,13 @@ function GeomAudit.auditWorld(sim, opts)
 				local row = table.clone(f)
 				row.target = label
 				row.path = f.nameA or label
-				wsIssueByKey[dk] = row
+				if not isClientWs then
+					if not bucket then
+						bucket = { rows = {}, used = 0 }
+						serverWsQueue[dk] = bucket
+					end
+					table.insert(bucket.rows, row)
+				end
 				table.insert(issues, row)
 				counts[f.kind] = (counts[f.kind] or 0) + 1
 				if f.severity == "error" then
