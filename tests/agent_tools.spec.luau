@@ -1863,6 +1863,28 @@ get.Parent = game:GetService("ReplicatedStorage")]],
 		end)
 	end)
 
+	t.test("a require whose loading thread was cancelled during a call is pending", function()
+		withProject({
+			["src/shared/Data.luau"] = "return game:GetService('ReplicatedStorage'):WaitForChild('Get'):InvokeServer()",
+			["src/client/Main.client.luau"] = [[
+local data = game:GetService("ReplicatedStorage"):WaitForChild("Data")
+local thread = task.spawn(function() require(data) end)
+task.wait(0.15)
+task.cancel(thread)
+require(data)]],
+			["src/server/Main.server.luau"] = [[
+local get = Instance.new("RemoteFunction")
+get.Name = "Get"
+get.OnServerInvoke = function() return 1 end
+get.Parent = game:GetService("ReplicatedStorage")]],
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 1, latencySeconds = 0.1 })
+			sim:advance(1, 30)
+			t.eq(#AgentTools.pendingWaits(sim), 1)
+			sim:destroy()
+		end)
+	end)
+
 	t.test("fuzz refuses an --allow-remote pattern that matches nothing", function()
 		withProject(SHOP, function(root)
 			local sim = SimWorld.boot(root, { players = 1 })

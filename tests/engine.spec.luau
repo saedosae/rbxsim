@@ -2967,6 +2967,66 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			end)
 		end
 	end)
+	t.test("Coverage: a call carries the objects it was given, whatever happens to them next", function()
+		for _, behavior in { "Immediate", "Deferred" } do
+			sandbox({ players = 1, latencySeconds = 0.1, signalBehavior = behavior }, function(sim)
+				sim:evalServer([[
+					local storage = game:GetService("ReplicatedStorage")
+					for _, name in { "Down", "Up" } do
+						local call = Instance.new("RemoteFunction")
+						call.Name, call.Parent = name, storage
+					end
+					for _, name in { "Old", "Item" } do
+						local folder = Instance.new("Folder")
+						folder.Name, folder.Parent = name, workspace
+					end
+					storage.Up.OnServerInvoke = function()
+						local old, new = workspace.Old, Instance.new("Folder")
+						new.Name = "New"
+						task.defer(function() old:Destroy() new.Parent = workspace end)
+						return old, new
+					end
+				]])
+				sim:advance(0.5, 30)
+				sim:getClient(1):eval([[
+					local storage = game:GetService("ReplicatedStorage")
+					storage.Down.OnClientInvoke = function(item) return typeof(item) end
+					task.spawn(function() local old, new = storage.Up:InvokeServer() shared.got = typeof(old) .. " " .. typeof(new) end)
+				]])
+				sim:evalServer("task.spawn(function() shared.got = game:GetService('ReplicatedStorage').Down:InvokeClient(game.Players:GetPlayers()[1], workspace.Item) end) workspace.Item:Destroy()")
+				sim:advance(0.6, 30)
+				t.eq(sim:getClient(1):eval("return shared.got"), "Instance nil", behavior)
+				t.eq(sim:evalServer("return shared.got"), "Instance", behavior)
+			end)
+		end
+	end)
+	local function collectUntil(done)
+		for _ = 1, 100 do
+			if done() then return end
+			for _ = 1, 100 do
+				local junk = table.create(20000, 0)
+				junk[1] = 1
+			end
+		end
+	end
+	t.test("Coverage: a player who leaves takes calls that never return along", function()
+		sandbox({ players = 0 }, function(sim)
+			sim:evalServer("local call = Instance.new('RemoteFunction') call.Name, call.Parent = 'Hang', game:GetService('ReplicatedStorage') call.OnServerInvoke = function() coroutine.yield() end")
+			for _ = 1, 12 do
+				sim:addPlayer()
+				sim:getClient(1):eval("task.spawn(function() game:GetService('ReplicatedStorage').Hang:InvokeServer() end)")
+				sim:advance(0.1, 30)
+				sim:removePlayer(1)
+			end
+			local function count()
+				local kept = 0
+				for _ in sim.replication.parked do kept += 1 end
+				return kept
+			end
+			collectUntil(function() return count() < 8 end)
+			t.ok(count() < 8, count() .. " of 12 calls are still held")
+		end)
+	end)
 	t.test("Coverage: a server callback that fails after the player left is reported once", function()
 		for _, leave in { true, false } do
 			sandbox({ players = 1 }, function(sim)
@@ -3090,10 +3150,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				sim:evalServer("for i = 1, 100 do local f = Instance.new('Folder', workspace) task.delay(0.05, function() f.Parent = nil end) end")
 				sim:advance(0.2, 30)
 			end
-			for _ = 1, 200 do
-				local junk = table.create(20000, 0)
-				junk[1] = 1
-			end
+			collectUntil(function() return count() < before + 1500 end)
 			t.ok(count() < before + 1500, `{count() - before} of 2000 dropped objects are still held`)
 		end)
 	end)

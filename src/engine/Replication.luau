@@ -14,7 +14,7 @@ local function transfer(value,map)
 end
 
 function Replication.new(world)
-	return setmetatable({world=world,open={},queue={},parked=setmetatable({},{__mode="k"}),head=1,traffic={},trafficTotal=0,
+	return setmetatable({world=world,open={},queue={},parked=setmetatable({},{__mode="kv"}),head=1,traffic={},trafficTotal=0,
 		latency=world.opts.latencySeconds or world.opts.latency or 0},Replication)
 end
 
@@ -424,17 +424,19 @@ end
 local function flushSoon(self)
 	if #self.world.server.ctx.dying==0 then self:flush() end
 end
-local function travel(self,client,calling)
-	local scheduler,caller=self.world.scheduler,coroutine.running()
+local function travel(self,client,calling,values)
+	local scheduler,caller,out=self.world.scheduler,coroutine.running(),nil
 	if calling then table.insert(client.calls,caller) end
 	table.insert(self.open,{kind="remote",client=client,deliver=function()
 		local index=table.find(client.calls,caller)
 		if index then table.remove(client.calls,index) end
+		out=transfer(values,client.serverToClient)
 		if client.ctx.signalBehavior=="Deferred" then scheduler:defer(caller) else scheduler:resumeThread(caller) end
 	end})
 	self.parked[caller]=true
 	coroutine.yield()
 	self.parked[caller]=nil
+	return out
 end
 
 local function settle(self,client)
@@ -485,11 +487,12 @@ local function route(self,client,remote,toServer,invoke,...)
 		-- Round trip: one latency there, one back. Only a scheduler thread can yield.
 		local canWait=scheduler:canYield()
 		local yieldable=self.latency>0 and canWait
+		local args,out
 		if yieldable then
-			if toServer then scheduler:wait(self.latency) else travel(self,client,true) end
+			if toServer then scheduler:wait(self.latency) else args=travel(self,client,true,original) end
 		elseif not toServer then settle(self,client) end
 		assert(not client.removed,"Player disconnected during the call")
-		local args=transfer(original,map)
+		args=args or transfer(original,map)
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		local results
 		if toServer then
@@ -499,10 +502,10 @@ local function route(self,client,remote,toServer,invoke,...)
 		end
 		results=transfer(results,identity)
 		if yieldable then
-			if toServer then travel(self,client) else scheduler:wait(self.latency) end
+			if toServer then out=travel(self,client,false,results) else scheduler:wait(self.latency) end
 		elseif toServer then settle(self,client) end
 		assert(not client.removed,"Player disconnected during the call")
-		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
+		out=out or transfer(results,if toServer then client.serverToClient else client.clientToServer)
 		return table.unpack(out,1,out.n)
 	end
 	local function deliver()
