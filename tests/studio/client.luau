@@ -96,4 +96,6 @@ function A.held(n) return state(keep[n]) end
 function A.watchNext(n) workspace.DescendantAdded:Connect(function(o) if o.Name==n then o.Equipped:Connect(function() L("Equipped") end) end end) return "ok" end
 function A.destroyEquip(n) local t=me.Backpack[n] t:Destroy() me.Character.Humanoid:EquipTool(t) return "ok" end
 function A.watchMine() table.clear(log) me.Character.Humanoid.Died:Connect(function() L("Died") end) return "ok" end
+function A.onKill() RS:WaitForChild("Kill").OnClientEvent:Connect(function() local n=workspace:FindFirstChild("N") L(`remote {n} {n and n:FindFirstChild("Humanoid") and n.Humanoid.Health}`) end) return "ok" end
+function A.callStepped() local out game:GetService("RunService").Stepped:Once(function() local f=RS.Make:InvokeServer() out=`{f} {f and f.Parent} N={RS.Make:GetAttribute("N")}` end) while not out do task.wait() end return out end
 Ask.OnClientInvoke=function(name,...) local ok,r=pcall(A[name],...) return if ok then r else "ERR "..tostring(r):gsub("^.-:%d+: ","") end

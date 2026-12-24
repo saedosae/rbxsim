@@ -2736,6 +2736,115 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			end
 		end
 	end)
+	t.test("Coverage: calls made early in a step carry what was made just before them", function()
+		for _, latency in { 0, 0.03, 0.05, 0.08, 0.1 } do
+			sandbox({ players = 1, latencySeconds = latency }, function(sim)
+				sim:evalServer([[
+					for _, name in { "Down", "Up" } do
+						local call = Instance.new("RemoteFunction")
+						call.Name, call.Parent = name, game:GetService("ReplicatedStorage")
+					end
+					game:GetService("ReplicatedStorage").Up.OnServerInvoke = function()
+						local made = Instance.new("Folder")
+						made.Name, made.Parent = "Up", workspace
+						return made
+					end
+				]])
+				sim:advance(0.5, 30)
+				for _, event in { "PreAnimation", "PreSimulation", "Stepped", "Heartbeat" } do
+					sim:getClient(1):eval([[
+						local event = ...
+						local s = game:GetService("ReplicatedStorage")
+						s.Down.OnClientInvoke = function(item) return tostring(item) .. " " .. tostring(workspace:FindFirstChild("Down")) end
+						shared.up = nil
+						game:GetService("RunService")[event]:Once(function() shared.up = tostring(s.Up:InvokeServer()) end)
+					]], event)
+					sim:evalServer([[
+						local event = ...
+						shared.down = nil
+						game:GetService("RunService")[event]:Once(function()
+							local item = Instance.new("Folder")
+							item.Name, item.Parent = "Down", workspace
+							shared.down = game:GetService("ReplicatedStorage").Down:InvokeClient(game.Players:GetPlayers()[1], item)
+							item:Destroy()
+						end)
+					]], event)
+					sim:advance(0.5, 30)
+					t.eq(sim:getClient(1):eval("return shared.up"), "Up", event .. " to the server at " .. latency)
+					t.eq(sim:evalServer("return shared.down"), "Down Down", event .. " to the client at " .. latency)
+				end
+			end)
+		end
+	end)
+	t.test("Coverage: a server callback that fails after the player left is reported once", function()
+		for _, leave in { true, false } do
+			sandbox({ players = 1 }, function(sim)
+				sim:evalServer([[
+					local call = Instance.new("RemoteFunction")
+					call.Name, call.Parent = "Save", game:GetService("ReplicatedStorage")
+					call.OnServerInvoke = function() task.wait(0.3) error("save failed") end
+				]])
+				sim:advance(0.2, 30)
+				sim:getClient(1):eval("shared.call = task.spawn(function() game:GetService('ReplicatedStorage').Save:InvokeServer() end)")
+				sim:advance(0.1, 30)
+				if leave then sim:removePlayer(1) else sim:getClient(1):eval("task.cancel(shared.call)") end
+				sim:advance(0.5, 30)
+				t.eq(#sim.errors, 1)
+				t.ok(string.find(sim.errors[1].message, "save failed", 1, true), sim.errors[1].message)
+			end)
+		end
+	end)
+	t.test("Coverage: a client callback is that script's code", function()
+		withProject({
+			["default.project.json"] = [[{"name": "Camera", "tree": {"$className": "DataModel",
+				"StarterPlayer": {"StarterPlayerScripts": {"Client": {"$path": "client.client.luau"}}},
+				"ReplicatedStorage": {"Look": {"$className": "RemoteFunction"}}}}]],
+			["client.client.luau"] = "game:GetService('ReplicatedStorage'):WaitForChild('Look').OnClientInvoke = function() workspace.CurrentCamera.CFrame = CFrame.new(0, 500, 0) return true end",
+		}, function(root)
+			local sim = SimWorld.boot(root, { players = 1, seed = 1, epoch = 1700000000 })
+			sim:advance(0.5, 30)
+			t.eq(sim:evalServer("return game:GetService('ReplicatedStorage').Look:InvokeClient(game.Players:GetPlayers()[1])"), true)
+			sim:advance(0.5, 30)
+			t.ok(sim:getClient(1):eval("return workspace.CurrentCamera.CFrame.Y") < 100, "the camera went back to the character")
+			sim:destroy()
+		end)
+	end)
+	t.test("Coverage: a player who leaves between Died and the respawn it asked for", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.2, 30)
+			sim:evalServer("local p = game.Players:GetPlayers()[1] p.Character.Humanoid.Died:Connect(function() p:LoadCharacter() end) p.Character.Humanoid.Health = 0")
+			sim:step(1 / 30)
+			sim:removePlayer(1)
+			sim:advance(0.5, 30)
+			sim:assertNoErrors()
+		end)
+	end)
+	t.test("Coverage: what the server destroys goes even when the client destroyed the folder it was in", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:evalServer("local f = Instance.new('Folder') f.Name = 'F' local p = Instance.new('Part') p.Name, p.Anchored, p.Parent = 'P', true, f f.Parent = workspace")
+			sim:advance(0.2, 30)
+			sim:getClient(1):eval("local f = workspace.F f.P.Parent = workspace f:Destroy()")
+			t.eq(sim:getClient(1):eval("return tostring(workspace:FindFirstChild('P'))"), "P")
+			sim:evalServer("workspace.F:Destroy()")
+			sim:advance(0.2, 30)
+			t.eq(sim:getClient(1):eval("return tostring(workspace:FindFirstChild('P'))"), "nil")
+		end)
+	end)
+	t.test("Coverage: deferred signals see the same deaths", function()
+		sandbox({ players = 1, signalBehavior = "Deferred" }, function(sim)
+			sim:evalServer([[
+				local m, p, h = Instance.new("Model"), Instance.new("Part"), Instance.new("Humanoid")
+				m.Name, p.Name, p.Anchored, p.Parent, h.Parent, m.Parent = "N", "HumanoidRootPart", true, m, m, workspace
+				h.Died:Connect(function() m:Destroy() end)
+			]])
+			sim:advance(0.2, 30)
+			sim:getClient(1):eval("shared.died = 0 workspace.N.Humanoid.Died:Connect(function() shared.died += 1 end)")
+			sim:evalServer("workspace.N.Humanoid.Health = 0")
+			sim:advance(0.3, 30)
+			t.eq(sim:getClient(1):eval("return shared.died"), 0)
+			t.eq(sim:getClient(1):eval("return tostring(workspace:FindFirstChild('N'))"), "nil")
+		end)
+	end)
 	t.test("Coverage: an object destroyed soon after still arrives complete on a late client", function()
 		sandbox({ players = 1, latencySeconds = 0.2 }, function(sim)
 			sim:advance(0.5, 30)

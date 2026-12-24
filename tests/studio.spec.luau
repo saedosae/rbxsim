@@ -36,6 +36,7 @@ local DIFFERENT = {
 		["full NPC unequips C|"] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does",
 	},
 	replaced = { ["enabled on the client only C|"] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does" },
+	kill_and_remote = {},
 	destroy_and_died = {
 		["tool before the arm ="] = "a client in Studio equips an NPC's tool only in some cases; the simulator always does",
 		["arm added after the tool ="] = "a humanoid new in the world equips on its first step in Studio, at once in the simulator",

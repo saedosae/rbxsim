@@ -290,8 +290,9 @@ local function listening(node, event)
 end
 
 local function announce(node, signals, onTag, added)
-	local tags = if onTag and next(node.__tags) then node:GetTags() else nil
+	local tags = if onTag and added and next(node.__tags) then node:GetTags() else nil
 	for _, sig in signals do sig:Fire(node) end
+	if onTag and not added and next(node.__tags) then tags = node:GetTags() end
 	if tags then
 		for _, tag in tags do
 			if node.__tags[tag] then onTag(node, tag, added) end

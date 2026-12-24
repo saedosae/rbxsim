@@ -175,9 +175,6 @@ local function unlist(client,obj,inside)
 	return inside
 end
 
--- What happens before the scheduler moves the clock still belongs to the step it is in.
-function Replication:_due() return math.max(self.world.scheduler.now,self.world.stepEnd or 0)+self.latency end
-
 function Replication:mutate(kind,obj,key,value)
 	if type(value)=="function" or hiddenSource(key,obj) then return end
 	for _,client in self.world.clients do
@@ -211,7 +208,7 @@ function Replication:mutate(kind,obj,key,value)
 			change={kind=kind,key=key,value=value}
 			slot[obj]=change
 		end
-		change.client,change.obj,change.at=client,obj,self:_due()
+		change.client,change.obj,change.at=client,obj,self.world.scheduler.now+self.latency
 		table.insert(self.open,change)
 	end
 end
@@ -229,15 +226,15 @@ local function apply(change)
 		map[obj],client.clientToServer[dest]=nil,nil
 		return
 	end
-	if dest.__destroyed then return end
+	if dest.__destroyed and kind~="leave" then return end
 	if kind=="move" then place(dest,map[key])
 	elseif kind=="leave" then
-		if obj.__className=="Player" then client.services.Players.PlayerRemoving:Fire(dest) end
+		if obj.__className=="Player" and not dest.__destroyed then client.services.Players.PlayerRemoving:Fire(dest) end
 		rawset(dest,"__missing",nil)
+		for _,left in change.inside do
+			if map[left] then rawset(map[left],"__missing",nil) end
+		end
 		if not change.destroyed then
-			for _,left in change.inside do
-				if map[left] then rawset(map[left],"__missing",nil) end
-			end
 			dest.Parent=nil
 			return
 		end
@@ -418,6 +415,11 @@ local function callback(self,client,target,key,yieldable)
 	return target:_rawGet(key)
 end
 
+-- A death this step comes first: what it destroys is not sent.
+local function flushSoon(self)
+	if #self.world.server.ctx.dying==0 then self:flush() end
+end
+
 -- What arrives waits until the client is done moving an object.
 local function settle(self,client)
 	local scheduler=self.world.scheduler
@@ -428,23 +430,23 @@ local function settle(self,client)
 	self:flush()
 end
 
--- Runs a remote callback as the other side's code. The caller fails when the player leaves meanwhile.
-local function answer(self,client,vm,fn,...)
-	local scheduler=self.world.scheduler
+-- Runs a remote callback as the other side's code. A server that waits for a player who leaves gets an error.
+local function answer(self,client,toServer,fn,...)
+	local scheduler,vm=self.world.scheduler,if toServer then self.world.server else client
 	if not scheduler:canYield() then return table.pack(fn(...)) end
 	local caller,out,waiting=coroutine.running(),nil,false
 	scheduler:spawn(scheduler:_thread(function(...)
 		out=table.pack(pcall(fn,...))
-		local index=waiting and table.find(client.calls,caller)
-		if index then
-			table.remove(client.calls,index)
-			scheduler:resumeThread(caller)
-		end
-	end,{vm=vm}),...)
+		if not waiting then return end
+		local index=table.find(client.calls,caller)
+		if index then table.remove(client.calls,index) end
+		if not client.removed and coroutine.status(caller)=="suspended" then scheduler:resumeThread(caller)
+		elseif not out[1] then error(out[2],0) end
+	end,{vm=vm,script=vm.sources[debug.info(fn,"s")]}),...)
 	if not out then
 		waiting=true
-		table.insert(client.calls,caller)
-		coroutine.yield()
+		if not toServer then table.insert(client.calls,caller) end
+		repeat coroutine.yield() until out or client.removed
 	end
 	assert(not client.removed,"Player disconnected during the call")
 	if not out[1] then error(out[2],0) end
@@ -473,9 +475,9 @@ local function route(self,client,remote,toServer,invoke,...)
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		local results
 		if toServer then
-			results=answer(self,client,self.world.server,callback(self,client,target,"OnServerInvoke",canWait),client.serverPlayer,table.unpack(args,1,args.n))
+			results=answer(self,client,true,callback(self,client,target,"OnServerInvoke",canWait),client.serverPlayer,table.unpack(args,1,args.n))
 		else
-			results=answer(self,client,client,callback(self,client,target,"OnClientInvoke",canWait),table.unpack(args,1,args.n))
+			results=answer(self,client,false,callback(self,client,target,"OnClientInvoke",canWait),table.unpack(args,1,args.n))
 		end
 		results=transfer(results,identity)
 		if yieldable then scheduler:wait(self.latency) end
@@ -496,8 +498,8 @@ local function route(self,client,remote,toServer,invoke,...)
 		else fire(signal,table.unpack(args,1,args.n)) end
 	end
 	if not toServer then
-		table.insert(self.open,{kind="remote",client=client,at=self:_due(),deliver=deliver})
-		if self.latency==0 and scheduler.depth<8 then scheduler:defer(function() self:flush() end) end
+		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=deliver})
+		if self.latency==0 and scheduler.depth<8 then scheduler:defer(flushSoon,self) end
 		return
 	end
 	-- Handlers that answer each other cross the network, so a long exchange spans frames.
@@ -518,11 +520,11 @@ function Replication:relay(obj,act,character,arg)
 	local owner=self.world.server.services.Players:GetPlayerFromCharacter(character)
 	for _,client in self.world.clients do
 		if owner and client.serverPlayer~=owner then continue end
-		table.insert(self.open,{kind="remote",client=client,at=self:_due(),deliver=function()
+		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
 			local target=client.serverToClient[obj]
 			if target and not target.__destroyed then act(target) end
 		end})
-		if self.latency==0 then scheduler:defer(function() self:flush() end) end
+		if self.latency==0 then scheduler:defer(flushSoon,self) end
 	end
 end
 

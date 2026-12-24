@@ -676,7 +676,10 @@ function World:addPlayer(name,userId)
 	end
 	local function load()
 		-- Roblox finishes what it is doing, such as firing Died, before it takes the old character away.
-		if self.midway and self.scheduler:canYield() then self.scheduler:wait(0) end
+		if self.midway and self.scheduler:canYield() then
+			self.scheduler:wait(0)
+			if not player.Parent then return end
+		end
 		self:_spawn(player)
 		local char=player.Character
 		if char and char.__destroyed then error("The Parent property of "..char.Name.." is locked, current parent: NULL, new parent Workspace",2) end
@@ -1159,7 +1162,6 @@ function World:step(dt)
 		phases[key]+=(now-t)*1000
 		t=now
 	end
-	self.stepEnd=self.scheduler.now+dt
 	run.PreAnimation:Fire(dt)
 	Instance.stepAnimations(self.server.ctx,dt)
 	for _,client in self.clients do
@@ -1185,6 +1187,7 @@ function World:step(dt)
 	self.scheduler:flushDeferred()
 	self.midway=true
 	Instance.stepDeaths(self.server.ctx)
+	self.scheduler:flushDeferred()
 	self.midway=false
 	finish("schedulerMs")
 	self.replication:flush()
