@@ -191,7 +191,10 @@ function Replication:mutate(kind,obj,key,value)
 			if sent==nil then continue end
 			client.sent[obj]=nil
 			change={kind="forget"}
-		elseif not sent or client.fresh[obj] and kind~="emit" then continue
+		elseif not sent then continue
+		elseif client.fresh[obj] and kind~="emit" then
+			self.rewritten=self.world.scheduler.now+self.latency
+			continue
 		elseif kind=="emit" then change={kind="emit",key=key}
 		else
 			local byKey=client.merged[kind]
@@ -202,7 +205,7 @@ function Replication:mutate(kind,obj,key,value)
 				byKey[key]=slot
 			end
 			if slot[obj] then
-				slot[obj].value,slot[obj].at=value,self.world.scheduler.now+self.latency
+				slot[obj].value,self.rewritten=value,self.world.scheduler.now+self.latency
 				continue
 			end
 			change={kind=kind,key=key,value=value}
@@ -281,7 +284,9 @@ function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
 	self.open={}
-	local last=0
+	-- Values are read now, so what they were written after may not arrive later than they do.
+	local last=self.rewritten or 0
+	self.rewritten=nil
 	for _,change in open do
 		last=math.max(last,change.at)
 		change.at=last
@@ -422,9 +427,16 @@ end
 local function flushSoon(self)
 	if #self.world.server.ctx.dying==0 then self:flush() end
 end
--- Sends what a call depends on with the call, so later writes of the same step cannot hold it up.
-local function sendSoon(self)
-	if #self.world.server.ctx.dying==0 then self:_send() end
+-- A call from the server, or its answer to a client, waits in line behind what the server sent before.
+local function travel(self,client,calling)
+	local scheduler,caller=self.world.scheduler,coroutine.running()
+	if calling then table.insert(client.calls,caller) end
+	table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
+		local index=table.find(client.calls,caller)
+		if index then table.remove(client.calls,index) end
+		scheduler:resumeThread(caller)
+	end})
+	coroutine.yield()
 end
 
 -- What arrives waits until the client is done moving an object.
@@ -476,10 +488,8 @@ local function route(self,client,remote,toServer,invoke,...)
 		local canWait=scheduler:canYield()
 		local yieldable=self.latency>0 and canWait
 		if yieldable then
-			if not toServer then sendSoon(self) end
-			scheduler:wait(self.latency)
-		end
-		if not toServer then settle(self,client) end
+			if toServer then scheduler:wait(self.latency) else travel(self,client,true) end
+		elseif not toServer then settle(self,client) end
 		assert(not client.removed,"Player disconnected during the call")
 		local args=transfer(original,map)
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
@@ -491,11 +501,9 @@ local function route(self,client,remote,toServer,invoke,...)
 		end
 		results=transfer(results,identity)
 		if yieldable then
-			if toServer then sendSoon(self) end
-			scheduler:wait(self.latency)
-		end
+			if toServer then travel(self,client) else scheduler:wait(self.latency) end
+		elseif toServer then settle(self,client) end
 		assert(not client.removed,"Player disconnected during the call")
-		if toServer then settle(self,client) end
 		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
 		return table.unpack(out,1,out.n)
 	end

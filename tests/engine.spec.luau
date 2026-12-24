@@ -2811,6 +2811,110 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			end)
 		end
 	end)
+	t.test("Coverage: with latency a client never sees a later write without the earlier ones", function()
+		for _, latency in { 0, 0.03, 0.05, 0.08, 0.1 } do
+			local function check(setup, early, late, watch, expected)
+				sandbox({ players = 1, latencySeconds = latency }, function(sim)
+					sim:evalServer(setup)
+					sim:advance(0.5, 30)
+					sim:getClient(1):eval("shared.seen = {} local function add(text) table.insert(shared.seen, text) end " .. watch)
+					sim:evalServer("local run, calls = game:GetService('RunService'), game:GetService('ReplicatedStorage') run.PreSimulation:Once(function() "
+						.. early .. " end) run.Heartbeat:Once(function() " .. late .. " end)")
+					sim:advance(0.6, 30)
+					t.eq(sim:getClient(1):eval("return table.concat(shared.seen, ', ')"), expected, latency .. " s: " .. early)
+				end)
+			end
+			local poll = "local function read() return %s end local last = read() game:GetService('RunService').Heartbeat:Connect(function() local text = read() if text ~= last then last = text add(text) end end)"
+			check("", "local round = Instance.new('StringValue') round.Name, round.Value, round.Parent = 'Round', 'Loading', workspace",
+				"workspace:SetAttribute('Start', 42) workspace.Round.Value = 'Ready'",
+				string.format(poll, "workspace:FindFirstChild('Round') and workspace.Round.Value .. ' ' .. tostring(workspace:GetAttribute('Start')) or 'none'"), "Ready 42")
+			check("", "workspace:SetAttribute('Round', 'Loading') workspace:SetAttribute('Left', 60) workspace:SetAttribute('Round', 'Ready')",
+				"workspace:SetAttribute('Left', 59)",
+				string.format(poll, "tostring(workspace:GetAttribute('Round')) .. ' ' .. tostring(workspace:GetAttribute('Left'))"), "Ready 59")
+			check([[
+				local npc, root, human = Instance.new("Model"), Instance.new("Part"), Instance.new("Humanoid")
+				npc.Name, root.Name, root.Anchored, root.Parent, human.Parent, npc.Parent = "Npc", "HumanoidRootPart", true, npc, npc, workspace
+				local event, call = Instance.new("RemoteEvent"), Instance.new("RemoteFunction")
+				event.Name, call.Name, event.Parent, call.Parent = "Notice", "Call", game:GetService("ReplicatedStorage"), game:GetService("ReplicatedStorage")
+			]], [[workspace:SetAttribute("Round", 1) workspace.Npc.Humanoid.Health = 0
+				local drop = Instance.new("Folder") drop.Name, drop.Parent = "Drop", workspace
+				calls.Notice:FireAllClients(drop) calls.Call:InvokeClient(game.Players:GetPlayers()[1], drop)]], "workspace:SetAttribute('Round', 2)",
+				[[local s = game:GetService("ReplicatedStorage") s.Notice.OnClientEvent:Connect(function(item) add("notice " .. tostring(item)) end)
+				s.Call.OnClientInvoke = function(item) add("call " .. tostring(item)) end]], "notice Drop, call Drop")
+		end
+	end)
+	t.test("Coverage: random writes, new objects and remotes never overtake each other", function()
+		for _, seed in { 1, 2, 3, 4, 5, 6 } do
+			sandbox({ players = 1, latencySeconds = ({ 0.03, 0.05, 0.08 })[seed % 3 + 1] }, function(sim)
+				sim:evalServer([[
+					local storage = game:GetService("ReplicatedStorage")
+					local event, call = Instance.new("RemoteEvent"), Instance.new("RemoteFunction")
+					event.Name, call.Name, event.Parent, call.Parent = "Event", "Call", storage, storage
+				]])
+				sim:advance(0.3, 30)
+				sim:getClient(1):eval([[
+					shared.bad, shared.checks = 0, 0
+					shared.log = {}
+					local storage = game:GetService("ReplicatedStorage")
+					local function look(least)
+						local seen, newest = {}, least or 0
+						for _, holder in { workspace, table.unpack(workspace:GetChildren()) } do
+							for key, value in holder:GetAttributes() do
+								if string.sub(key, 1, 1) == "K" then
+									seen[holder.Name .. key] = value
+									if not least then newest = math.max(newest, value) end
+								end
+							end
+						end
+						table.insert(shared.log, { newest = newest, seen = seen })
+					end
+					game:GetService("RunService").Heartbeat:Connect(function() look() end)
+					storage.Event.OnClientEvent:Connect(look)
+					storage.Call.OnClientInvoke = function(count) look(count) return count end
+				]])
+				sim:evalServer([[
+					local rng, run, count = Random.new((...)), game:GetService("RunService"), 0
+					local storage, player = game:GetService("ReplicatedStorage"), game.Players:GetPlayers()[1]
+					shared.writes = {}
+					local holders = { workspace }
+					local function act()
+						for _ = 1, rng:NextInteger(0, 3) do
+							local kind = rng:NextInteger(1, 10)
+							if kind <= 6 then
+								count += 1
+								local holder, key = holders[rng:NextInteger(1, #holders)], "K" .. rng:NextInteger(1, 3)
+								holder:SetAttribute(key, count)
+								table.insert(shared.writes, { count, holder.Name .. key })
+							elseif kind <= 8 and #holders < 12 then
+								local made = Instance.new("Folder")
+								made.Name, made.Parent = "New" .. #holders, workspace
+								table.insert(holders, made)
+							elseif kind == 9 then storage.Event:FireAllClients(count)
+							else
+								local sent = count
+								task.spawn(function() storage.Call:InvokeClient(player, sent) end)
+							end
+						end
+					end
+					for _, name in { "PreAnimation", "PreSimulation", "Stepped", "Heartbeat" } do run[name]:Connect(act) end
+					task.spawn(function() while true do task.wait() act() end end)
+				]], seed)
+				sim:advance(1.5, 30)
+				local writes, checks = sim:evalServer("return shared.writes"), 0
+				for _, entry in sim:getClient(1):eval("return shared.log") do
+					local want = {}
+					for _, write in writes do
+						if write[1] <= entry.newest then want[write[2]] = write[1] end
+					end
+					for key, value in want do
+						checks += 1
+						t.ok((entry.seen[key] or 0) >= value, string.format("seed %d: %s is %s after write %d, expected %d", seed, key, tostring(entry.seen[key]), entry.newest, value))
+					end
+				end
+				t.ok(checks > 500, "the client compared " .. checks .. " values")
+			end)
+		end
+	end)
 	t.test("Coverage: a server callback that fails after the player left is reported once", function()
 		for _, leave in { true, false } do
 			sandbox({ players = 1 }, function(sim)
