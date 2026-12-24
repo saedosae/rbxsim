@@ -2776,6 +2776,41 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			end)
 		end
 	end)
+	t.test("Coverage: a value written twice in a step does not arrive a frame before what was made in between", function()
+		for _, case in { { 0, true }, { 0.03, true }, { 0.05, true }, { 0.1, true }, { 0, false }, { 0.03, false }, { 0.05, false }, { 0.08, false }, { 0.1, false } } do
+			local latency, calls = case[1], case[2]
+			sandbox({ players = 1, latencySeconds = latency }, function(sim)
+				sim:evalServer([[
+					local round, call = Instance.new("StringValue"), Instance.new("RemoteFunction")
+					round.Name, round.Parent, call.Name, call.Parent = "Round", workspace, "Call", game:GetService("ReplicatedStorage")
+				]])
+				sim:advance(0.5, 30)
+				sim:getClient(1):eval([[
+					game:GetService("RunService").Heartbeat:Connect(function()
+						if workspace.Round.Value == "Ready" and not shared.start then shared.start = workspace:GetAttribute("Start") or "missing" end
+					end)
+					game:GetService("ReplicatedStorage").Call.OnClientInvoke = function(item) return tostring(item) end
+				]])
+				sim:evalServer([[
+					local calls = ...
+					local run = game:GetService("RunService")
+					run.PreSimulation:Once(function()
+						workspace.Round.Value = "Loading"
+						local item = Instance.new("Folder")
+						item.Name, item.Parent = "Item", workspace
+						shared.item = calls and game:GetService("ReplicatedStorage").Call:InvokeClient(game.Players:GetPlayers()[1], item)
+					end)
+					run.Heartbeat:Once(function()
+						workspace:SetAttribute("Start", 42)
+						workspace.Round.Value = "Ready"
+					end)
+				]], calls)
+				sim:advance(0.5, 30)
+				t.eq(sim:getClient(1):eval("return shared.start"), 42, latency .. " s")
+				t.eq(sim:evalServer("return shared.item"), calls and "Item", latency .. " s")
+			end)
+		end
+	end)
 	t.test("Coverage: a server callback that fails after the player left is reported once", function()
 		for _, leave in { true, false } do
 			sandbox({ players = 1 }, function(sim)

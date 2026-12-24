@@ -202,7 +202,7 @@ function Replication:mutate(kind,obj,key,value)
 				byKey[key]=slot
 			end
 			if slot[obj] then
-				slot[obj].value=value
+				slot[obj].value,slot[obj].at=value,self.world.scheduler.now+self.latency
 				continue
 			end
 			change={kind=kind,key=key,value=value}
@@ -281,7 +281,10 @@ function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
 	self.open={}
+	local last=0
 	for _,change in open do
+		last=math.max(last,change.at)
+		change.at=last
 		local obj,kind=change.obj,change.kind
 		local merged=change.client.merged[kind]
 		if merged then
@@ -419,6 +422,10 @@ end
 local function flushSoon(self)
 	if #self.world.server.ctx.dying==0 then self:flush() end
 end
+-- Sends what a call depends on with the call, so later writes of the same step cannot hold it up.
+local function sendSoon(self)
+	if #self.world.server.ctx.dying==0 then self:_send() end
+end
 
 -- What arrives waits until the client is done moving an object.
 local function settle(self,client)
@@ -440,7 +447,7 @@ local function answer(self,client,toServer,fn,...)
 		if not waiting then return end
 		local index=table.find(client.calls,caller)
 		if index then table.remove(client.calls,index) end
-		if not client.removed and coroutine.status(caller)=="suspended" then scheduler:resumeThread(caller)
+		if not client.removed and coroutine.status(caller)=="suspended" and not scheduler:_stopped(caller) then scheduler:resumeThread(caller)
 		elseif not out[1] then error(out[2],0) end
 	end,{vm=vm,script=vm.sources[debug.info(fn,"s")]}),...)
 	if not out then
@@ -468,7 +475,10 @@ local function route(self,client,remote,toServer,invoke,...)
 		-- Round trip: one latency there, one back. Only a scheduler thread can yield.
 		local canWait=scheduler:canYield()
 		local yieldable=self.latency>0 and canWait
-		if yieldable then scheduler:wait(self.latency) end
+		if yieldable then
+			if not toServer then sendSoon(self) end
+			scheduler:wait(self.latency)
+		end
 		if not toServer then settle(self,client) end
 		assert(not client.removed,"Player disconnected during the call")
 		local args=transfer(original,map)
@@ -480,7 +490,10 @@ local function route(self,client,remote,toServer,invoke,...)
 			results=answer(self,client,false,callback(self,client,target,"OnClientInvoke",canWait),table.unpack(args,1,args.n))
 		end
 		results=transfer(results,identity)
-		if yieldable then scheduler:wait(self.latency) end
+		if yieldable then
+			if toServer then sendSoon(self) end
+			scheduler:wait(self.latency)
+		end
 		assert(not client.removed,"Player disconnected during the call")
 		if toServer then settle(self,client) end
 		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
