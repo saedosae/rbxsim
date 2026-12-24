@@ -486,6 +486,7 @@ Usage:
   rbxsim --version
   rbxsim --help | rbxsim <command> --help
 
+--epoch N starts the simulated clock (os.time, DateTime.now, GetServerTimeNow) at that unix time instead of now, so a
 run can be repeated exactly. A failed run prints the value it used; --json results carry it as meta.epoch.
 
 gate, diff, fuzz, inspect, boot, test, capture and eval stop after --timeout S (default 600, capture 3600, 0 = never) and exit 1.
