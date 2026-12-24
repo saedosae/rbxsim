@@ -71,4 +71,19 @@ function A.onadd(m) mode=m if not hooked then hooked=true hook(at("W/Home")) hoo
 function A.waitfor(n,m) mode="none" task.spawn(function() local c=at("W/Home"):WaitForChild(n) L(`woke kids={#c:GetChildren()}`) c:Destroy() L(`-> {c.Parent}`) end) return "ok" end
 function A.watchGear() local function bag() local b=me:FindFirstChild("Backpack") return if b then brief(b) else "none" end
 	me.ChildAdded:Connect(function(c) L(`me+{c.Name} {bag()}`) if c.Name=="Backpack" then c.ChildAdded:Connect(function(t) L("bag+"..t.Name) end) end end) me.ChildRemoved:Connect(function(c) L(`me-{c.Name}`) end) me.CharacterAdded:Connect(function(c) L(`CharacterAdded bag={bag()}`) end) me.CharacterRemoving:Connect(function(c) L(`CharacterRemoving bag={bag()}`) end) workspace.ChildAdded:Connect(function(c) if c:IsA("Model") then L("ws+") end end) workspace.ChildRemoved:Connect(function(c) if c:IsA("Model") then L("ws-") end end) return "ok" end
+function A.health() local h=workspace.N.Humanoid return `{h.Health}/{h.MaxHealth}` end
+function A.disable(n) me.Character[n].Enabled=false return "ok" end
+function A.where(n) local t=me.Character:FindFirstChild(n) or me.Backpack:FindFirstChild(n) return t and path(t.Parent) end
+function A.unequipIn(n) me.Backpack[n].Equipped:Once(function() me.Character.Humanoid:UnequipTools() end) return "ok" end
+function A.call() local f=RS.RF:InvokeServer() return `{f} {f and f.Parent} V={RS.RF:GetAttribute("V")}` end
+function A.guiref() me.PlayerGui.ChildAdded:Connect(function(c) if c.Name=="SG" then L(`ref={c.Ref.Value}`) c.Ref.Changed:Connect(function(v) L(`later {v}`) end) end end) return "ok" end
+function A.ran() local s={} for _,x in shared.ran or {} do table.insert(s,x) end return table.concat(s,",") end
+function A.watchDied() local h=workspace.N.Humanoid h.Died:Connect(function() L(`Died {h.Health} {h.Parent and h.Parent.Parent}`) end) h.HealthChanged:Connect(function(v) L(`health {v}`) end) return "ok" end
+function A.unequipOn(n,e) me.Character:FindFirstChildOfClass("Tool")[n]:Once(function() me.Character.Humanoid:UnequipTools() end) return "ok" end
+function A.npcEquip(n) workspace.N.Humanoid:EquipTool(me.Backpack[n]) return "ok" end
+function A.npcUnequip() workspace.N.Humanoid:UnequipTools() return "ok" end
+function A.enable(n) me.Character[n].Enabled=true return "ok" end
+function A.deactivate(n) me.Character[n]:Deactivate() return "ok" end
+function A.moveTo(n) me.Backpack[n].Parent=workspace.N return "ok" end
+function A.watchAny(p) local o=workspace for n in p:gmatch("[^/]+") do o=o[n] end o.AttributeChanged:Connect(function(k) L(`{o.Name}.{k}={o:GetAttribute(k)}`) end) o.Changed:Connect(function(v) L(`{o.Name}={v}`) end) o.AncestryChanged:Connect(function(_,q) L(`{o.Name}:anc {q and q.Name}`) end) o.Destroying:Connect(function() L(`{o.Name} destroying`) end) return "ok" end
 Ask.OnClientInvoke=function(name,...) local ok,r=pcall(A[name],...) return if ok then r else "ERR "..tostring(r):gsub("^.-:%d+: ","") end

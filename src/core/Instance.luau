@@ -252,6 +252,16 @@ local function dropGrip(tool)
 	if grip then grip:Destroy() end
 end
 
+local function die(humanoid)
+	rawset(humanoid, "__dead", true)
+	fire(humanoid.__signals, "Died")
+	for _, item in if humanoid.Parent then humanoid.Parent:GetChildren() else {} do
+		if item.__className == "Tool" then dropGrip(item) end
+	end
+	local onDied = humanoid.__ctx.onDied
+	if onDied then onDied(humanoid) end
+end
+
 local function changed(self, key, value, old)
 	if self:IsA("ValueBase") then
 		if key == "Value" then fire(self.__signals, "Changed", value) end
@@ -263,16 +273,8 @@ local function changed(self, key, value, old)
 	if key == "Health" and self:IsA("Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
 		if old > 0 and value <= 0 then
-			local function die()
-				if self.__destroyed then return end
-				fire(self.__signals, "Died")
-				for _, item in if self.Parent then self.Parent:GetChildren() else {} do
-					if item.__className == "Tool" then dropGrip(item) end
-				end
-				local onDied = self.__ctx.onDied
-				if onDied then onDied(self) end
-			end
-			if self.__ctx.scheduler then self.__ctx.scheduler:defer(die) else die() end
+			local dying = self.__ctx.dying
+			if dying then table.insert(dying, self) elseif not rawget(self, "__dead") then die(self) end
 		end
 	end
 end
@@ -306,12 +308,26 @@ local function isLive(node, game)
 	return false
 end
 
+function Instance.stepDeaths(ctx)
+	local dying = ctx.dying
+	if #dying == 0 then return end
+	ctx.dying = {}
+	for _, humanoid in dying do
+		if not rawget(humanoid, "__dead") and humanoid.__props.Health <= 0 and isLive(humanoid, ctx.workspace)
+			and (humanoid.Parent:FindFirstChild("HumanoidRootPart") or humanoid.Parent:FindFirstChild("Torso")) then die(humanoid) end
+	end
+end
+
+local function rightArm(character)
+	return character:FindFirstChild("Right Arm") or character:FindFirstChild("RightHand")
+end
+
 local function makeGrip(tool, handle)
 	local ctx, holder = tool.__ctx, rawget(tool, "__holder")
 	if ctx.vmRole == "client" or not handle or not ctx.scheduler then return end
 	ctx.scheduler:defer(function()
 		local humanoid = holder:FindFirstChildOfClass("Humanoid")
-		local arm = holder:FindFirstChild("Right Arm") or holder:FindFirstChild("RightHand")
+		local arm = rightArm(holder)
 		if rawget(tool, "__holder") ~= holder or rawget(tool, "__grip") or handle.Parent ~= tool or not arm
 			or not humanoid or humanoid.Health <= 0 then return end
 		local weld = Instance.new("Weld", ctx)
@@ -326,6 +342,7 @@ end
 local function waitForPickup(tool, handle)
 	local ctx = tool.__ctx
 	if ctx.vmRole ~= "server" or rawget(tool, "__pickup") or not handle or tool.Parent ~= ctx.workspace then return end
+	rawset(tool, "__pickupHandle", handle)
 	rawset(tool, "__pickup", handle.Touched:Connect(function(hit)
 		if ctx.scheduler:clock() - (rawget(tool, "__droppedAt") or -math.huge) < 0.07 then return end
 		local character = hit.Parent
@@ -342,9 +359,9 @@ local function updateTool(tool, arriving)
 	local handle = tool:FindFirstChild("Handle")
 	if handle and not handle:IsA("BasePart") then handle = nil end
 	local ready = parent ~= nil and (handle ~= nil or not tool.RequiresHandle)
-		and parent:FindFirstChildOfClass("Humanoid") ~= nil
+		and parent:FindFirstChildOfClass("Humanoid") ~= nil and rightArm(parent) ~= nil
 	local pickup = rawget(tool, "__pickup")
-	if pickup and parent ~= ctx.workspace then
+	if pickup and (parent ~= ctx.workspace or rawget(tool, "__pickupHandle") ~= handle) then
 		pickup:Disconnect()
 		rawset(tool, "__pickup", nil)
 	end
@@ -411,14 +428,20 @@ local function setParent(self, parent, silent, destroying)
 	end
 	if refused(self, parent) then return end
 	rawset(self, "__parentChanging", true)
-	local onTag = self.__ctx.onTag
-	if onTag and isLive(old, self.__ctx.game) == isLive(parent, self.__ctx.game) then onTag = nil end
+	local ctx = self.__ctx
+	ctx.moving = (ctx.moving or 0) + 1
+	local left, entered = nil, nil
+	if ctx.onTag then
+		local before, after = isLive(old, ctx.game), isLive(parent, ctx.game)
+		if before and not after then left = ctx.onTag elseif after and not before then entered = ctx.onTag end
+	end
 	if old then
 		if not silent then
 			local signals = listening(old, "DescendantRemoving")
-			if #signals > 0 or onTag then announce(self, signals, onTag, false) end
+			if #signals > 0 or left then announce(self, signals, left, false) end
 			if parent and parent:IsDescendantOf(self) then
 				rawset(self, "__parentChanging", nil)
+				ctx.moving -= 1
 				error("cyclic Parent", 3)
 			end
 		end
@@ -436,13 +459,12 @@ local function setParent(self, parent, silent, destroying)
 		local class = node.__className
 		if not spatial and isSpatial(class) then spatial = true end
 		if not gui and isGui(class) then gui = true end
+		if class == "Humanoid" and parent and ctx.dying and node.__props.Health <= 0 then table.insert(ctx.dying, node) end
 		if wantScripts then
 			if class == "Script" or class == "LocalScript" then
 				scripts = scripts or {}
 				table.insert(scripts, node)
 			end
-		elseif spatial and gui then
-			break
 		end
 	end
 	if spatial then
@@ -458,13 +480,14 @@ local function setParent(self, parent, silent, destroying)
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
 	if silent then
 		rawset(self, "__parentChanging", nil)
+		ctx.moving -= 1
 		return
 	end
 	replicate(self, "parent", parent)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
 		local signals = listening(parent, "DescendantAdded")
-		if #signals > 0 or onTag then announce(self, signals, onTag, true) end
+		if #signals > 0 or entered then announce(self, signals, entered, true) end
 		fire(parent.__signals, "ChildAdded", self)
 	end
 	if self.__className == "Tool" then updateTool(self) end
@@ -475,6 +498,7 @@ local function setParent(self, parent, silent, destroying)
 	end
 	changed(self, "Parent", parent, old)
 	rawset(self, "__parentChanging", nil)
+	ctx.moving -= 1
 	mutate(self, "parent", parent, old)
 	if scripts then
 		for _, node in scripts do self.__ctx.onScriptParented(node) end
@@ -814,10 +838,12 @@ function Methods:_rawSet(key, value, silent)
 	local kind = setKind(self.__className)
 	local old = if kind == "Spatial" then readProp(props, key) else props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
-	if key == "Health" and type(value) == "number" and self.__className == "Humanoid" then
+	local ctx = self.__ctx
+	local limited = not (ctx.receiving == self and ctx.receivingKey == key and ctx.receivingValue == value)
+	if key == "Health" and limited and type(value) == "number" and self.__className == "Humanoid" then
 		value = math.clamp(value, 0, math.max(0, props.MaxHealth))
-	elseif key == "CameraMinZoomDistance" and self.__className == "Player" then value = math.min(value, props.CameraMaxZoomDistance)
-	elseif key == "CameraMaxZoomDistance" and self.__className == "Player" then value = math.max(value, props.CameraMinZoomDistance)
+	elseif key == "CameraMinZoomDistance" and limited and self.__className == "Player" then value = math.min(value, props.CameraMaxZoomDistance)
+	elseif key == "CameraMaxZoomDistance" and limited and self.__className == "Player" then value = math.max(value, props.CameraMinZoomDistance)
 	elseif (key == "CameraType" or key == "CameraSubject") and not silent then
 		-- Handing the camera over counts even when the value stays the same.
 		rawset(self, "__userCFrame", false)
@@ -1007,48 +1033,51 @@ function Methods:TakeDamage(amount)
 	if self.Parent and self.Parent:FindFirstChildOfClass("ForceField") then return end
 	self.Health -= amount
 end
-local function relay(self, act, arg)
+local function relay(self, act, character, arg)
 	local router = self.__ctx.remoteRouter
-	if router then router:relay(self, act, arg) end
+	if router and character then router:relay(self, act, character, arg) end
 end
 local function unequip(humanoid)
 	local character = humanoid.Parent
-	if not character then return end
+	if not character then return false end
 	local services = humanoid.__ctx.vm and humanoid.__ctx.vm.services
 	local player = services and services.Players:GetPlayerFromCharacter(character)
 	local pack = player and player:FindFirstChildOfClass("Backpack")
+	local free = true
 	for _, tool in character:GetChildren() do
-		if tool.__className == "Tool" then tool.Parent = pack end
+		if tool.__className ~= "Tool" then continue end
+		if rawget(tool, "__parentChanging") then free = false end
+		tool.Parent = pack
 	end
+	return free
 end
 local function equip(humanoid, tool)
-	if not humanoid.Parent or not tool then return end
+	if not humanoid.Parent or not tool or tool.__destroyed then return end
 	unequip(humanoid)
 	tool.Parent = humanoid.Parent
 end
 function Methods:EquipTool(tool)
 	if type(tool) ~= "table" or rawget(tool, "__rbxType") ~= "Instance" or tool.__className ~= "Tool" then return end
+	local character = self.Parent
 	equip(self, tool)
-	if self.__ctx.vmRole == "client" then relay(self, equip, tool) end
+	if self.__ctx.vmRole == "client" then relay(self, equip, character, tool) end
 end
 function Methods:UnequipTools()
-	unequip(self)
-	if self.__ctx.vmRole == "client" then relay(self, unequip) end
+	local character = self.Parent
+	if unequip(self) and self.__ctx.vmRole == "client" then relay(self, unequip, character) end
 end
-local function activate(tool)
-	if rawget(tool, "__holder") and tool.Enabled then fire(tool.__signals, "Activated") end
+local function use(event)
+	local function act(tool)
+		if tool.Enabled and (tool.__ctx.vmRole == "client" or rawget(tool, "__holder")) then fire(tool.__signals, event) end
+	end
+	return function(tool)
+		local character = rawget(tool, "__holder")
+		if not character or not tool.Enabled then return end
+		act(tool)
+		relay(tool, act, character)
+	end
 end
-local function deactivate(tool)
-	if rawget(tool, "__holder") then fire(tool.__signals, "Deactivated") end
-end
-function Methods:Activate()
-	activate(self)
-	relay(self, activate)
-end
-function Methods:Deactivate()
-	deactivate(self)
-	relay(self, deactivate)
-end
+Methods.Activate, Methods.Deactivate = use("Activated"), use("Deactivated")
 function Methods:Move(dir, relative)
 	local workspace = self.__ctx.workspace
 	if relative and workspace and workspace.CurrentCamera then

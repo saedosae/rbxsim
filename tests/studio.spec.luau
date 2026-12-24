@@ -7,7 +7,8 @@ local HERE = string.match(string.gsub(debug.info(1, "s"), "\\", "/"), "^(.*)/[^/
 local PROJECT = [[{"name": "Studio", "tree": {"$className": "DataModel",
 "Workspace": {"$className": "Workspace",
 	"Floor": {"$className": "Part", "$properties": {"Anchored": true, "Size": [200, 4, 200], "Position": [0, -2, 0]}}},
-"ReplicatedStorage": {"$className": "ReplicatedStorage", "Ask": {"$className": "RemoteFunction"}},
+"ReplicatedStorage": {"$className": "ReplicatedStorage", "Ask": {"$className": "RemoteFunction"},
+	"GearTool": {"$className": "Tool", "$properties": {"RequiresHandle": false}, "Run": {"$path": "gear.client.luau"}}},
 "ServerScriptService": {"$className": "ServerScriptService", "Server": {"$path": "server"}},
 "StarterPlayer": {"$className": "StarterPlayer", "StarterPlayerScripts": {"$className": "StarterPlayerScripts", "Client": {"$path": "client"}}}}}]]
 
@@ -26,6 +27,15 @@ local DIFFERENT = {
 		["large tree ="] = "Studio splits what arrives over several packets",
 	},
 	locks = {},
+	deaths_and_calls = {},
+	npc_and_leaving = {},
+	npc_tools = {
+		["full NPC grip ="] = "Studio used an R15 avatar",
+		["parented NPC grip ="] = "Studio used an R15 avatar",
+		["full NPC equips C|"] = "a client in Studio does not equip a tool an NPC takes from a backpack, but does when it is parented",
+		["full NPC unequips C|"] = "a client in Studio does not equip a tool an NPC takes from a backpack, but does when it is parented",
+	},
+	replaced = { ["loaded again in CharacterAdded ="] = "LoadCharacter does not yield in the simulator" },
 	first_spawn = {},
 	arrival = {
 		["server respawn with tools ="] = "Studio used an R15 avatar",
@@ -36,7 +46,8 @@ local DIFFERENT = {
 local function rows(text)
 	local out = {}
 	for line in string.gmatch(string.gsub(text, "\r", ""), "[^\n]+") do
-		local name, mark, value = string.match(line, "^(.-) ([=CS]|?) ?(.*)$")
+		local name, mark, value = string.match(line, "^(.-) ([CS]|) ?(.*)$")
+		if not name then name, mark, value = string.match(line, "^(.-) (=) ?(.*)$") end
 		if name then out[name .. " " .. mark] = string.gsub(value, "%s+$", "") end
 	end
 	return out
@@ -54,6 +65,7 @@ return function(t: any)
 			local before = HERE .. name .. ".before.luau"
 			fs.writeFile(root .. "/server/init.server.luau", (if fs.isFile(before) then fs.readFile(before) else "") .. fs.readFile(HERE .. "prelude.luau") .. fs.readFile(HERE .. name .. ".luau"))
 			fs.writeFile(root .. "/client/init.client.luau", fs.readFile(HERE .. "client.luau"))
+			fs.writeFile(root .. "/gear.client.luau", "shared.ran=shared.ran or {} table.insert(shared.ran,script.Parent.Parent.ClassName)")
 			local ok, err = pcall(function()
 				for _, latency in { 0, 0.1 } do
 					local sim = SimWorld.boot(root, { players = 1, latencySeconds = latency, seed = 1, epoch = 1700000000 })

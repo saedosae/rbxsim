@@ -2547,6 +2547,184 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			t.eq(sim:getClient(1):eval(cf), sim:evalServer(cf))
 		end)
 	end)
+	t.test("Coverage: a character destroyed or replaced inside CharacterAdded", function()
+		for _, case in {
+			{ 'player:LoadCharacter()', "true true 1" },
+			{ 'local m = Instance.new("Model") Instance.new("Humanoid", m) m.Name = "Morph" player.Character = m m.Parent = workspace', "Morph true 0" },
+			{ 'char:Destroy()', "gone" },
+		} do
+			sandbox({ players = 0 }, function(sim)
+				sim:evalServer((string.gsub([[
+					shared.on = true
+					local function watch(player)
+						player.CharacterAdded:Connect(function(char)
+							if not shared.on then return end
+							shared.on = false
+							CASE
+						end)
+					end
+					game.Players.PlayerAdded:Connect(watch)
+				]], "CASE", case[1])))
+				local read = [[
+					local player = game.Players:GetPlayers()[1]
+					local char = player.Character
+					if not char or not char.Parent then return "gone" end
+					local bodies = 0
+					for _, child in workspace:GetChildren() do if child.Name == player.Name then bodies += 1 end end
+					return `{if char.Name == player.Name then "true" else char.Name} {char.Parent == workspace} {bodies}`
+				]]
+				sim:addPlayer()
+				sim:advance(0.2, 30)
+				t.eq(sim:evalServer(read), case[2], "first spawn: " .. case[1])
+				sim:evalServer("shared.on = false game.Players:GetPlayers()[1]:LoadCharacter()")
+				t.eq(sim:evalServer(read), "true true 1", "an ordinary respawn after: " .. case[1])
+				sim:evalServer("shared.on = true pcall(function() game.Players:GetPlayers()[1]:LoadCharacter() end)")
+				sim:advance(0.2, 30)
+				t.eq(sim:evalServer(read), case[2], "respawn: " .. case[1])
+				sim:assertNoErrors()
+			end)
+		end
+	end)
+	t.test("Coverage: what a late client sees belongs to the moment it was sent", function()
+		sandbox({ players = 1, latencySeconds = 0.2 }, function(sim)
+			sim:advance(0.5, 30)
+			sim:evalServer([[
+				local ref = Instance.new("ObjectValue")
+				ref.Name, ref.Parent = "Ref", workspace
+				local part = Instance.new("Part")
+				part.Name, part.Anchored, part.Parent = "Named", true, workspace
+				shared.made = Instance.new("Folder")
+				shared.made.Name = "Made"
+			]])
+			sim:advance(0.5, 30)
+			sim:getClient(1):eval([[
+				shared.seen = {}
+				workspace.Ref.Changed:Connect(function(value) table.insert(shared.seen, tostring(value)) end)
+			]])
+			sim:evalServer("workspace.Ref.Value = shared.made shared.made.Parent = workspace")
+			sim:advance(0.1, 30)
+			sim:evalServer("workspace.Ref.Value = nil")
+			sim:advance(0.5, 30)
+			t.eq(sim:getClient(1):eval("return table.concat(shared.seen, ' ')"), "Made nil")
+			sim:evalServer([[
+				local part = workspace.Named
+				part:SetAttribute("Position", 5)
+				part:SetAttribute("Rotation", 6)
+				part:AddTag("Orientation")
+			]])
+			sim:advance(0.5, 30)
+			t.eq(sim:getClient(1):eval([[
+				local part = workspace.Named
+				return `{part:GetAttribute("Position")} {part:GetAttribute("Rotation")} {part:GetAttribute("CFrame")} {part:HasTag("Orientation")}`
+			]]), "5 6 nil true")
+		end)
+	end)
+	t.test("Coverage: equipping a tool the server destroyed meanwhile keeps the one in hand", function()
+		sandbox({ players = 1, latencySeconds = 0.2 }, function(sim)
+			sim:advance(0.5, 30)
+			sim:evalServer([[
+				local player = game.Players:GetPlayers()[1]
+				for _, name in { "A", "B" } do
+					local tool = Instance.new("Tool")
+					tool.Name, tool.RequiresHandle, tool.Parent = name, false, player.Backpack
+				end
+				player.Character.Humanoid:EquipTool(player.Backpack.A)
+			]])
+			sim:advance(0.5, 30)
+			sim:getClient(1):eval("local me = game.Players.LocalPlayer me.Character.Humanoid:EquipTool(me.Backpack.B)")
+			sim:evalServer("game.Players:GetPlayers()[1].Backpack.B:Destroy()")
+			sim:advance(1, 30)
+			t.eq(sim:evalServer("return game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('Tool').Name"), "A")
+			sim:assertNoErrors()
+		end)
+	end)
+	t.test("Coverage: a tag listener hears a tree enter or leave the game once", function()
+		sandbox({ players = 0 }, function(sim)
+			t.eq(sim:evalServer([[
+				local tags, seen = game:GetService("CollectionService"), {}
+				tags:GetInstanceAddedSignal("T"):Connect(function() table.insert(seen, "+") end)
+				tags:GetInstanceRemovedSignal("T"):Connect(function() table.insert(seen, "-") end)
+				local loose, part = Instance.new("Folder"), Instance.new("Part")
+				part:AddTag("T")
+				part.Parent = loose
+				part.Parent = workspace
+				part.Parent = game:GetService("ServerStorage")
+				part.Parent = loose
+				part.Parent = nil
+				return table.concat(seen)
+			]]), "+-")
+		end)
+	end)
+	t.test("Coverage: a tool on the ground is picked up by the handle it has now", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.5, 30)
+			sim:evalServer([[
+				local tool, old = Instance.new("Tool"), Instance.new("Part")
+				tool.Name, old.Name, old.Anchored, old.Position = "Found", "Handle", true, Vector3.new(500, 5, 0)
+				old.Parent, tool.Parent = tool, workspace
+				old:Destroy()
+				local new = Instance.new("Part")
+				new.Name, new.Anchored, new.Size = "Handle", true, Vector3.new(4, 4, 4)
+				new.Position = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position
+				new.Parent = tool
+			]])
+			sim:advance(0.5, 30)
+			t.eq(sim:evalServer("return game.Players:GetPlayers()[1].Character:FindFirstChild('Found') ~= nil"), true)
+		end)
+	end)
+	t.test("Coverage: calling the server while an object arrives waits until it is in place", function()
+		for _, latency in { 0, 0.1 } do
+			sandbox({ players = 1, latencySeconds = latency }, function(sim)
+				sim:advance(0.5, 30)
+				sim:evalServer([[
+					local call = Instance.new("RemoteFunction")
+					call.Name, call.Parent = "Call", game:GetService("ReplicatedStorage")
+					call.OnServerInvoke = function(_, item)
+						item:SetAttribute("Asked", true)
+						item.Parent = workspace.Second
+						local reply = Instance.new("Folder")
+						reply.Name, reply.Parent = "Reply", item
+						return reply
+					end
+					Instance.new("Folder", workspace).Name = "First"
+					Instance.new("Folder", workspace).Name = "Second"
+				]])
+				sim:advance(0.5, 30)
+				sim:getClient(1):eval([[
+					workspace.First.ChildAdded:Connect(function(item)
+						local reply = game:GetService("ReplicatedStorage").Call:InvokeServer(item)
+						shared.got = `{reply:GetFullName()} {item:GetAttribute("Asked")}`
+					end)
+				]])
+				sim:evalServer("local item = Instance.new('Folder') item.Name = 'Item' item.Parent = workspace.First")
+				sim:advance(1, 30)
+				t.eq(sim:getClient(1):eval("return shared.got"), "Workspace.Second.Item.Reply true", latency .. " s")
+				t.eq(sim:getClient(1):eval("return #workspace.First:GetChildren()"), 0)
+				t.eq(#sim.logs, 0, "no warnings")
+			end)
+		end
+	end)
+	t.test("Coverage: a client keeps nothing for objects the server dropped without destroying", function()
+		sandbox({ players = 1 }, function(sim)
+			sim:advance(0.2, 30)
+			local client = sim:getClient(1)
+			local function count()
+				local kept = 0
+				for _ in client.serverToClient do kept += 1 end
+				return kept
+			end
+			local before = count()
+			for _ = 1, 20 do
+				sim:evalServer("for i = 1, 100 do local f = Instance.new('Folder', workspace) task.delay(0.05, function() f.Parent = nil end) end")
+				sim:advance(0.2, 30)
+			end
+			for _ = 1, 200 do
+				local junk = table.create(20000, 0)
+				junk[1] = 1
+			end
+			t.ok(count() < before + 1500, `{count() - before} of 2000 dropped objects are still held`)
+		end)
+	end)
 	t.test("Coverage: random server changes leave every client with the server's tree and no leftovers", function()
 		local largest = 0
 		for _, seed in { 1, 2, 3, 4, 5, 6, 28, 35, 159, 314, 463, 906 } do

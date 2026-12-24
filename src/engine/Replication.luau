@@ -50,15 +50,24 @@ local function pair(client,a,b)
 	client.clientToServer[b]=a
 	rawset(b,"__replicated",true)
 end
-local function property(client,src,dest,key,value)
+local function property(client,dest,key,value)
 	local mapped=transfer(value,client.serverToClient)
+	local missing=rawget(dest,"__missing")
+	if missing then missing[key]=nil end
 	if mapped==nil and isInstance(value) and not value.__destroyed then
 		local waiting=client.pendingRefs[value]
 		if not waiting then
-			waiting={}
+			waiting={n=0,refs=setmetatable({},{__mode="v"})}
 			client.pendingRefs[value]=waiting
 		end
-		table.insert(waiting,{src=src,dest=dest,key=key})
+		if not missing then
+			missing={}
+			rawset(dest,"__missing",missing)
+		end
+		local ref={dest=dest,key=key}
+		missing[key]=ref
+		waiting.n+=1
+		waiting.refs[waiting.n]=ref
 	end
 	return mapped
 end
@@ -66,8 +75,11 @@ local function resolve(client,src,dest)
 	local waiting=client.pendingRefs[src]
 	if not waiting then return end
 	client.pendingRefs[src]=nil
-	for _,ref in waiting do
-		if ref.dest.__destroyed or ref.src.__props[ref.key]~=src then continue end
+	for i=1,waiting.n do
+		local ref=waiting.refs[i]
+		local missing=ref and rawget(ref.dest,"__missing")
+		if not missing or missing[ref.key]~=ref or ref.dest.__destroyed then continue end
+		missing[ref.key]=nil
 		receive(client.ctx,ref.dest,ref.key,dest)
 	end
 end
@@ -90,6 +102,7 @@ local function build(client,item)
 	local dest=map[src]
 	if dest and dest.__destroyed then return nil end
 	if dest then
+		rawset(dest,"__missing",nil)
 		for _,child in dest:GetChildren() do
 			if rawget(child,"__replicated") then child.Parent=nil end
 		end
@@ -110,7 +123,7 @@ local function build(client,item)
 		if type(v)~="function" and not hiddenSource(k,src) then
 			-- Plain and frozen values cross unchanged; only references and tables need work.
 			if type(v)~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then dest.__props[k]=v
-			else dest.__props[k]=property(client,src,dest,k,v) end
+			else dest.__props[k]=property(client,dest,k,v) end
 		end
 	end
 	if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
@@ -134,8 +147,10 @@ local function arrive(client,items)
 		for i=2,#items do
 			if built[i] then place(built[i],map[items[i].parent]) end
 		end
+		for i=1,#items do
+			if built[i] then resolve(client,items[i].obj,built[i]) end
+		end
 		if built[1] then place(built[1],map[items[1].parent]) end
-		for i,dest in built do resolve(client,items[i].obj,dest) end
 	end
 	local first=items[1].obj
 	if first.__className=="Player" and map[first] then client.services.Players.PlayerAdded:Fire(map[first]) end
@@ -180,7 +195,7 @@ function Replication:mutate(kind,obj,key,value)
 		elseif kind=="emit" then change={kind="emit",key=key}
 		else
 			local byKey=client.merged[kind]
-			if angled[key] and (obj:IsA("BasePart") or obj:IsA("Attachment")) then key="CFrame" end
+			if kind=="prop" and angled[key] and (obj:IsA("BasePart") or obj:IsA("Attachment")) then key="CFrame" end
 			local slot=byKey[key]
 			if not slot then
 				slot={}
@@ -224,7 +239,7 @@ local function apply(change)
 		end
 		dest:Destroy()
 	elseif kind=="prop" then
-		local mapped=property(client,obj,dest,key,value)
+		local mapped=property(client,dest,key,value)
 		if change.moves then rawset(dest,"__moves",change.moves) end
 		if mapped==nil and value~=nil and key=="Character" then return end
 		if obj.__className=="WeldConstraint" and (key=="Part0" or key=="Part1") and dest.__props[key]==mapped then
@@ -245,12 +260,24 @@ local function apply(change)
 	end
 end
 
+function Replication:_apply(change)
+	self.applying=change.kind~="remote"
+	local ok,err=pcall(apply,change)
+	self.applying=false
+	if not ok then error(err,0) end
+end
+
 function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
 	self.open={}
 	for _,change in open do
 		local obj,kind=change.obj,change.kind
+		local merged=change.client.merged[kind]
+		if merged then
+			merged[change.key][obj]=nil
+			if not change.client.sent[obj] then continue end
+		end
 		if kind=="arrive" then
 			for _,item in change.items do
 				local src=item.obj
@@ -272,17 +299,15 @@ function Replication:_send()
 		elseif kind=="tag" then
 			change.value=obj.__tags[change.key]==true
 		end
-		local merged=change.client.merged[kind]
-		if merged then merged[change.key][obj]=nil end
 		table.insert(self.queue,change)
 	end
 end
 
 function Replication:join(client)
 	local server=self.world.server
-	client.sent,client.fresh,client.merged={},{},{prop={},attr={},tag={},pose={}}
-	client.pendingRefs=setmetatable({},{__mode="k"})
-	client.serverToClient,client.clientToServer,client.roots={},{},{}
+	client.fresh,client.roots,client.merged={},{},{prop={},attr={},tag={},pose={}}
+	client.sent,client.pendingRefs,client.serverToClient=setmetatable({},{__mode="k"}),setmetatable({},{__mode="k"}),setmetatable({},{__mode="k"})
+	client.clientToServer=setmetatable({},{__mode="kv"})
 	pair(client,server.game,client.game)
 	local trees={}
 	for _,name in roots do
@@ -321,10 +346,11 @@ function Replication:flushJoin(client)
 		table.insert(if change.client==client or change.at<=self.world.scheduler.now+1e-9 then due else future,change)
 	end
 	self.queue,self.head=future,1
-	for _,change in due do apply(change) end
+	for _,change in due do self:_apply(change) end
 end
 
 function Replication:flush()
+	if self.applying then return end
 	self:_send()
 	-- Sim time is monotonic and latency is fixed. Keep future entries in place.
 	local queue,now=self.queue,self.world.scheduler.now+1e-9
@@ -334,7 +360,7 @@ function Replication:flush()
 		if change.at>now then break end
 		queue[self.head]=false
 		self.head+=1
-		apply(change)
+		self:_apply(change)
 		if self.queue~=queue or #queue<tail then return end
 	end
 	if self.head>#queue then
@@ -380,6 +406,16 @@ local function callback(self,client,target,key,yieldable)
 	return target:_rawGet(key)
 end
 
+-- What arrives waits until the client is done moving an object.
+local function settle(self,client)
+	local scheduler=self.world.scheduler
+	while (self.applying or (client.ctx.moving or 0)>0) and scheduler:canYield() do
+		scheduler:defer(coroutine.running())
+		coroutine.yield()
+	end
+	self:flush()
+end
+
 local function route(self,client,remote,toServer,invoke,...)
 	assert(client and not client.removed,"Player is not connected")
 	local map=if toServer then client.clientToServer else client.serverToClient
@@ -396,7 +432,7 @@ local function route(self,client,remote,toServer,invoke,...)
 		local canWait=scheduler:canYield()
 		local yieldable=self.latency>0 and canWait
 		if yieldable then scheduler:wait(self.latency) end
-		if not toServer then self:flush() end
+		if not toServer then settle(self,client) end
 		local args=transfer(original,map)
 		local target=assert(map[remote],"Remote is not replicated: "..remote:GetFullName())
 		local results
@@ -405,8 +441,10 @@ local function route(self,client,remote,toServer,invoke,...)
 		else
 			results=table.pack(callback(self,client,target,"OnClientInvoke",canWait)(table.unpack(args,1,args.n)))
 		end
-		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
+		results=transfer(results,identity)
 		if yieldable then scheduler:wait(self.latency) end
+		if toServer then settle(self,client) end
+		local out=transfer(results,if toServer then client.serverToClient else client.clientToServer)
 		return table.unpack(out,1,out.n)
 	end
 	local function deliver()
@@ -429,22 +467,23 @@ local function route(self,client,remote,toServer,invoke,...)
 	if self.latency>0 or scheduler.depth>=8 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
 end
 
-function Replication:relay(obj,act,arg)
+function Replication:relay(obj,act,character,arg)
 	local scheduler,vm=self.world.scheduler,obj.__ctx.vm
 	if vm.role=="client" then
 		local target,other=vm.clientToServer[obj],arg and vm.clientToServer[arg]
-		if not target or vm.removed then return end
+		if not target or vm.removed or vm.player.Character~=character then return end
 		local function deliver()
 			if not vm.removed and not target.__destroyed then act(target,other) end
 		end
 		if self.latency>0 then scheduler:delay(self.latency,deliver) else scheduler:defer(deliver) end
 		return
 	end
+	local owner=self.world.server.services.Players:GetPlayerFromCharacter(character)
 	for _,client in self.world.clients do
-		if client.serverPlayer.Character~=obj.Parent then continue end
+		if owner and client.serverPlayer~=owner then continue end
 		table.insert(self.open,{kind="remote",client=client,at=scheduler.now+self.latency,deliver=function()
 			local target=client.serverToClient[obj]
-			if target and not target.__destroyed then act(target,arg) end
+			if target and not target.__destroyed then act(target) end
 		end})
 		if self.latency==0 then scheduler:defer(function() self:flush() end) end
 	end

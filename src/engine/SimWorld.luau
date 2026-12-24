@@ -111,7 +111,7 @@ local function newVM(world,role,id)
 		physicsProvider=world.physics,tweenProvider=vm.tweens,layoutProvider=vm.layout,remoteRouter=world.replication,
 		viewport=D.fromRoblox(world.opts.viewport) or V2.new(1280,720),guiInset=V2.new(0,36),render={},keys={},mouse=V2.zero,actions={},closeHandlers={},lastInputType=E.UserInputType.MouseMovement,inputMode="desktop",
 		controllerProfile="xbox",isConsole=nil,connectedPads={},padState={},touchMoveVector=V.zero,safeInsets={36,0,0,0},hapticLog={},hapticMotors={},
-		prompts=setmetatable({},{__mode="k"}),joints=setmetatable({},{__mode="k"}),moved={},promptsShown={},promptHolds={}}
+		prompts=setmetatable({},{__mode="k"}),joints=setmetatable({},{__mode="k"}),moved={},dying={},promptsShown={},promptHolds={}}
 	vm.ctx,vm.physics=ctx,world.physics
 	if role=="server" then ctx.onDied=function(humanoid) world:_respawn(humanoid.Parent) end
 	else ctx.promptInput=function(prompt,down) promptInput(vm,prompt,down) end end
@@ -420,8 +420,10 @@ local function runsHere(vm,obj)
 	if vm.role=="server" then
 		if obj.ClassName~="Script" or context==E.RunContext.Client then return false end
 		return obj:IsDescendantOf(s.ServerScriptService) or obj:IsDescendantOf(s.Workspace)
-			or (context==E.RunContext.Server and obj:IsDescendantOf(s.ReplicatedStorage)) or obj:FindFirstAncestorOfClass("Backpack")~=nil
+			or (context==E.RunContext.Server and obj:IsDescendantOf(s.ReplicatedStorage))
+			or (obj:IsDescendantOf(s.Players) and obj:FindFirstAncestorOfClass("Backpack")~=nil)
 	end
+	if obj:FindFirstAncestorOfClass("StarterGear") then return false end
 	if context==E.RunContext.Client then
 		return obj:IsDescendantOf(s.Workspace) or obj:IsDescendantOf(s.ReplicatedStorage) or obj:IsDescendantOf(s.ReplicatedFirst)
 			or obj:IsDescendantOf(vm.player)
@@ -505,7 +507,7 @@ function World:_spawn(player)
 	cloneChildren(self.server.services.StarterPlayer.StarterCharacterScripts,char)
 	self.replication:resetGui(player)
 	Instance.setCharacter(player,char,true)
-	char.Parent=self.server.workspace
+	if player.Character==char and player.Parent and not char.__destroyed then char.Parent=self.server.workspace end
 end
 
 -- Roblox respawns a dead player's character after Players.RespawnTime.
@@ -669,7 +671,11 @@ function World:addPlayer(name,userId)
 		end
 		module.Parent=player.PlayerScripts
 	end
-	local function load() self:_spawn(player) end
+	local function load()
+		self:_spawn(player)
+		local char=player.Character
+		if char and char.__destroyed then error("The Parent property of "..char.Name.." is locked, current parent: NULL, new parent Workspace",2) end
+	end
 	player:_rawSet("LoadCharacter",load)
 	player:_rawSet("LoadCharacterAsync",load)
 	player:_rawSet("GetJoinData",function() return {TeleportData=self.teleportData} end)
@@ -1163,6 +1169,8 @@ function World:step(dt)
 	for _,client in self.clients do stepWalkers(self,client,dt) end
 	self.physics:step(self.server.workspace,dt)
 	stepTouches(self,self.server,dt)
+	Instance.stepDeaths(self.server.ctx)
+	for _,client in self:getClients() do Instance.stepDeaths(client.ctx) end
 	finish("physicsMs")
 	self.scheduler:step(dt)
 	run.PostSimulation:Fire(dt)

@@ -1,0 +1,19 @@
+full NPC equips S| Npc.Ancestry N; Npc.Equipped(Instance) parent=N grip=false
+full NPC equips C| Npc.Ancestry N
+full NPC grip = Weld in RightHand collide=false
+full NPC activates S| Npc.Activated
+full NPC activates C| Npc.Activated
+full NPC deactivates S| Npc.Deactivated
+full NPC deactivates C| Npc.Deactivated
+full NPC unequips S| Npc.Unequipped parent=nil; Npc.Ancestry nil
+full NPC unequips C| Npc.Ancestry nil
+full NPC grip after = none collide=true parent=nil
+parented into a full NPC S| Npc.Ancestry N; Npc.Equipped(Instance) parent=N grip=false
+parented into a full NPC C| Npc.Ancestry N; Npc.Equipped(Mouse) parent=N grip=false
+parented NPC grip = Weld in RightHand collide=false
+player takes it S| char+Npc; Npc.Unequipped parent=Char; Npc.Ancestry Char; Npc.Equipped(Instance) parent=Char grip=false
+player takes it C| char+Npc; Npc.Unequipped parent=Char; Npc.Ancestry Char; Npc.Equipped(Mouse) parent=Char grip=false
+grips = none mine=true
+full NPC dies with a tool S| Died
+full NPC dies with a tool C|
+dead NPC grip = none parent=N

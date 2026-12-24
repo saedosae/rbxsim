@@ -1,0 +1,25 @@
+an NPC equips S| Npc.Ancestry N
+an NPC equips C| Npc.Ancestry N
+an NPC unequips S| Npc.Ancestry nil
+an NPC unequips C| Npc.Ancestry nil
+back from the NPC S| bag+Npc; Npc.Ancestry Backpack
+back from the NPC C| bag+Npc; Npc.Ancestry Backpack
+moved into an NPC on the client S|
+moved into an NPC on the client C| Npc.Ancestry N
+back again S| Npc.Ancestry nil; bag+Npc; Npc.Ancestry Backpack
+back again C| Npc.Ancestry nil; bag+Npc; Npc.Ancestry Backpack
+one part named Body =
+a primary part named Body =
+a part named Head =
+a part named Torso = Died
+changed then destroyed = T destroying; T:anc nil
+changed then unparented = T:anc nil
+changed then stored = T:anc nil
+changed, out and back = T.K=1; T:anc nil; T:anc Workspace
+child changed then destroyed = T destroying; T:anc nil; T destroying; In:anc nil; T:anc nil; In destroying; In:anc nil
+client unequips in its Deactivated S| bag+Dea; Dea.Unequipped parent=Backpack; Dea.Ancestry Backpack
+client unequips in its Deactivated C| bag+Dea; Dea.Unequipped parent=Backpack; Dea.Ancestry Backpack; Dea.Deactivated
+deactivated while disabled S|
+deactivated while disabled C|
+client deactivates while disabled S|
+client deactivates while disabled C|
