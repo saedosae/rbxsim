@@ -244,7 +244,14 @@ local function runAction(sim, token, opts)
 		return if command == "auditMap" then sim:auditMap() else sim:auditVfx()
 	elseif command == "auditGeometry" then
 		assert(arg == "" or arg == "viewports", "Expected auditGeometry or auditGeometry:viewports")
-		return sim:auditGeometry(if arg == "viewports" then { viewportsOnly = true } else nil)
+		local rep = sim:auditGeometry(if arg == "viewports" then { viewportsOnly = true } else nil)
+		rep._serverReport = nil
+		rep.issues = Json.array(rep.issues or {})
+		rep.targets = Json.array(rep.targets or {})
+		for _, tgt in rep.targets do
+			tgt.findings = Json.array(tgt.findings or {})
+		end
+		return rep
 	elseif command == "auditAnim" then
 		local fields = string.split(arg, ":")
 		local path = trim(fields[1]):gsub("/", "."):gsub("^game%.", ""):gsub("^[Ww]orkspace%.", "")

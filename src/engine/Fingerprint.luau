@@ -37,6 +37,36 @@ function Fingerprint.ui(resolution, issue): string
 	return string.format("ui|%s|%s|%s", Fingerprint.resolution(resolution), tostring(issue.kind or "?"), tostring(issue.path or "?"))
 end
 
+local function label(value): string?
+	if type(value) ~= "string" then return nil end
+	local trimmed = value:match("^%s*(.-)%s*$")
+	return if trimmed ~= "" then trimmed else nil
+end
+
+function Fingerprint.geom(issue): string
+	local target = label(issue.target) or label(issue.viewport) or label(issue.scope) or "Workspace"
+	local a = label(issue.nameA) or label(issue.a)
+	local b = label(issue.nameB) or label(issue.b)
+	local subject
+	if a and b then
+		subject = if b < a then b .. "&" .. a else a .. "&" .. b
+	else
+		local detail = label(issue.detail)
+		subject = a or b or label(issue.part) or label(issue.summary)
+			or (if detail then (detail:gsub("%-?%d+%.?%d*", "#")) else nil)
+			or label(issue.path) or "?"
+	end
+	local fp = string.format("geom|%s|%s|%s", target, tostring(issue.kind or "geom"), subject)
+	if issue.severity ~= nil and issue.severity ~= "error" then
+		fp ..= "|" .. tostring(issue.severity)
+	end
+	local resolution = issue.resolution or issue.device
+	if resolution ~= nil then
+		fp ..= "|" .. Fingerprint.resolution(resolution)
+	end
+	return fp
+end
+
 local function waitParent(entry): string
 	if entry.parentPath then return tostring(entry.parentPath) end
 	local parent = entry.parent
@@ -75,6 +105,10 @@ end
 
 function Fingerprint.tagWaits(waits)
 	return Fingerprint.stamp(waits, Fingerprint.wait)
+end
+
+function Fingerprint.tagGeomIssues(issues)
+	return Fingerprint.stamp(issues, Fingerprint.geom)
 end
 
 local function defaultFp(entry): string
@@ -132,7 +166,7 @@ local function byFingerprint(a, b) return a.fingerprint < b.fingerprint end
 
 -- audits: { { resolution = "WxH" | {w,h}, issues = {...} } } (gate's `audits`), or a flat array of
 -- issues that already carry `.fingerprint`. waits: hanging-wait entries (raw or inspect-shaped).
-function Fingerprint.serializeBaseline(meta, audits, waits): string
+function Fingerprint.serializeBaseline(meta, audits, waits, geom): string
 	local ui = Json.array()
 	for _, audit in audits or {} do
 		if audit.issues then
@@ -171,7 +205,20 @@ function Fingerprint.serializeBaseline(meta, audits, waits): string
 	for _, row in waitRows do row._baseFp = nil end
 	table.sort(ui, byFingerprint)
 	table.sort(waitRows, byFingerprint)
-	return Json.encode({ version = Fingerprint.BASELINE_VERSION, meta = meta or {}, ui = ui, waits = waitRows }, true)
+	local geomRows = nil
+	if geom then
+		geomRows = Json.array()
+		local seen = {}
+		for _, entry in geom do
+			local fp = if type(entry) == "string" then entry else entry.fingerprint or Fingerprint.geom(entry)
+			if not seen[fp] then
+				seen[fp] = true
+				table.insert(geomRows, fp)
+			end
+		end
+		table.sort(geomRows)
+	end
+	return Json.encode({ version = Fingerprint.BASELINE_VERSION, meta = meta or {}, ui = ui, waits = waitRows, geom = geomRows }, true)
 end
 
 -- Returns baseline, nil on success or nil, errorMessage. baseline = { version, meta, ui = set,
@@ -215,8 +262,9 @@ function Fingerprint.parseBaseline(jsonStr: string)
 		end
 		return out
 	end
-	local okRows, uiEntries, waitEntries = pcall(function()
-		return rows(decoded.ui, "ui"), rows(decoded.waits, "waits")
+	local okRows, uiEntries, waitEntries, geomEntries = pcall(function()
+		return rows(decoded.ui, "ui"), rows(decoded.waits, "waits"),
+			if decoded.geom ~= nil then rows(decoded.geom, "geom") else nil
 	end)
 	if not okRows then return nil, tostring(uiEntries) end
 	return {
@@ -226,6 +274,8 @@ function Fingerprint.parseBaseline(jsonStr: string)
 		waits = Fingerprint.index(waitEntries),
 		uiEntries = uiEntries,
 		waitEntries = waitEntries,
+		geom = if geomEntries then Fingerprint.index(geomEntries) else nil,
+		geomEntries = geomEntries,
 	}, nil
 end
 

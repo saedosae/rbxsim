@@ -19,6 +19,21 @@ from render import flicker_diff_images  # noqa: E402
 
 
 def build_bundle_luau(action="run", opts_lua="{}"):
+    if action == "clear":
+        overlay_src = GEOM_OVERLAY_LUAU.read_text(encoding="utf-8")
+        return "\n".join([
+            "--!nonstrict",
+            "local ov = _G.__GeomOverlayModule",
+            "if not ov then",
+            "ov = (function()",
+            overlay_src,
+            "end)()",
+            "end",
+            "local n = ov.clearMarkers()",
+            "local msg = '__GEOM_STUDIO_CLEAR__' .. tostring(n)",
+            "print(msg)",
+            "return msg",
+        ]) + "\n"
     audit_src = GEOM_AUDIT_LUAU.read_text(encoding="utf-8")
     overlay_src = GEOM_OVERLAY_LUAU.read_text(encoding="utf-8")
     parts = [
@@ -35,12 +50,9 @@ def build_bundle_luau(action="run", opts_lua="{}"):
     ]
     if action == "run":
         parts.append(f"local res = GeomOverlay.runPlaySoloAudit({opts_lua})")
-        parts.append("print('__GEOM_STUDIO_JSON__' .. HttpService:JSONEncode(res))")
-        parts.append("return res")
-    elif action == "clear":
-        parts.append("local n = GeomOverlay.clearMarkers()")
-        parts.append("print('__GEOM_STUDIO_CLEAR__' .. tostring(n))")
-        parts.append("return n")
+        parts.append("local encoded = '__GEOM_STUDIO_JSON__' .. HttpService:JSONEncode(res)")
+        parts.append("print(encoded)")
+        parts.append("return encoded")
     return "\n".join(parts) + "\n"
 
 
@@ -104,11 +116,28 @@ def stitch_strip(paths, labels, out_path):
     return str(out_path)
 
 
-def execute_luau_file(studio_id, dm, script_text, tmp_dir, name):
+def execute_luau_file(hwnd, studio_id, dm, script_text, tmp_dir, name, wait_dm=30):
     luau_path = Path(tmp_dir) / name
     luau_path.write_text(script_text, encoding="utf-8")
-    proc = run_cmd(["studioctl", "luau", "--studio-id", str(studio_id), "--dm", dm, "-f", str(luau_path)])
+    cmd = ["studioctl", "luau", "--studio", str(hwnd), "--studio-id", str(studio_id), "--dm", dm, "-f", str(luau_path)]
+    if dm in ("client", "server"):
+        cmd.extend(["--wait-dm", str(wait_dm)])
+    proc = run_cmd(cmd)
     return proc.stdout + "\n" + proc.stderr
+
+
+def extract_viewport_region(panels_data):
+    panel_list = panels_data.get("panels") if isinstance(panels_data, dict) else None
+    if isinstance(panel_list, list):
+        for p in panel_list:
+            if isinstance(p, dict) and str(p.get("name", "")).lower() == "viewport":
+                rect = p.get("rect")
+                if isinstance(rect, list) and len(rect) == 4 and rect[2] > 0 and rect[3] > 0:
+                    return ["--region", f"{rect[0]},{rect[1]},{rect[2]},{rect[3]}"]
+    vp_rect = panels_data.get("viewport") or panels_data.get("Viewport") if isinstance(panels_data, dict) else None
+    if isinstance(vp_rect, dict) and all(k in vp_rect for k in ("x", "y", "w", "h")):
+        return ["--region", f"{vp_rect['x']},{vp_rect['y']},{vp_rect['w']},{vp_rect['h']}"]
+    return ["--panel", "viewport"]
 
 
 def run_studio_check(args):
@@ -127,11 +156,13 @@ def run_studio_check(args):
     hwnd = None
     studio_id = None
     play_started = False
+    scratch_stem = None
     try:
         place_path = args.place
         if args.project and not place_path:
             proj = Path(args.project).resolve()
-            built = Path(tmp_dir) / f"studioctl-scratch-{proj.name}.rbxlx"
+            stamp = f"{os.getpid()}-{int(time.time())}"
+            built = Path(tmp_dir) / f"studioctl-scratch-{proj.name}-{stamp}.rbxlx"
             manifest = proj if proj.is_file() else proj / "default.project.json"
             run_cmd(["rojo", "build", str(manifest), "-o", str(built)])
             place_path = str(built)
@@ -140,6 +171,7 @@ def run_studio_check(args):
         if place_path:
             if "studioctl-scratch-" not in Path(place_path).name:
                 raise RuntimeError("Safety refusal: studio_geom_check only launches studioctl-scratch-* places")
+            scratch_stem = Path(place_path).stem.lower()
             launch_cmd.extend(["--place", place_path])
         else:
             launch_cmd.append("--scratch")
@@ -150,26 +182,39 @@ def run_studio_check(args):
         if not hwnd or not studio_id:
             raise RuntimeError(f"Failed to acquire scratch Studio HWND and studio_id: {launched}")
 
-        run_cmd(["studioctl", "mcp", "call", "start_stop_play", "is_start=true", f"studio_id={studio_id}"])
+        run_cmd(["studioctl", "mcp", "call", "--studio", str(hwnd), "--studio-id", str(studio_id),
+                 "start_stop_play", "is_start=true"])
         play_started = True
         time.sleep(args.boot_wait)
 
         panels = studioctl_json(["panels", "--studio", str(hwnd)])
-        vp_rect = panels.get("viewport") or panels.get("Viewport")
-        region_args = []
-        if isinstance(vp_rect, dict) and all(k in vp_rect for k in ("x", "y", "w", "h")):
-            region_args = ["--region", f"{vp_rect['x']},{vp_rect['y']},{vp_rect['w']},{vp_rect['h']}"]
-        else:
-            region_args = ["--panel", "viewport"]
+        region_args = extract_viewport_region(panels)
 
         opts_lua = "{ allViewports = " + ("true" if args.all_viewports else "false") + ", stageAllViewports = " + ("true" if args.stage_all_viewports else "false") + " }"
-        out_text = execute_luau_file(studio_id, "client", build_bundle_luau("run", opts_lua), tmp_dir, "run_audit.luau")
+        out_text = execute_luau_file(hwnd, studio_id, "client", build_bundle_luau("run", opts_lua), tmp_dir, "run_audit.luau")
         audit_data = parse_marker_json(out_text)
         if audit_data is None:
-            console = run_cmd(["studioctl", "mcp", "call", "get_console_output", f"studio_id={studio_id}"], check=False)
+            console = run_cmd(["studioctl", "mcp", "call", "--studio", str(hwnd), "--studio-id", str(studio_id),
+                               "get_console_output"], check=False)
             audit_data = parse_marker_json(console.stdout)
         if audit_data is None:
-            raise RuntimeError("No __GEOM_STUDIO_JSON__ output returned from Play Solo client DM")
+            raise RuntimeError(f"No __GEOM_STUDIO_JSON__ output returned from Play Solo client DM:\n{out_text[:800]}")
+
+        world_shots = []
+        world_findings = (audit_data.get("world") or {}).get("findings") or []
+        if world_findings:
+            first_at = next((f.get("at") for f in world_findings if f.get("at")), None)
+            if first_at:
+                cam_pos = [first_at[0] + 8.0, first_at[1] + 3.5, first_at[2] + 10.0]
+                execute_luau_file(
+                    hwnd, studio_id, "client",
+                    build_camera_step_luau(cam_pos, first_at, 0.0, 50),
+                    tmp_dir, "world_focus.luau",
+                )
+                time.sleep(0.3)
+                world_png = out_dir / "world_markers.png"
+                run_cmd(["studioctl", "shot", "--studio", str(hwnd), *region_args, "-o", str(world_png)])
+                world_shots.append(str(world_png))
 
         stage_strips = []
         for idx, stage in enumerate(audit_data.get("stages") or []):
@@ -178,7 +223,7 @@ def run_studio_check(args):
             for cam in stage.get("cameras") or []:
                 deg = cam["angle"]
                 execute_luau_file(
-                    studio_id, "client",
+                    hwnd, studio_id, "client",
                     build_camera_step_luau(cam["pos"], cam["lookAt"], 0.0, cam.get("fov", 50)),
                     tmp_dir, f"stage_{idx}_{deg}.luau",
                 )
@@ -194,6 +239,11 @@ def run_studio_check(args):
 
         flicker_results = []
         if args.flicker_check:
+            execute_luau_file(
+                hwnd, studio_id, "client",
+                "local ov = _G.__GeomOverlayModule\nif ov and ov.setWorldMarkersVisible then ov.setWorldMarkersVisible(false) end\nreturn true\n",
+                tmp_dir, "hide_world_markers.luau",
+            )
             targets = []
             for target in (audit_data.get("unsupportedTargets") or [])[:args.max_flicker_targets]:
                 targets.append({
@@ -210,14 +260,14 @@ def run_studio_check(args):
                         "kind": args.flicker_mode,
                         "name": stage["name"],
                         "stage": stage["name"],
-                        "pivot": stage["center"],
+                        "pivot": stage.get("pivot") or stage["center"],
                         "pos": cams[0]["pos"],
                         "lookAt": cams[0]["lookAt"],
                         "fov": cams[0].get("fov", 50),
                     })
             for f_idx, t in enumerate(targets):
                 execute_luau_file(
-                    studio_id, "client",
+                    hwnd, studio_id, "client",
                     build_camera_step_luau(t["pos"], t["lookAt"], 0.0, t["fov"]),
                     tmp_dir, f"flicker_{f_idx}_a.luau",
                 )
@@ -226,13 +276,13 @@ def run_studio_check(args):
                 run_cmd(["studioctl", "shot", "--studio", str(hwnd), *region_args, "-o", str(png_a)])
                 if t["kind"] == "turntable" and t.get("stage"):
                     execute_luau_file(
-                        studio_id, "client",
+                        hwnd, studio_id, "client",
                         build_turntable_step_luau(t["stage"], t["pivot"], args.turntable_step_deg),
                         tmp_dir, f"flicker_{f_idx}_b.luau",
                     )
                 else:
                     execute_luau_file(
-                        studio_id, "client",
+                        hwnd, studio_id, "client",
                         build_camera_step_luau(t["pos"], t["lookAt"], args.nudge_studs, t["fov"]),
                         tmp_dir, f"flicker_{f_idx}_b.luau",
                     )
@@ -241,7 +291,7 @@ def run_studio_check(args):
                 run_cmd(["studioctl", "shot", "--studio", str(hwnd), *region_args, "-o", str(png_b)])
                 if t["kind"] == "turntable" and t.get("stage"):
                     execute_luau_file(
-                        studio_id, "client",
+                        hwnd, studio_id, "client",
                         build_turntable_step_luau(t["stage"], t["pivot"], -args.turntable_step_deg),
                         tmp_dir, f"flicker_{f_idx}_restore.luau",
                     )
@@ -252,23 +302,37 @@ def run_studio_check(args):
                 diff["mode"] = t["kind"]
                 flicker_results.append(diff)
 
-        execute_luau_file(studio_id, "client", build_bundle_luau("clear"), tmp_dir, "clear_markers.luau")
+        clear_out = execute_luau_file(hwnd, studio_id, "client", build_bundle_luau("clear"), tmp_dir, "clear_markers.luau")
 
         report = {
             "ok": bool(audit_data.get("ok")) and not any(r.get("flickerDetected") for r in flicker_results),
             "audit": audit_data,
+            "worldShots": world_shots,
             "stageStrips": stage_strips,
             "flickerChecks": flicker_results,
+            "clearedOutput": clear_out.strip(),
         }
         report_path = out_dir / "studio_geom_report.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps({"ok": report["ok"], "report": str(report_path),
+                          "worldShots": len(world_shots),
                           "stageStrips": len(stage_strips), "flickerChecks": len(flicker_results)}))
         return 0 if report["ok"] else 1
     finally:
-        if play_started and studio_id:
+        if play_started and hwnd and studio_id:
             try:
-                run_cmd(["studioctl", "mcp", "call", "start_stop_play", "is_start=false", f"studio_id={studio_id}"], check=False)
+                run_cmd(["studioctl", "mcp", "call", "--studio", str(hwnd), "--studio-id", str(studio_id),
+                         "start_stop_play", "is_start=false"], check=False)
+            except Exception:
+                pass
+        if not hwnd and scratch_stem:
+            try:
+                listed = studioctl_json(["app", "list"])
+                for w in listed.get("windows") or []:
+                    title = str(w.get("title") or "").lower()
+                    if scratch_stem in title and w.get("hwnd"):
+                        hwnd = w["hwnd"]
+                        break
             except Exception:
                 pass
         if hwnd:

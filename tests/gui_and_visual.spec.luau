@@ -1083,6 +1083,9 @@ return function(t)
 			t.eq(page.statusCode, 200)
 			t.contains(page.headers["content-type"], "text/html")
 			t.contains(string.lower(page.body), "<html")
+			t.contains(page.body, 'id="btnGeomHighlight"')
+			t.contains(page.body, '"&geom=1"')
+			t.contains(page.body, '"?geom=1"')
 
 			-- state
 			local res, state = request("GET", url .. "/api/state")
@@ -1110,8 +1113,22 @@ return function(t)
 			t.eq(snap.version, 2)
 			t.eq(snap.meta.view, "client:1")
 			t.eq(snap.meta.viewport, { 1280, 720 })
+			t.eq(snap.geomOverlay, nil)
+			local geomRes, geomSnap = request("GET", url .. "/api/snapshot?view=client:1&geom=1")
+			t.eq(geomRes.statusCode, 200)
+			t.eq(geomSnap.meta, snap.meta)
+			t.eq(#geomSnap.parts, #snap.parts)
+			t.eq(type(geomSnap.geomOverlay.gap), "number")
+			t.eq(type(geomSnap.geomOverlay.componentClipParts), "table")
+			t.eq(type(geomSnap.geomOverlay.turntableClipParts), "table")
+			local _, serverGeom = request("GET", url .. "/api/snapshot?view=server&geom=true")
+			t.eq(serverGeom.meta.view, "server")
+			t.ok(serverGeom.geomOverlay)
+			local _, disabledGeom = request("GET", url .. "/api/snapshot?view=client:1&geom=0")
+			t.eq(disabledGeom.geomOverlay, nil)
 			local _, serverSnap = request("GET", url .. "/api/snapshot?view=server")
 			t.eq(serverSnap.meta.view, "server")
+			t.eq(serverSnap.geomOverlay, nil)
 			t.ok(#serverSnap.parts >= 4)
 			local _, tree = request("GET", url .. "/api/tree?view=server&root=DataModel&depth=1")
 			t.eq(tree.className, "DataModel")
@@ -1718,6 +1735,7 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		})
 		local live = SimWorld.boot(root, { players = 1 })
 		local capturedCount = 0
+		local captureOptions
 		local server = Server.start(live, {
 			port = 0,
 			fps = 30,
@@ -1726,8 +1744,9 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			reboot = function()
 				return SimWorld.boot(root, { players = 1 })
 			end,
-			onCapture = function(_, view)
+			onCapture = function(_, view, options)
 				capturedCount += 1
+				captureOptions = options
 				return root .. "/_preview/snap_" .. tostring(capturedCount) .. "_" .. tostring(view) .. ".png"
 			end,
 		})
@@ -1738,6 +1757,18 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			t.eq(capRes.statusCode, 200)
 			t.eq(capBody.ok, true)
 			t.contains(capBody.path, "snap_1_")
+			t.eq(captureOptions, nil)
+			local queryCapture = request("POST", server.url .. "/api/control?geom=1", { action = "capture" })
+			t.eq(queryCapture.statusCode, 200)
+			t.eq(captureOptions.highlightGeom, true)
+			t.eq(captureOptions.snapshot.meta.view, "client:1")
+			t.ok(captureOptions.snapshot.geomOverlay)
+			local queryOptions = captureOptions
+			local bodyCapture = request("POST", server.url .. "/api/control", { action = "capture", highlightGeom = true })
+			t.eq(bodyCapture.statusCode, 200)
+			t.ok(captureOptions ~= queryOptions)
+			t.eq(captureOptions.highlightGeom, true)
+			t.ok(captureOptions.snapshot.geomOverlay)
 
 			fs.writeFile(root .. "/src/server/Scene.server.luau", SCENE .. "\nworkspace:SetAttribute('Tag', 2)")
 			local stAfter

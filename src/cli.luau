@@ -539,7 +539,7 @@ thumbstick_overlap. --json reports them under deviceMatrix.
 Fails on: analyze errors (--analyze), a failed scenario/act, runtime errors, new UI issues (--strict-ui),
 new hanging waits (--strict-waits), perf budget breaches (--strict-perf), diff regressions (--diff-overlay),
 or fuzz crashes (--fuzz-remotes). --strict includes UI and waits. Only --strict-map fails on map issues.
---audit-vfx fails on errors. --strict-geometry fails on geometry errors (severity == "error" only).
+--audit-vfx fails on errors. --strict-geometry fails on new geometry errors (severity == "error" only).
 The 255 Highlight hard cap applies even without --strict-perf.
 Always fails on: a syntax error in any mapped script (also one nobody requires), an --overlay that maps no file
 into the project, no script running at all, and --timeout S (default 600; add --isolate to get the script's name).
@@ -1228,19 +1228,35 @@ function commands.capture(parsed): number
 	end
 	assert(sheetCount <= 1, "Choose one contact sheet per capture")
 	if viewportSheet then
-		local scenes = Snapshot.captureViewportScenes(sim, {
-			allViewports = parsed.opts["all-viewports"] == true,
-		})
-		if #scenes == 0 then
-			local msg = "no populated ViewportFrames found (pass --act to open preview UI or --all-viewports)"
+		local resolvedView = view or Snapshot.defaultView(sim)
+		local _, viewKind, clientIdx = Snapshot.resolveVM(sim, resolvedView)
+		if viewKind == "server" then
+			local msg = "--viewport-sheet requires a client view (got --view server)"
 			local summary = summarize(sim, parsed)
 			if parsed.opts.json then
-				emitJson({ ok = false, viewports = 0, frames = 0, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
+				emitJson({ ok = false, viewports = 0, totalViewports = 0, truncated = false, frames = 0, view = resolvedView, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
 			else
 				print("rbxsim capture: " .. msg)
 			end
 			return 1
 		end
+		local scenes = Snapshot.captureViewportScenes(sim, {
+			allViewports = parsed.opts["all-viewports"] == true,
+			client = clientIdx or 1,
+		})
+		if #scenes == 0 then
+			local msg = "no populated ViewportFrames found (pass --act to open preview UI or --all-viewports)"
+			local summary = summarize(sim, parsed)
+			if parsed.opts.json then
+				emitJson({ ok = false, viewports = 0, totalViewports = 0, truncated = false, frames = 0, view = resolvedView, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
+			else
+				print("rbxsim capture: " .. msg)
+			end
+			return 1
+		end
+		local maxVp = tonumber(parsed.opts.frames) or 16
+		local renderedVp = math.min(#scenes, math.max(1, maxVp))
+		local truncatedVp = #scenes > renderedVp
 		for _, scene in scenes do
 			table.insert(lines, serde.encode("json", scene))
 		end
@@ -1258,9 +1274,11 @@ function commands.capture(parsed): number
 		if parsed.opts.json then
 			emitJson({
 				ok = r.ok,
-				viewports = #scenes,
-				frames = #scenes * 4,
-				view = view or Snapshot.defaultView(sim),
+				viewports = renderedVp,
+				totalViewports = #scenes,
+				truncated = truncatedVp,
+				frames = renderedVp * 4,
+				view = resolvedView,
 				viewportSheet = viewportSheet,
 				highlightGeom = highlightGeom,
 				errors = summary.errors,
@@ -1275,7 +1293,8 @@ function commands.capture(parsed): number
 			return 1
 		end
 		print("[rbxsim] wrote " .. viewportSheet)
-		print(string.format("[rbxsim] %d viewport(s) (%d turntable tiles), %d error(s)", #scenes, #scenes * 4, #summary.errors))
+		local truncNote = if truncatedVp then string.format(" (truncated from %d)", #scenes) else ""
+		print(string.format("[rbxsim] %d viewport(s) (%d turntable tiles)%s, %d error(s)", renderedVp, renderedVp * 4, truncNote, #summary.errors))
 		return 0
 	end
 	if mapSheet then
@@ -1372,8 +1391,7 @@ function commands.serve(parsed): number
 		reboot = function()
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed))
 		end,
-		-- Viewer "Snap" button: writes <project>/_preview/snap_<n>.png at the live viewport size.
-		onCapture = function(liveSim, view)
+		onCapture = function(liveSim, view, captureOpts)
 			local base = normProj
 			if fs.isFile(base) then
 				base = string.match(base, "^(.*)/[^/]*$") or "."
@@ -1387,7 +1405,16 @@ function commands.serve(parsed): number
 				n += 1
 			end
 			local outPath = string.format("%s/snap_%d.png", dir, n)
-			local res = captureOne(liveSim, outPath, { view = view })
+			local capOpts: any = { view = view }
+			if type(captureOpts) == "table" and captureOpts.highlightGeom == true then
+				capOpts.highlightGeom = true
+				if type(captureOpts.snapshot) == "table" then
+					local snapPath = string.gsub(outPath, "%.png$", "") .. string.format(".%08x.snapshot.json", math.random(0, 0x7ffffffe))
+					fs.writeFile(snapPath, serde.encode("json", captureOpts.snapshot))
+					capOpts.snapshot = snapPath
+				end
+			end
+			local res = captureOne(liveSim, outPath, capOpts)
 			if not res.ok then
 				error("snap render failed: " .. string.sub(tostring(res.stderr or ""), 1, 300))
 			end
@@ -2049,7 +2076,75 @@ local function runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
 	return audits, matrix, total, responsiveGeom
 end
 
-local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
+local function mergeResponsiveGeom(geomAudit: any, responsiveGeom: { any })
+	local seenKey = {}
+	local function findingKey(f)
+		return string.format("%s|%s|%s|%s|%s",
+			tostring(f.target or ""), tostring(f.kind or ""),
+			tostring(f.nameA or ""), tostring(f.nameB or ""), tostring(f.detail or ""))
+	end
+	for _, f in geomAudit.issues do
+		seenKey[findingKey(f)] = true
+	end
+	local respRows = Json.array()
+	for _, entry in responsiveGeom do
+		local rep = entry.report
+		local newErrors, newWarnings = 0, 0
+		for _, f in rep.issues do
+			local k = findingKey(f)
+			if not seenKey[k] then
+				seenKey[k] = true
+				local row = table.clone(f)
+				row.resolution = entry.resolution
+				table.insert(geomAudit.issues, row)
+				geomAudit.counts[f.kind] = (geomAudit.counts[f.kind] or 0) + 1
+				if f.severity == "error" then
+					geomAudit.errors += 1
+					newErrors += 1
+					geomAudit.ok = false
+				else
+					geomAudit.warnings += 1
+					newWarnings += 1
+				end
+				geomAudit.total += 1
+			end
+		end
+		table.insert(respRows, {
+			resolution = entry.resolution,
+			device = entry.device,
+			viewportsPopulated = rep.viewportsPopulated,
+			errors = rep.errors,
+			warnings = rep.warnings,
+			newErrors = newErrors,
+			newWarnings = newWarnings,
+			cameraUnavailable = rep.cameraUnavailable,
+		})
+	end
+	geomAudit.responsiveViewports = respRows
+	local budgetPart = if (geomAudit.skippedBudget or 0) > 0 then string.format(", budget_skip=%d", geomAudit.skippedBudget) else ""
+	geomAudit.summary = string.format(
+		"%d checked (%d unsupported, %d parked, %d vp_skip, %d no_cam%s), viewports=%d/%d (visible=%d), %d errors, %d warnings",
+		geomAudit.checked or 0,
+		geomAudit.unsupported or 0,
+		geomAudit.skippedParked or 0,
+		geomAudit.skippedViewport or 0,
+		geomAudit.cameraUnavailable or 0,
+		budgetPart,
+		geomAudit.viewportsPopulated or 0,
+		geomAudit.viewportsTotal or 0,
+		geomAudit.viewportsVisible or 0,
+		geomAudit.errors or 0,
+		geomAudit.warnings or 0
+	)
+	Json.array(geomAudit.issues)
+	Json.array(geomAudit.targets)
+	for _, t in geomAudit.targets do
+		Json.array(t.findings)
+	end
+	Fingerprint.tagGeomIssues(geomAudit.issues)
+end
+
+local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean, geomOpts: any?): (any, { any }, { any }, { any }?)
 	local baseParsed = {
 		opts = parsed.opts,
 		lists = (function()
@@ -2074,10 +2169,13 @@ local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, 
 		error("baseline --act failed: " .. tostring(baseAct.error or "unknown error"), 0)
 	end
 	sim:endMeasuredWindow()
-	local audits = runAudits(sim, resolutions, mobileTouch, devicePlan(parsed))
+	local geomAudit = if geomOpts then sim:auditGeometry(geomOpts) else nil
+	if geomAudit then geomAudit._serverReport = nil end
+	local audits, _, _, responsiveGeom = runAudits(sim, resolutions, mobileTouch, devicePlan(parsed), geomOpts)
+	if geomAudit then mergeResponsiveGeom(geomAudit, responsiveGeom) end
 	local waits = loadAgentTools().pendingWaits(sim)
 	Fingerprint.tagWaits(waits)
-	return sim, audits, waits
+	return sim, audits, waits, if geomAudit then geomAudit.issues else nil
 end
 
 -- Builds an in-memory baseline set (fingerprint -> entry) from tagged audits and waits.
@@ -2354,57 +2452,7 @@ function commands.gate(parsed): number
 	if mapAudit then Json.array(mapAudit.issues) end
 	if vfxAudit then Json.array(vfxAudit.issues) end
 	local audits, deviceMatrix, totalUiIssues, responsiveGeom = runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
-	if geomAudit then
-		local seenKey = {}
-		local function findingKey(f)
-			return string.format("%s|%s|%s|%s|%s",
-				tostring(f.target or ""), tostring(f.kind or ""),
-				tostring(f.nameA or ""), tostring(f.nameB or ""), tostring(f.detail or ""))
-		end
-		for _, f in geomAudit.issues do
-			seenKey[findingKey(f)] = true
-		end
-		local respRows = Json.array()
-		for _, entry in responsiveGeom do
-			local rep = entry.report
-			local newErrors, newWarnings = 0, 0
-			for _, f in rep.issues do
-				local k = findingKey(f)
-				if not seenKey[k] then
-					seenKey[k] = true
-					local row = table.clone(f)
-					row.resolution = entry.resolution
-					table.insert(geomAudit.issues, row)
-					geomAudit.counts[f.kind] = (geomAudit.counts[f.kind] or 0) + 1
-					if f.severity == "error" then
-						geomAudit.errors += 1
-						newErrors += 1
-						geomAudit.ok = false
-					else
-						geomAudit.warnings += 1
-						newWarnings += 1
-					end
-					geomAudit.total += 1
-				end
-			end
-			table.insert(respRows, {
-				resolution = entry.resolution,
-				device = entry.device,
-				viewportsPopulated = rep.viewportsPopulated,
-				errors = rep.errors,
-				warnings = rep.warnings,
-				newErrors = newErrors,
-				newWarnings = newWarnings,
-				cameraUnavailable = rep.cameraUnavailable,
-			})
-		end
-		geomAudit.responsiveViewports = respRows
-		Json.array(geomAudit.issues)
-		Json.array(geomAudit.targets)
-		for _, t in geomAudit.targets do
-			Json.array(t.findings)
-		end
-	end
+	if geomAudit then mergeResponsiveGeom(geomAudit, responsiveGeom) end
 
 	local summary = summarize(sim, parsed)
 	local syntaxErrors = findSyntaxErrors(sim)
@@ -2443,10 +2491,11 @@ function commands.gate(parsed): number
 
 	-- Baseline resolution (--baseline none|boot|FILE|auto-discovered).
 	local baselineSet, baselineSource = nil, nil
-	local baseSim, baseAudits, baseWaits = nil, nil, nil
+	local baseSim, baseAudits, baseWaits, baseGeom = nil, nil, nil, nil
 	local function ensureBaselineSim()
 		if baseSim then return end
-		baseSim, baseAudits, baseWaits = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resolutions, mobileTouch, noTelemetry)
+		baseSim, baseAudits, baseWaits, baseGeom = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resolutions, mobileTouch, noTelemetry,
+			if parsed.opts.baseline == "boot" then geomOpts else nil)
 	end
 	local baselineFile = parsed.opts.baseline
 	if baselineFile == "none" then
@@ -2457,6 +2506,7 @@ function commands.gate(parsed): number
 		end
 		ensureBaselineSim()
 		baselineSet = baselineSetFrom(baseAudits, baseWaits)
+		if baseGeom then baselineSet.geom = Fingerprint.index(baseGeom) end
 		baselineSource = "boot"
 	elseif baselineFile then
 		local normBase = normalize(baselineFile)
@@ -2467,7 +2517,7 @@ function commands.gate(parsed): number
 		if not parsedBaseline then
 			error(berr, 0)
 		end
-		baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+		baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits, geom = parsedBaseline.geom }
 		baselineSource = normBase:match("[^/]+$") or normBase
 	else
 		local _, projectRoot = ProjectLoader.resolveProjectManifest(projectPath)
@@ -2477,7 +2527,7 @@ function commands.gate(parsed): number
 			if not parsedBaseline then
 				error(berr, 0)
 			end
-			baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+			baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits, geom = parsedBaseline.geom }
 			baselineSource = "auto"
 		end
 	end
@@ -2509,6 +2559,16 @@ function commands.gate(parsed): number
 		end
 	end
 
+	local geomPartition = if geomAudit
+		then Fingerprint.partition(geomAudit.issues, baselineSet and baselineSet.geom or {})
+		else nil
+	local newGeomErrors = 0
+	if geomPartition then
+		for _, finding in geomPartition.new do
+			if finding.severity == "error" then newGeomErrors += 1 end
+		end
+	end
+
 	if writeBaseline then
 		local normOut = normalize(writeBaseline)
 		local parent = normOut:match("^(.*)/[^/]+$")
@@ -2516,7 +2576,7 @@ function commands.gate(parsed): number
 			fs.writeDir(parent)
 		end
 		local meta = { project = projectPath, devicePlan = Json.array(plan), resolutions = resSpec, seconds = seconds, generatedAt = os.time() }
-		fs.writeFile(normOut, Fingerprint.serializeBaseline(meta, audits, waits))
+		fs.writeFile(normOut, Fingerprint.serializeBaseline(meta, audits, waits, if geomAudit then geomAudit.issues else nil))
 	end
 
 	local prof = summary.profile
@@ -2656,14 +2716,11 @@ function commands.gate(parsed): number
 	if mapAudit and parsed.opts["strict-map"] and #mapAudit.issues > 0 then
 		table.insert(failReasons, "strictMap:" .. #mapAudit.issues)
 	end
-	if geomAudit and parsed.opts["strict-geometry"] then
-		local geomErrors = 0
-		for _, finding in geomAudit.issues do
-			if finding.severity == "error" then geomErrors += 1 end
-		end
-		if geomErrors > 0 then
-			table.insert(failReasons, "strictGeometry:" .. geomErrors)
-		end
+	if parsed.opts["strict-geometry"] and not skipStrictUiWait and newGeomErrors > 0 then
+		table.insert(failReasons, "strictGeometry:" .. newGeomErrors)
+	end
+	if parsed.opts["strict-geometry"] and not skipStrictUiWait and geomAudit and geomAudit.truncated then
+		table.insert(failReasons, "geometryTruncated:" .. tostring(geomAudit.skippedBudget or 0))
 	end
 	for _, finding in perfFlagsStructured do
 		if finding.severity ~= "error" then continue end
@@ -2762,6 +2819,9 @@ function commands.gate(parsed): number
 				source = baselineSource,
 				ui = { new = #uiPartition.new, known = #uiPartition.known, fixed = #uiPartition.fixed, unexamined = #(uiPartition.unexamined or {}) },
 				waits = { new = #waitPartition.new, known = #waitPartition.known, fixed = #waitPartition.fixed, unexamined = #(waitPartition.unexamined or {}) },
+				geom = if geomPartition
+					then { new = #geomPartition.new, baseline = #geomPartition.known, resolved = #geomPartition.fixed, newErrors = newGeomErrors }
+					else nil,
 			},
 			failReasons = failReasons,
 			fuzz = fuzzResult,
@@ -2797,11 +2857,13 @@ function commands.gate(parsed): number
 				c.z_fight_coplanar or 0, c.z_fight_transparent or 0, c.duplicate_part or 0,
 				c.buried_dead or 0, c.component_clip or 0, c.turntable_clip or 0,
 				c.viewport_precision or 0, geomAudit.hiddenFlicker or 0))
+			print(string.format("  geom-baseline: new=%d, baseline=%d, resolved=%d, newErrors=%d",
+				#geomPartition.new, #geomPartition.known, #geomPartition.fixed, newGeomErrors))
 			local ordered = {}
-			for _, f in geomAudit.issues do
+			for _, f in geomPartition.new do
 				if f.severity == "error" then table.insert(ordered, f) end
 			end
-			for _, f in geomAudit.issues do
+			for _, f in geomPartition.new do
 				if f.severity ~= "error" then table.insert(ordered, f) end
 			end
 			local shown = 0

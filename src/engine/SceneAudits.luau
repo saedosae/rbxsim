@@ -448,6 +448,11 @@ function SceneAudits.auditMap(workspace, physics, opts)
 				issue(result, f.kind, f.severity, f.nameA or workspace, f.detail)
 			elseif f.kind == "z_fight_coplanar" or f.kind == "z_fight_transparent" then
 				issue(result, "z_fighting", "warning", f.nameA or workspace, f.detail)
+			elseif f.kind == "duplicate_part" then
+				local sA = gRep.solids and f.a and gRep.solids[f.a]
+				if not sA or (sA.shape ~= "ball" and sA.shape ~= "other") then
+					issue(result, "z_fighting", "warning", f.nameA or workspace, f.detail)
+				end
 			end
 		end
 	end

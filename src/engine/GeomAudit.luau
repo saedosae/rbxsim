@@ -34,6 +34,7 @@ GeomAudit.DEFAULTS = {
 	parkedFloorY = -900,
 	parkedCeilY = 5000,
 	maxParts = 25000,
+	maxFindings = 5000,
 }
 
 local function mergeOpts(opts)
@@ -262,6 +263,8 @@ local function normalizeSolid(raw, idx)
 		hasMeshAdjust = raw.hasMeshAdjust == true,
 		nonUniform = isNonUniform,
 		exempt = raw.exempt == true,
+		isSpawnLocation = raw.isSpawnLocation == true,
+		inCharacter = raw.inCharacter == true,
 		allowOverlap = raw.allowOverlap == true,
 		turntableStage = raw.turntableStage == true,
 		turntableOrbit = raw.turntableOrbit == true,
@@ -527,10 +530,11 @@ end
 local function isStagePartName(name)
 	local low = string.lower(name)
 	if string.find(low, "stagepedestal") or string.find(low, "stagering") or string.find(low, "stageshadow")
-		or string.find(low, "groundshadow") or string.find(low, "stageray") then
+		or string.find(low, "groundshadow") or string.find(low, "stageray") or string.find(low, "turntablestage") then
 		return true, false
 	end
-	if string.find(low, "stagemote") or string.find(low, "orbit") then
+	if string.find(low, "stagemote") or string.find(low, "stageorbit") or string.find(low, "orbitmote")
+		or string.find(low, "orbitaura") or string.find(low, "stageaura") then
 		return true, true
 	end
 	return false, false
@@ -561,17 +565,43 @@ function GeomAudit.isGuiShown(inst)
 	return true
 end
 
+local function validAspect(v)
+	return type(v) == "number" and v == v and v > 0.05 and v < 20
+end
+
 function GeomAudit.aspectOfViewport(vp)
 	local absSz = safeRead(vp, "AbsoluteSize")
 	if absSz and absSz.X > 1 and absSz.Y > 1 then
-		return absSz.X / absSz.Y
+		local a = absSz.X / absSz.Y
+		if validAspect(a) then
+			return a
+		end
 	end
 	local sz = safeRead(vp, "Size")
 	if sz then
 		if sz.X.Offset > 1 and sz.Y.Offset > 1 and sz.X.Scale == 0 and sz.Y.Scale == 0 then
-			return sz.X.Offset / sz.Y.Offset
-		elseif sz.X.Scale > 0 and sz.Y.Scale > 0 and sz.X.Offset == 0 and sz.Y.Offset == 0 then
-			return sz.X.Scale / sz.Y.Scale
+			local a = sz.X.Offset / sz.Y.Offset
+			if validAspect(a) then
+				return a
+			end
+		elseif sz.X.Scale > 0 and sz.Y.Scale > 0 then
+			local parent = safeRead(vp, "Parent")
+			local pAbs = parent and safeRead(parent, "AbsoluteSize")
+			if pAbs and pAbs.X > 1 and pAbs.Y > 1 then
+				local pw = pAbs.X * sz.X.Scale + sz.X.Offset
+				local ph = pAbs.Y * sz.Y.Scale + sz.Y.Offset
+				if pw > 1 and ph > 1 then
+					local a = pw / ph
+					if validAspect(a) then
+						return a
+					end
+				end
+			elseif sz.X.Offset == 0 and sz.Y.Offset == 0 then
+				local a = sz.X.Scale / sz.Y.Scale
+				if validAspect(a) then
+					return a
+				end
+			end
 		end
 	end
 	return 1.5
@@ -638,7 +668,9 @@ function GeomAudit.fromInstances(root, opts)
 	local all = rawDescendants(root)
 	table.insert(all, 1, root)
 	local skipAncestors = {}
+	local charAncestors = {}
 	local inboundRefs = {}
+	local jointPairs = {}
 	local function markRef(target)
 		if isInstance(target) then
 			if isBasePartNonTerrain(target) then
@@ -651,18 +683,30 @@ function GeomAudit.fromInstances(root, opts)
 			end
 		end
 	end
+	local function markJointPair(p0, p1)
+		if isInstance(p0) and isInstance(p1) then
+			local k0, k1 = tostring(instKey(p0)), tostring(instKey(p1))
+			if k0 > k1 then k0, k1 = k1, k0 end
+			jointPairs[k0 .. "|" .. k1] = true
+		end
+	end
 	local function scanRefsIn(nodeList)
 		for _, d in nodeList do
 			local rk = refKindOf(d)
 			if not rk then
 				continue
 			elseif rk == "joint" then
-				markRef(safeRead(d, "Part0"))
-				markRef(safeRead(d, "Part1"))
+				local p0, p1 = safeRead(d, "Part0"), safeRead(d, "Part1")
+				markRef(p0)
+				markRef(p1)
+				markJointPair(p0, p1)
 			elseif rk == "constraint" then
 				local a0, a1 = safeRead(d, "Attachment0"), safeRead(d, "Attachment1")
-				if a0 then markRef(safeRead(a0, "Parent")) end
-				if a1 then markRef(safeRead(a1, "Parent")) end
+				local p0 = if a0 then safeRead(a0, "Parent") else nil
+				local p1 = if a1 then safeRead(a1, "Parent") else nil
+				if p0 then markRef(p0) end
+				if p1 then markRef(p1) end
+				markJointPair(p0, p1)
 			elseif rk == "model" then
 				markRef(safeRead(d, "PrimaryPart"))
 			elseif rk == "objval" then
@@ -677,8 +721,11 @@ function GeomAudit.fromInstances(root, opts)
 	for _, d in all do
 		if safeRead(d, "ClassName") == "Humanoid" then
 			local parent = safeRead(d, "Parent")
-			if parent and parent:IsA("Model") and not o.includeCharacters then
-				skipAncestors[instKey(parent)] = true
+			if parent and parent:IsA("Model") then
+				charAncestors[instKey(parent)] = true
+				if not o.includeCharacters then
+					skipAncestors[instKey(parent)] = true
+				end
 			end
 		end
 	end
@@ -743,10 +790,13 @@ function GeomAudit.fromInstances(root, opts)
 		end
 		local insideViewport = (base and base.insideViewport) or (node ~= root and node:IsA("ViewportFrame"))
 		local skippedChar = (base and base.skippedChar) or skipAncestors[nk] == true
+		local inCharacter = (base and base.inCharacter) or charAncestors[nk] == true
 		local allowOverlap = (base and base.allowOverlap) or hasTagOrAttr(node, "AllowOverlap") or hasTagOrAttr(node, "OrganicCluster")
 		if not allowOverlap and hasAllowPaths and allowSet[cachedFullName(node)] then
 			allowOverlap = true
 		end
+		local stageAttr = (base and base.stageAttr) or safeAttr(node, "TurntableStage") == true or safeAttr(node, "StagePart") == true
+		local orbitAttr = (base and base.orbitAttr) or safeAttr(node, "TurntableOrbit") == true
 		local rVal = safeAttr(node, "ClipRole")
 		local roleAttr = if type(rVal) == "string" then rVal elseif base then base.roleAttr else nil
 		local exempt = (base and base.exempt) or roleAttr == "Exempt"
@@ -778,7 +828,10 @@ function GeomAudit.fromInstances(root, opts)
 		local info = {
 			insideViewport = insideViewport,
 			skippedChar = skippedChar,
+			inCharacter = inCharacter,
 			allowOverlap = allowOverlap,
+			stageAttr = stageAttr,
+			orbitAttr = orbitAttr,
 			roleAttr = roleAttr,
 			exempt = exempt,
 			compId = compId,
@@ -824,7 +877,8 @@ function GeomAudit.fromInstances(root, opts)
 			end
 			continue
 		end
-		if inst:IsA("SpawnLocation") or roleAttr == "Exempt" then
+		local isSpawn = inst:IsA("SpawnLocation")
+		if roleAttr == "Exempt" then
 			exempt = true
 		end
 		if exempt then
@@ -859,6 +913,13 @@ function GeomAudit.fromInstances(root, opts)
 		local isFixed = isStructural or isCollider
 		local partName = tostring(safeRead(inst, "Name"))
 		local isStage, isOrbit = isStagePartName(partName)
+		if anc.stageAttr then
+			isStage = true
+		end
+		if anc.orbitAttr then
+			isStage = true
+			isOrbit = true
+		end
 		local ik = instKey(inst)
 		local targetList = if isParked then parkedSolids else activeSolids
 		local s = normalizeSolid({
@@ -879,6 +940,8 @@ function GeomAudit.fromInstances(root, opts)
 			collider = isCollider,
 			canCollide = canCollide,
 			hasMeshAdjust = hasMeshAdjust,
+			isSpawnLocation = isSpawn,
+			inCharacter = anc.inCharacter,
 			allowOverlap = allowOverlap,
 			turntableStage = isStage,
 			turntableOrbit = isOrbit,
@@ -931,6 +994,7 @@ function GeomAudit.fromInstances(root, opts)
 			stats.unsupported += 1
 		end
 	end
+	stats.jointPairs = jointPairs
 	return finalSolids, stats
 end
 
@@ -952,10 +1016,22 @@ local function hullOf(s)
 		end
 		local snx, sny, snz = norm3(vecToWorld(m, 0, hz, -hy))
 		local ax, ay, az = norm3(vecToWorld(m, 0, hy, hz))
+		local v1, v2, v3, v4, v5, v6 = verts[1], verts[2], verts[3], verts[4], verts[5], verts[6]
 		return {
 			verts = verts,
 			normals = { { rx, ry, rz }, { ux, uy, uz }, { zx, zy, zz }, { snx, sny, snz } },
 			edges = { { rx, ry, rz }, { ux, uy, uz }, { zx, zy, zz }, { ax, ay, az } },
+			edgeSegs = {
+				{ v1, v2 }, { v3, v4 }, { v1, v3 }, { v2, v4 },
+				{ v1, v5 }, { v2, v6 }, { v5, v6 }, { v3, v5 }, { v4, v6 },
+			},
+			polyFaces = {
+				{ n = { -ux, -uy, -uz }, pts = { v1, v2, v4, v3 } },
+				{ n = { zx, zy, zz }, pts = { v1, v5, v6, v2 } },
+				{ n = { rx, ry, rz }, pts = { v1, v3, v5 } },
+				{ n = { -rx, -ry, -rz }, pts = { v2, v6, v4 } },
+				{ n = { snx, sny, snz }, pts = { v3, v4, v6, v5 } },
+			},
 		}
 	elseif s.shape == "cylinder" then
 		local verts = {}
@@ -1013,7 +1089,137 @@ local function hullOf(s)
 		verts = verts,
 		normals = { { rx, ry, rz }, { ux, uy, uz }, { zx, zy, zz } },
 		edges = { { rx, ry, rz }, { ux, uy, uz }, { zx, zy, zz } },
+		edgeSegs = {
+			{ verts[1], verts[2] }, { verts[3], verts[4] }, { verts[5], verts[6] }, { verts[7], verts[8] },
+			{ verts[1], verts[3] }, { verts[2], verts[4] }, { verts[5], verts[7] }, { verts[6], verts[8] },
+			{ verts[1], verts[5] }, { verts[2], verts[6] }, { verts[3], verts[7] }, { verts[4], verts[8] },
+		},
 	}
+end
+
+local function closestPointOnTri(px, py, pz, a, b, c)
+	local abx, aby, abz = b[1] - a[1], b[2] - a[2], b[3] - a[3]
+	local acx, acy, acz = c[1] - a[1], c[2] - a[2], c[3] - a[3]
+	local apx, apy, apz = px - a[1], py - a[2], pz - a[3]
+	local d1 = abx * apx + aby * apy + abz * apz
+	local d2 = acx * apx + acy * apy + acz * apz
+	if d1 <= 0 and d2 <= 0 then
+		return a[1], a[2], a[3]
+	end
+	local bpx, bpy, bpz = px - b[1], py - b[2], pz - b[3]
+	local d3 = abx * bpx + aby * bpy + abz * bpz
+	local d4 = acx * bpx + acy * bpy + acz * bpz
+	if d3 >= 0 and d4 <= d3 then
+		return b[1], b[2], b[3]
+	end
+	local vc = d1 * d4 - d3 * d2
+	if vc <= 0 and d1 >= 0 and d3 <= 0 then
+		local v = d1 / (d1 - d3)
+		return a[1] + v * abx, a[2] + v * aby, a[3] + v * abz
+	end
+	local cpx, cpy, cpz = px - c[1], py - c[2], pz - c[3]
+	local d5 = abx * cpx + aby * cpy + abz * cpz
+	local d6 = acx * cpx + acy * cpy + acz * cpz
+	if d6 >= 0 and d5 <= d6 then
+		return c[1], c[2], c[3]
+	end
+	local vb = d5 * d2 - d1 * d6
+	if vb <= 0 and d2 >= 0 and d6 <= 0 then
+		local w = d2 / (d2 - d6)
+		return a[1] + w * acx, a[2] + w * acy, a[3] + w * acz
+	end
+	local va = d3 * d6 - d5 * d4
+	if va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0 then
+		local w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+		return b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2]), b[3] + w * (c[3] - b[3])
+	end
+	local denom = 1 / (va + vb + vc)
+	local v = vb * denom
+	local w = vc * denom
+	return a[1] + abx * v + acx * w, a[2] + aby * v + acy * w, a[3] + abz * v + acz * w
+end
+
+local function satBallPoly(ball, polyHull)
+	local r = math.min(ball.w, ball.h, ball.d) * 0.5
+	local px, py, pz = ball.x, ball.y, ball.z
+	local inside = true
+	local maxSigned = -math.huge
+	local bestN = { 0, 1, 0 }
+	for _, face in polyHull.polyFaces do
+		local n = face.n
+		local p0 = face.pts[1]
+		local sd = (px - p0[1]) * n[1] + (py - p0[2]) * n[2] + (pz - p0[3]) * n[3]
+		if sd > 0 then
+			inside = false
+		end
+		if sd > maxSigned then
+			maxSigned = sd
+			bestN = n
+		end
+	end
+	if inside then
+		return maxSigned - r, { bestN[1], bestN[2], bestN[3] }
+	end
+	local bestD2 = math.huge
+	local bestQx, bestQy, bestQz = px, py, pz
+	for _, face in polyHull.polyFaces do
+		local pts = face.pts
+		local v0 = pts[1]
+		for k = 2, #pts - 1 do
+			local qx, qy, qz = closestPointOnTri(px, py, pz, v0, pts[k], pts[k + 1])
+			local dx, dy, dz = px - qx, py - qy, pz - qz
+			local d2 = dx * dx + dy * dy + dz * dz
+			if d2 < bestD2 then
+				bestD2 = d2
+				bestQx, bestQy, bestQz = qx, qy, qz
+			end
+		end
+	end
+	local dist = math.sqrt(bestD2)
+	if dist > 1e-9 then
+		return dist - r, { (px - bestQx) / dist, (py - bestQy) / dist, (pz - bestQz) / dist }
+	end
+	return -r, { bestN[1], bestN[2], bestN[3] }
+end
+
+local function closestSegSeg(p1, q1, p2, q2)
+	local d1x, d1y, d1z = q1[1] - p1[1], q1[2] - p1[2], q1[3] - p1[3]
+	local d2x, d2y, d2z = q2[1] - p2[1], q2[2] - p2[2], q2[3] - p2[3]
+	local rx, ry, rz = p1[1] - p2[1], p1[2] - p2[2], p1[3] - p2[3]
+	local a = d1x * d1x + d1y * d1y + d1z * d1z
+	local e = d2x * d2x + d2y * d2y + d2z * d2z
+	local f = d2x * rx + d2y * ry + d2z * rz
+	local s, t
+	if a <= 1e-12 and e <= 1e-12 then
+		s, t = 0, 0
+	elseif a <= 1e-12 then
+		s = 0
+		t = math.clamp(f / e, 0, 1)
+	else
+		local c = d1x * rx + d1y * ry + d1z * rz
+		if e <= 1e-12 then
+			t = 0
+			s = math.clamp(-c / a, 0, 1)
+		else
+			local b = d1x * d2x + d1y * d2y + d1z * d2z
+			local denom = a * e - b * b
+			if denom ~= 0 then
+				s = math.clamp((b * f - c * e) / denom, 0, 1)
+			else
+				s = 0
+			end
+			t = (b * s + f) / e
+			if t < 0 then
+				t = 0
+				s = math.clamp(-c / a, 0, 1)
+			elseif t > 1 then
+				t = 1
+				s = math.clamp((b - c) / a, 0, 1)
+			end
+		end
+	end
+	return p1[1] + d1x * s, p1[2] + d1y * s, p1[3] + d1z * s,
+		p2[1] + d2x * t, p2[2] + d2y * t, p2[3] + d2z * t
 end
 
 local function satBallBall(a, b)
@@ -1104,6 +1310,12 @@ function GeomAudit.sat(a, b, hullA, hullB)
 	end
 	local ha = hullA or hullOf(a)
 	local hb = hullB or hullOf(b)
+	if a.shape == "ball" and hb.polyFaces then
+		local gap, axis = satBallPoly(a, hb)
+		return gap, { -axis[1], -axis[2], -axis[3] }
+	elseif b.shape == "ball" and ha.polyFaces then
+		return satBallPoly(b, ha)
+	end
 	local maxGap = -math.huge
 	local bestAxis = nil
 	local function projectSphere(s, nx, ny, nz)
@@ -1165,15 +1377,33 @@ function GeomAudit.sat(a, b, hullA, hullB)
 	if a.shape == "cylinder" or b.shape == "cylinder" then
 		local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
 		testAxis(dx, dy, dz)
-		if a.shape == "cylinder" then
-			local ax, ay, az = a.m[1], a.m[4], a.m[7]
+		local function testCylAgainstHull(cyl, otherHull)
+			local ax, ay, az = cyl.m[1], cyl.m[4], cyl.m[7]
+			local hx = cyl.w * 0.5
+			local p1 = { cyl.x - ax * hx, cyl.y - ay * hx, cyl.z - az * hx }
+			local q1 = { cyl.x + ax * hx, cyl.y + ay * hx, cyl.z + az * hx }
 			local proj = dx * ax + dy * ay + dz * az
 			testAxis(dx - ax * proj, dy - ay * proj, dz - az * proj)
+			for _, v in otherHull.verts do
+				local vx, vy, vz = v[1] - cyl.x, v[2] - cyl.y, v[3] - cyl.z
+				local vp = vx * ax + vy * ay + vz * az
+				testAxis(vx - ax * vp, vy - ay * vp, vz - az * vp)
+			end
+			if otherHull.edgeSegs then
+				for _, seg in otherHull.edgeSegs do
+					local c1x, c1y, c1z, c2x, c2y, c2z = closestSegSeg(p1, q1, seg[1], seg[2])
+					local sx, sy, sz = c2x - c1x, c2y - c1y, c2z - c1z
+					testAxis(sx, sy, sz)
+					local sp = sx * ax + sy * ay + sz * az
+					testAxis(sx - ax * sp, sy - ay * sp, sz - az * sp)
+				end
+			end
+		end
+		if a.shape == "cylinder" then
+			testCylAgainstHull(a, hb)
 		end
 		if b.shape == "cylinder" then
-			local bx, by, bz = b.m[1], b.m[4], b.m[7]
-			local proj = dx * bx + dy * by + dz * bz
-			testAxis(dx - bx * proj, dy - by * proj, dz - bz * proj)
+			testCylAgainstHull(b, ha)
 		end
 	end
 	if a.shape == "ball" then
@@ -1347,7 +1577,7 @@ local function faceConflict(fa, fb, gap, minArea, minLinear, checkOpposing)
 		return nil
 	end
 	local area, cx, cy, minSpan = polyStats2D(shared)
-	if minSpan < minLinear or (area < minArea and area <= 0.002) then
+	if minSpan < minLinear or area < minArea then
 		return nil
 	end
 	local mx = fa.nx * fa.d + ux * cx + vx * cy
@@ -1779,6 +2009,7 @@ function GeomAudit.audit(solidsRaw, opts)
 	local rLoX, rLoY, rLoZ, rHiX, rHiY, rHiZ = table.create(n), table.create(n), table.create(n), table.create(n), table.create(n), table.create(n)
 	local pad = effectiveGap + 0.05
 	local order = table.create(n)
+	local minCX, maxCX, minCY, maxCY, minCZ, maxCZ = math.huge, -math.huge, math.huge, -math.huge, math.huge, -math.huge
 	for i = 1, n do
 		local s = solids[i]
 		local ex, ey, ez = worldExtents(s)
@@ -1786,10 +2017,28 @@ function GeomAudit.audit(solidsRaw, opts)
 		rHiX[i], rHiY[i], rHiZ[i] = s.x + ex, s.y + ey, s.z + ez
 		loX[i], loY[i], loZ[i] = s.x - ex - pad, s.y - ey - pad, s.z - ez - pad
 		hiX[i], hiY[i], hiZ[i] = s.x + ex + pad, s.y + ey + pad, s.z + ez + pad
+		if s.x < minCX then minCX = s.x end
+		if s.x > maxCX then maxCX = s.x end
+		if s.y < minCY then minCY = s.y end
+		if s.y > maxCY then maxCY = s.y end
+		if s.z < minCZ then minCZ = s.z end
+		if s.z > maxCZ then maxCZ = s.z end
 		order[i] = i
 	end
+	local spreadX = if n > 0 then maxCX - minCX else 0
+	local spreadY = if n > 0 then maxCY - minCY else 0
+	local spreadZ = if n > 0 then maxCZ - minCZ else 0
+	local sweepAxis = 1
+	local sweepLo, sweepHi = loX, hiX
+	if spreadZ >= spreadX and spreadZ >= spreadY then
+		sweepAxis = 3
+		sweepLo, sweepHi = loZ, hiZ
+	elseif spreadY > spreadX and spreadY > spreadZ then
+		sweepAxis = 2
+		sweepLo, sweepHi = loY, hiY
+	end
 	table.sort(order, function(a, b)
-		return loX[a] < loX[b]
+		return sweepLo[a] < sweepLo[b]
 	end)
 
 	local occGrid = nil
@@ -1854,9 +2103,24 @@ function GeomAudit.audit(solidsRaw, opts)
 		viewport_precision = 0,
 	}
 	local hiddenFlicker = 0
+	local errorCount = 0
+	local warningCount = 0
+	local totalFindings = 0
+	local findingsTruncated = false
+	local maxFindings = if type(o.maxFindings) == "number" and o.maxFindings > 0 then o.maxFindings else math.huge
 	local function pushFinding(f)
 		counts[f.kind] = (counts[f.kind] or 0) + 1
-		table.insert(findings, f)
+		totalFindings += 1
+		if f.severity == "error" then
+			errorCount += 1
+		else
+			warningCount += 1
+		end
+		if #findings < maxFindings then
+			table.insert(findings, f)
+		else
+			findingsTruncated = true
+		end
 	end
 
 	local buriedSeen = {}
@@ -1945,7 +2209,10 @@ function GeomAudit.audit(solidsRaw, opts)
 			})
 		end
 
-		if a.shape == "other" or b.shape == "other" then
+		if a.shape == "other" or b.shape == "other" or a.nonUniform or b.nonUniform then
+			return
+		end
+		if a.isSpawnLocation or b.isSpawnLocation then
 			return
 		end
 		if rHiX[i] - rLoX[j] <= o.clipTol or rHiX[j] - rLoX[i] <= o.clipTol
@@ -1989,6 +2256,16 @@ function GeomAudit.audit(solidsRaw, opts)
 			end
 		end
 
+		if o.mode == "viewport" and a.turntableStage ~= b.turntableStage then
+			return
+		end
+		if o.jointPairs and a.inCharacter and b.inCharacter and a.source and b.source then
+			local ka, kb = tostring(instKey(a.source)), tostring(instKey(b.source))
+			if ka > kb then ka, kb = kb, ka end
+			if o.jointPairs[ka .. "|" .. kb] then
+				return
+			end
+		end
 		local allowWithinModel = if o.mode == "viewport" then not ancestorDesc else (not ancestorDesc and not sameComp)
 		local canClip = distinctComponents or (allowWithinModel and o.detectUntaggedClips and a.alpha < 0.5 and b.alpha < 0.5)
 		if not canClip then
@@ -2059,18 +2336,46 @@ function GeomAudit.audit(solidsRaw, opts)
 		end
 	end
 
-	for aIdx = 1, n do
-		local i = order[aIdx]
-		local hiXi = hiX[i]
-		local loYi, hiYi = loY[i], hiY[i]
-		local loZi, hiZi = loZ[i], hiZ[i]
-		for bIdx = aIdx + 1, n do
-			local j = order[bIdx]
-			if loX[j] > hiXi then
-				break
+	if sweepAxis == 1 then
+		for aIdx = 1, n do
+			local i = order[aIdx]
+			local hiXi = hiX[i]
+			local loYi, hiYi = loY[i], hiY[i]
+			local loZi, hiZi = loZ[i], hiZ[i]
+			for bIdx = aIdx + 1, n do
+				local j = order[bIdx]
+				if loX[j] > hiXi then break end
+				if loYi <= hiY[j] and loY[j] <= hiYi and loZi <= hiZ[j] and loZ[j] <= hiZi then
+					inspectPair(i, j)
+				end
 			end
-			if loYi <= hiY[j] and loY[j] <= hiYi and loZi <= hiZ[j] and loZ[j] <= hiZi then
-				inspectPair(i, j)
+		end
+	elseif sweepAxis == 2 then
+		for aIdx = 1, n do
+			local i = order[aIdx]
+			local hiYi = hiY[i]
+			local loXi, hiXi = loX[i], hiX[i]
+			local loZi, hiZi = loZ[i], hiZ[i]
+			for bIdx = aIdx + 1, n do
+				local j = order[bIdx]
+				if loY[j] > hiYi then break end
+				if loXi <= hiX[j] and loX[j] <= hiXi and loZi <= hiZ[j] and loZ[j] <= hiZi then
+					inspectPair(i, j)
+				end
+			end
+		end
+	else
+		for aIdx = 1, n do
+			local i = order[aIdx]
+			local hiZi = hiZ[i]
+			local loXi, hiXi = loX[i], hiX[i]
+			local loYi, hiYi = loY[i], hiY[i]
+			for bIdx = aIdx + 1, n do
+				local j = order[bIdx]
+				if loZ[j] > hiZi then break end
+				if loXi <= hiX[j] and loX[j] <= hiXi and loYi <= hiY[j] and loY[j] <= hiYi then
+					inspectPair(i, j)
+				end
 			end
 		end
 	end
@@ -2150,11 +2455,25 @@ function GeomAudit.audit(solidsRaw, opts)
 						{ rx, ry, rz },
 						{ ux, uy, uz },
 					},
+					edgeSegs = {
+						{ p0, p1 }, { p0, p2 }, { p0, p3 }, { p0, p4 },
+						{ p1, p2 }, { p2, p3 }, { p3, p4 }, { p4, p1 },
+					},
+					polyFaces = {
+						{ n = { lx, ly, lz }, pts = { p1, p2, p3, p4 } },
+						{ n = { nTopX, nTopY, nTopZ }, pts = { p0, p4, p3 } },
+						{ n = { nBotX, nBotY, nBotZ }, pts = { p0, p2, p1 } },
+						{ n = { nRgtX, nRgtY, nRgtZ }, pts = { p0, p3, p2 } },
+						{ n = { nLftX, nLftY, nLftZ }, pts = { p0, p1, p4 } },
+					},
 				}
 			end
 			local worstDist = math.huge
 			local worstIdx = nil
 			for i, s in solids do
+				if s.shape == "other" or s.nonUniform then
+					continue
+				end
 				local d = math.huge
 				if hasLook and frustumSolid then
 					local fGap = GeomAudit.sat(frustumSolid, s, frustumHull, getHull(i))
@@ -2210,24 +2529,18 @@ function GeomAudit.audit(solidsRaw, opts)
 		end
 	end
 
-	local errors = 0
-	for _, f in findings do
-		if f.severity == "error" then
-			errors += 1
-		end
-	end
-
 	return {
-		ok = errors == 0,
-		errors = errors,
-		warnings = #findings - errors,
-		total = #findings,
+		ok = errorCount == 0,
+		errors = errorCount,
+		warnings = warningCount,
+		total = totalFindings,
 		checked = #solids,
 		unsupported = unsupported,
 		skippedParked = 0,
 		skippedViewport = 0,
 		skippedBudget = 0,
 		truncated = false,
+		findingsTruncated = findingsTruncated,
 		cameraUnavailable = false,
 		gap = effectiveGap,
 		hiddenFlicker = hiddenFlicker,
@@ -2236,6 +2549,21 @@ function GeomAudit.audit(solidsRaw, opts)
 		findings = findings,
 		solids = solids,
 	}
+end
+
+local function radialYInterval(s, cx, cz)
+	local ex, ey, ez = worldExtents(s)
+	local loY, hiY = s.y - ey, s.y + ey
+	local h = hullOf(s)
+	local maxR = 0
+	for _, v in h.verts do
+		local r = math.sqrt((v[1] - cx) ^ 2 + (v[3] - cz) ^ 2)
+		if r > maxR then maxR = r end
+	end
+	local dx = math.max(0, (s.x - ex) - cx, cx - (s.x + ex))
+	local dz = math.max(0, (s.z - ez) - cz, cz - (s.z + ez))
+	local minR = math.sqrt(dx * dx + dz * dz)
+	return minR, maxR, loY, hiY
 end
 
 function GeomAudit.auditTurntable(modelSolidsRaw, stageSolidsRaw, opts)
@@ -2251,44 +2579,74 @@ function GeomAudit.auditTurntable(modelSolidsRaw, stageSolidsRaw, opts)
 	local cz = if o.pivot then o.pivot[3] else mb.center[3]
 	local reported = {}
 
-	local maxCornerR = 0
-	for _, ms in modelSolids do
-		if ms.shape == "other" then continue end
-		local h = hullOf(ms)
-		for _, v in h.verts do
-			local r = math.sqrt((v[1] - cx) ^ 2 + (v[3] - cz) ^ 2)
-			if r > maxCornerR then maxCornerR = r end
+	local modelIntervals = {}
+	for idx, ms in modelSolids do
+		if ms.shape ~= "other" and not ms.nonUniform then
+			local minR, maxR, loY, hiY = radialYInterval(ms, cx, cz)
+			modelIntervals[idx] = { minR = minR, maxR = maxR, loY = loY, hiY = hiY }
+		end
+	end
+	local stageIntervals = {}
+	for idx, ss in stageSolids do
+		if ss.alpha < 0.8 and ss.shape ~= "other" and not ss.nonUniform then
+			local minR, maxR, loY, hiY = radialYInterval(ss, cx, cz)
+			stageIntervals[idx] = { minR = minR, maxR = maxR, loY = loY, hiY = hiY }
 		end
 	end
 
-	local flatRings = {}
-	for _, ss in stageSolids do
-		if ss.alpha >= 0.8 or ss.shape == "other" or not ss.turntableOrbit then continue end
-		local _, ey, _ = worldExtents(ss)
-		local orbitR = math.sqrt((ss.x - cx) ^ 2 + (ss.z - cz) ^ 2)
-		if orbitR < 0.25 and ey * 2 < 0.6 then
-			flatRings[ss.id] = true
-			continue
-		end
-		local sLoY, sHiY = ss.y - ey, ss.y + ey
-		if sHiY >= mb.min[2] and sLoY <= mb.max[2] then
-			local orbHalf = math.sqrt(ss.w * ss.w + ss.d * ss.d) * 0.5
-			local pen = (maxCornerR + orbHalf) - orbitR
-			if pen > o.clipTol then
-				reported[ss.id] = true
-				table.insert(findings, {
-					kind = "turntable_clip",
-					severity = "error",
-					idB = ss.simId,
-					nameA = "TurntableEnvelope",
-					nameB = ss.name,
-					depth = pen,
-					at = { ss.x, ss.y, ss.z },
-					detail = string.format(
-						"Orbit stage part '%s' at R=%.2f intrudes into 360-deg model sweep R=%.2f (pen=%.3f)",
-						ss.name, orbitR, maxCornerR + orbHalf, pen
-					),
-				})
+	local function rotateModelSolid(ms, rad)
+		local c, sn = math.cos(rad), math.sin(rad)
+		local rMat = { c, 0, sn, 0, 1, 0, -sn, 0, c }
+		local dx, dz = ms.x - cx, ms.z - cz
+		return {
+			id = ms.id, simId = ms.simId, name = ms.name, component = ms.component,
+			x = cx + dx * c + dz * sn,
+			y = ms.y,
+			z = cz - dx * sn + dz * c,
+			w = ms.w, h = ms.h, d = ms.d,
+			m = mulMat(rMat, ms.m),
+			shape = ms.shape, nonUniform = ms.nonUniform,
+			color = ms.color, material = ms.material, alpha = ms.alpha,
+		}
+	end
+
+	for sIdx, ss in stageSolids do
+		local si = stageIntervals[sIdx]
+		if not si or not ss.turntableOrbit then continue end
+		local ssAz = math.atan2(ss.x - cx, ss.z - cz)
+		for mIdx, ms in modelSolids do
+			if reported[ss.id] then break end
+			local mi = modelIntervals[mIdx]
+			if not mi then continue end
+			if si.hiY < mi.loY - o.clipTol or mi.hiY < si.loY - o.clipTol then continue end
+			if si.maxR < mi.minR + o.clipTol or mi.maxR < si.minR + o.clipTol then continue end
+			local msAz = math.atan2(ms.x - cx, ms.z - cz)
+			local baseRad = ssAz - msAz
+			for _, offDeg in { 0, -3, 3, -8, 8 } do
+				local rad = baseRad + math.rad(offDeg)
+				local rotated = rotateModelSolid(ms, rad)
+				local gapVal, axis = GeomAudit.sat(rotated, ss, nil, nil)
+				if -gapVal > o.clipTol then
+					reported[ss.id] = true
+					local deg = math.floor((math.deg(rad) % 360) + 0.5) % 360
+					table.insert(findings, {
+						kind = "turntable_clip",
+						severity = "error",
+						angle = deg,
+						idA = ms.simId,
+						idB = ss.simId,
+						nameA = ms.name,
+						nameB = ss.name,
+						depth = -gapVal,
+						mtv = { axis[1] * -gapVal, axis[2] * -gapVal, axis[3] * -gapVal },
+						at = { ss.x, ss.y, ss.z },
+						detail = string.format(
+							"Orbit stage part '%s' hits model '%s' at %d deg (depth=%.3f)",
+							ss.name, ms.name, deg, -gapVal
+						),
+					})
+					break
+				end
 			end
 		end
 	end
@@ -2298,23 +2656,21 @@ function GeomAudit.auditTurntable(modelSolidsRaw, stageSolidsRaw, opts)
 	for deg = 0, 359, stepDeg do
 		steps += 1
 		local rad = math.rad(deg)
-		local c, sn = math.cos(rad), math.sin(rad)
-		local rMat = { c, 0, sn, 0, 1, 0, -sn, 0, c }
-		for _, ms in modelSolids do
-			if ms.shape == "other" then continue end
-			local dx, dz = ms.x - cx, ms.z - cz
-			local rotated = {
-				id = ms.id, simId = ms.simId, name = ms.name, component = ms.component,
-				x = cx + dx * c + dz * sn,
-				y = ms.y,
-				z = cz - dx * sn + dz * c,
-				w = ms.w, h = ms.h, d = ms.d,
-				m = mulMat(rMat, ms.m),
-				shape = ms.shape, color = ms.color, material = ms.material, alpha = ms.alpha,
-			}
-			local hRot = hullOf(rotated)
-			for _, ss in stageSolids do
-				if reported[ss.id] or flatRings[ss.id] or ss.alpha >= 0.8 or ss.shape == "other" then continue end
+		for mIdx, ms in modelSolids do
+			local mi = modelIntervals[mIdx]
+			if not mi then continue end
+			local rotated = nil
+			local hRot = nil
+			for sIdx, ss in stageSolids do
+				if reported[ss.id] then continue end
+				local si = stageIntervals[sIdx]
+				if not si then continue end
+				if si.hiY < mi.loY - o.clipTol or mi.hiY < si.loY - o.clipTol then continue end
+				if si.maxR < mi.minR + o.clipTol or mi.maxR < si.minR + o.clipTol then continue end
+				if not rotated then
+					rotated = rotateModelSolid(ms, rad)
+					hRot = hullOf(rotated)
+				end
 				local gapVal, axis = GeomAudit.sat(rotated, ss, hRot, nil)
 				if -gapVal > o.clipTol then
 					reported[ss.id] = true
@@ -2351,7 +2707,7 @@ function GeomAudit.auditViewportFrame(vp, opts)
 		maxParts = baseOpts.maxParts,
 		allowPaths = baseOpts.allowPaths,
 		refRoot = baseOpts.refRoot,
-		includeCharacters = baseOpts.includeCharacters,
+		includeCharacters = if baseOpts.includeCharacters ~= nil then baseOpts.includeCharacters else true,
 	}
 	local solids, vpStats = GeomAudit.fromInstances(vp, extractOpts)
 	if #solids == 0 then
@@ -2376,7 +2732,7 @@ function GeomAudit.auditViewportFrame(vp, opts)
 			nearZ = math.abs(nz)
 		end
 		local fv = safeRead(cam, "FieldOfView")
-		if type(fv) == "number" and fv > 1 then
+		if type(fv) == "number" and fv >= 1 and fv <= 179 then
 			fov = fv
 		end
 	end
@@ -2389,13 +2745,14 @@ function GeomAudit.auditViewportFrame(vp, opts)
 		detectUntaggedClips = if baseOpts.detectUntaggedClips ~= nil then baseOpts.detectUntaggedClips else true,
 		allowPairs = baseOpts.allowPairs,
 		turntableStepDeg = baseOpts.turntableStepDeg,
+		jointPairs = vpStats.jointPairs,
 	}
 	if baseOpts.gap then
 		vpOpts.gap = baseOpts.gap
 		vpOpts.viewportMinGap = baseOpts.gap
 		vpOpts.viewportMaxGap = baseOpts.gap
 	end
-	local rep = GeomAudit.audit(if #modelSolids > 0 then modelSolids else solids, vpOpts)
+	local rep = GeomAudit.audit(solids, vpOpts)
 	rep.checked = #solids
 	rep.unsupported = vpStats.unsupported
 	rep.skippedParked = vpStats.skippedParked
@@ -2406,26 +2763,6 @@ function GeomAudit.auditViewportFrame(vp, opts)
 	rep.allSolids = solids
 	rep.modelSolids = modelSolids
 	rep.stageSolids = stageSolids
-	if #modelSolids > 0 and #stageSolids > 1 then
-		local stageRep = GeomAudit.audit(stageSolids, {
-			mode = "viewport",
-			gap = rep.gap,
-			viewportMinGap = rep.gap,
-			viewportMaxGap = rep.gap,
-			detectUntaggedClips = false,
-		})
-		for _, f in stageRep.findings do
-			rep.counts[f.kind] = (rep.counts[f.kind] or 0) + 1
-			if f.severity == "error" then
-				rep.errors += 1
-				rep.ok = false
-			else
-				rep.warnings += 1
-			end
-			rep.total += 1
-			table.insert(rep.findings, f)
-		end
-	end
 	if #modelSolids > 0 and #stageSolids > 0 then
 		local sweep = GeomAudit.auditTurntable(modelSolids, stageSolids, vpOpts)
 		for _, f in sweep.findings do
@@ -2625,14 +2962,19 @@ function GeomAudit.auditWorld(sim, opts)
 	}
 	local targets = {}
 	local issues = {}
+	local wsIssueByKey = {}
 	local serverRawReport = nil
+
+	local function wsDedupKey(f)
+		local a, b = tostring(f.nameA or ""), tostring(f.nameB or "")
+		if a > b then a, b = b, a end
+		return tostring(f.kind or "") .. "|" .. tostring(f.severity or "") .. "|" .. a .. "|" .. b .. "|" .. tostring(f.detail or "")
+	end
 
 	local function recordTarget(label, scopeKind, rep)
 		local plain = GeomAudit.plain(rep, label)
 		plain.scope = scopeKind
 		table.insert(targets, plain)
-		totals.errors += plain.errors
-		totals.warnings += plain.warnings
 		totals.checked += plain.checked
 		totals.unsupported += plain.unsupported
 		totals.skippedParked += plain.skippedParked
@@ -2642,14 +2984,43 @@ function GeomAudit.auditWorld(sim, opts)
 		if plain.cameraUnavailable then
 			totals.cameraUnavailable += 1
 		end
-		for k, v in plain.counts do
-			counts[k] = (counts[k] or 0) + v
+		if scopeKind ~= "workspace" then
+			totals.errors += plain.errors
+			totals.warnings += plain.warnings
+			for k, v in plain.counts do
+				counts[k] = (counts[k] or 0) + v
+			end
+			for _, f in plain.findings do
+				local row = table.clone(f)
+				row.target = label
+				row.path = f.nameA or label
+				table.insert(issues, row)
+			end
+			return
 		end
 		for _, f in plain.findings do
-			local row = table.clone(f)
-			row.target = label
-			row.path = f.nameA or label
-			table.insert(issues, row)
+			local dk = wsDedupKey(f)
+			local existing = wsIssueByKey[dk]
+			if existing then
+				if not existing.targets then
+					existing.targets = { existing.target }
+				end
+				if not table.find(existing.targets, label) then
+					table.insert(existing.targets, label)
+				end
+			else
+				local row = table.clone(f)
+				row.target = label
+				row.path = f.nameA or label
+				wsIssueByKey[dk] = row
+				table.insert(issues, row)
+				counts[f.kind] = (counts[f.kind] or 0) + 1
+				if f.severity == "error" then
+					totals.errors += 1
+				else
+					totals.warnings += 1
+				end
+			end
 		end
 	end
 
@@ -2727,13 +3098,16 @@ function GeomAudit.auditWorld(sim, opts)
 	end
 
 	local totalIssues = totals.errors + totals.warnings
+	local isTruncated = totals.skippedBudget > 0
+	local budgetPart = if totals.skippedBudget > 0 then string.format(", budget_skip=%d", totals.skippedBudget) else ""
 	local summary = string.format(
-		"%d checked (%d unsupported, %d parked, %d vp_skip, %d no_cam), viewports=%d/%d (visible=%d), %d errors, %d warnings",
+		"%d checked (%d unsupported, %d parked, %d vp_skip, %d no_cam%s), viewports=%d/%d (visible=%d), %d errors, %d warnings",
 		totals.checked,
 		totals.unsupported,
 		totals.skippedParked,
 		totals.skippedViewport,
 		totals.cameraUnavailable,
+		budgetPart,
 		vpPopulated,
 		vpTotal,
 		vpVisible,
@@ -2742,7 +3116,7 @@ function GeomAudit.auditWorld(sim, opts)
 	)
 
 	return {
-		ok = totals.errors == 0,
+		ok = totals.errors == 0 and not isTruncated,
 		errors = totals.errors,
 		warnings = totals.warnings,
 		total = totalIssues,
@@ -2751,6 +3125,7 @@ function GeomAudit.auditWorld(sim, opts)
 		skippedParked = totals.skippedParked,
 		skippedViewport = totals.skippedViewport,
 		skippedBudget = totals.skippedBudget,
+		truncated = isTruncated,
 		cameraUnavailable = totals.cameraUnavailable,
 		hiddenFlicker = totals.hiddenFlicker,
 		viewportsTotal = vpTotal,

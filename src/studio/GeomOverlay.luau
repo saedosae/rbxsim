@@ -3,6 +3,7 @@ local GeomOverlay = {}
 
 GeomOverlay.OVERLAY_NAME = "_GeomGuardOverlay"
 GeomOverlay.MARKER_TAG = "_GeomGuardMarker"
+local CAM_STEP_NAME = "_GeomGuardOverlayCameraLock"
 
 GeomOverlay.KIND_COLORS = {
 	z_fight_coplanar = Color3.fromRGB(255, 210, 40),
@@ -29,6 +30,9 @@ local STRIP_CLASSES = {
 }
 
 local savedCameraState = nil
+local lockedCamCFrame = nil
+local lockedCamFov = nil
+local camStepBound = false
 
 local function resolveAudit(opts)
 	if opts and opts.geomAudit then
@@ -98,6 +102,17 @@ local function rawDescendants(root)
 end
 
 function GeomOverlay.restoreCamera(opts)
+	if camStepBound and game then
+		pcall(function()
+			local rs = game:GetService("RunService")
+			if rs and rs.UnbindFromRenderStep then
+				rs:UnbindFromRenderStep(CAM_STEP_NAME)
+			end
+		end)
+		camStepBound = false
+	end
+	lockedCamCFrame = nil
+	lockedCamFov = nil
 	if not savedCameraState then
 		return false
 	end
@@ -112,6 +127,25 @@ function GeomOverlay.restoreCamera(opts)
 	end
 	savedCameraState = nil
 	return true
+end
+
+function GeomOverlay.setWorldMarkersVisible(visible, opts)
+	local ws = envWorkspace(opts)
+	local overlay = ws and ws:FindFirstChild(GeomOverlay.OVERLAY_NAME)
+	if not overlay then
+		return 0
+	end
+	local changed = 0
+	for _, ch in overlay:GetChildren() do
+		if ch:IsA("SelectionBox") or ch:IsA("SphereHandleAdornment") then
+			pcall(function() ch.Visible = visible end)
+			changed += 1
+		elseif ch:IsA("BillboardGui") then
+			pcall(function() ch.Enabled = visible end)
+			changed += 1
+		end
+	end
+	return changed
 end
 
 function GeomOverlay.clearMarkers(opts)
@@ -168,9 +202,15 @@ local function markWorldPart(overlay, ws, part, color, atPos, label)
 	box.Parent = overlay
 	boxes += 1
 	if atPos then
+		local terrain = ws:FindFirstChildOfClass("Terrain")
 		local pin = Instance.new("SphereHandleAdornment")
-		pin.Adornee = ws:FindFirstChildOfClass("Terrain") or part
-		pin.CFrame = CFrame.new(atPos[1], atPos[2], atPos[3])
+		pin.Adornee = terrain or part
+		local worldPos = Vector3.new(atPos[1], atPos[2], atPos[3])
+		if terrain then
+			pin.CFrame = CFrame.new(worldPos)
+		else
+			pin.CFrame = CFrame.new(part.CFrame:PointToObjectSpace(worldPos))
+		end
 		pin.Radius = 0.25
 		pin.Color3 = color
 		pin.AlwaysOnTop = true
@@ -290,11 +330,17 @@ function GeomOverlay.markViewportFindings(vp, report, cam, stageIndex, opts)
 					return cam:WorldToViewportPoint(Vector3.new(f.at[1], f.at[2], f.at[3]))
 				end)
 				if okPt and pt and inFront then
+					local sx, sy = pt.X, pt.Y
+					local okVs, vs = pcall(function() return cam.ViewportSize end)
+					if okVs and vs and vs.X > 1 and vs.Y > 1 then
+						sx = pt.X / vs.X
+						sy = pt.Y / vs.Y
+					end
 					local lbl = Instance.new("TextLabel")
 					lbl.Name = GeomOverlay.MARKER_TAG
 					lbl.Size = UDim2.fromOffset(120, 20)
 					lbl.AnchorPoint = Vector2.new(0.5, 0.5)
-					lbl.Position = UDim2.fromScale(math.clamp(pt.X, 0.08, 0.92), math.clamp(pt.Y, 0.08, 0.92))
+					lbl.Position = UDim2.fromScale(math.clamp(sx, 0.08, 0.92), math.clamp(sy, 0.08, 0.92))
 					lbl.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
 					lbl.BackgroundTransparency = 0.2
 					lbl.TextColor3 = c
@@ -320,7 +366,18 @@ function GeomOverlay.markViewportFindings(vp, report, cam, stageIndex, opts)
 		local solids = report.allSolids or report.solids or {}
 		local minX, minY, minZ = math.huge, math.huge, math.huge
 		local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+		local mMinX, mMinY, mMinZ = math.huge, math.huge, math.huge
+		local mMaxX, mMaxY, mMaxZ = -math.huge, -math.huge, -math.huge
+		local modelCloned = 0
 		local clonedCount = 0
+		local function clearTags(obj)
+			local okT, tags = pcall(function() return obj:GetTags() end)
+			if okT and type(tags) == "table" then
+				for _, tag in tags do
+					pcall(function() obj:RemoveTag(tag) end)
+				end
+			end
+		end
 		for _, s in solids do
 			if s.source and s.source:IsA("BasePart") then
 				local copy = s.source:Clone()
@@ -332,32 +389,50 @@ function GeomOverlay.markViewportFindings(vp, report, cam, stageIndex, opts)
 				copy.CanCollide = false
 				copy.CanQuery = false
 				copy.CanTouch = false
+				clearTags(copy)
 				pcall(function() copy:SetAttribute("_GeomStagePart", s.turntableStage == true) end)
 				for _, ch in rawDescendants(copy) do
-					if shouldStripChild(ch) then
+					if ch:IsA("BasePart") or shouldStripChild(ch) then
 						pcall(function() ch:Destroy() end)
 					else
+						clearTags(ch)
 						pcall(function() ch.Archivable = false end)
 					end
 				end
 				copy.CFrame = copy.CFrame + offset
 				copy.Parent = stage
 				clonedCount += 1
-				local p = copy.CFrame.Position
-				local sz = copy.Size
-				local r = 0.5 * math.sqrt(sz.X * sz.X + sz.Y * sz.Y + sz.Z * sz.Z)
-				minX = math.min(minX, p.X - r)
-				minY = math.min(minY, p.Y - r)
-				minZ = math.min(minZ, p.Z - r)
-				maxX = math.max(maxX, p.X + r)
-				maxY = math.max(maxY, p.Y + r)
-				maxZ = math.max(maxZ, p.Z + r)
+				local cf = copy.CFrame
+				local p = cf.Position
+				local hx, hy, hz = copy.Size.X * 0.5, copy.Size.Y * 0.5, copy.Size.Z * 0.5
+				local rv, uv, lv = cf.RightVector, cf.UpVector, cf.LookVector
+				local ex = math.abs(rv.X) * hx + math.abs(uv.X) * hy + math.abs(lv.X) * hz
+				local ey = math.abs(rv.Y) * hx + math.abs(uv.Y) * hy + math.abs(lv.Y) * hz
+				local ez = math.abs(rv.Z) * hx + math.abs(uv.Z) * hy + math.abs(lv.Z) * hz
+				minX = math.min(minX, p.X - ex)
+				minY = math.min(minY, p.Y - ey)
+				minZ = math.min(minZ, p.Z - ez)
+				maxX = math.max(maxX, p.X + ex)
+				maxY = math.max(maxY, p.Y + ey)
+				maxZ = math.max(maxZ, p.Z + ez)
+				if not s.turntableStage then
+					modelCloned += 1
+					mMinX = math.min(mMinX, p.X - ex)
+					mMinY = math.min(mMinY, p.Y - ey)
+					mMinZ = math.min(mMinZ, p.Z - ez)
+					mMaxX = math.max(mMaxX, p.X + ex)
+					mMaxY = math.max(mMaxY, p.Y + ey)
+					mMaxZ = math.max(mMaxZ, p.Z + ez)
+				end
 			end
 		end
 		if clonedCount > 0 then
 			local cx, cy, cz = (minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5
+			local px = if modelCloned > 0 then (mMinX + mMaxX) * 0.5 else cx
+			local py = if modelCloned > 0 then (mMinY + mMaxY) * 0.5 else cy
+			local pz = if modelCloned > 0 then (mMinZ + mMaxZ) * 0.5 else cz
 			local span = math.max(1.0, math.sqrt((maxX - minX) ^ 2 + (maxY - minY) ^ 2 + (maxZ - minZ) ^ 2))
-			local dist = math.max(2.5, span * 1.45)
+			local dist = math.max(2.5, span * 1.15)
 			local cameras = {}
 			for _, deg in { 0, 90, 180, 270 } do
 				local rad = math.rad(deg)
@@ -373,6 +448,7 @@ function GeomOverlay.markViewportFindings(vp, report, cam, stageIndex, opts)
 				viewport = vp:GetFullName(),
 				clonedParts = clonedCount,
 				center = { cx, cy, cz },
+				pivot = { px, py, pz },
 				span = span,
 				offset = { offset.X, offset.Y, offset.Z },
 				cameras = cameras,
@@ -402,10 +478,44 @@ function GeomOverlay.cameraNudgeFrame(pos, lookAt, nudgeStuds, fov, opts)
 	end
 	local eye = Vector3.new(pos[1], pos[2], pos[3])
 	local target = Vector3.new(lookAt[1], lookAt[2], lookAt[3])
-	local baseCf = CFrame.lookAt(eye, target)
+	local delta = target - eye
+	if delta.Magnitude < 1e-4 then
+		eye = target + Vector3.new(0, 0, 5)
+		delta = target - eye
+	end
+	local dir = delta.Unit
+	local up = if math.abs(dir.Y) > 0.98 then Vector3.xAxis else Vector3.yAxis
+	local baseCf = CFrame.lookAt(eye, target, up)
 	local nudge = tonumber(nudgeStuds) or 0
-	cam.CFrame = if nudge ~= 0 then baseCf * CFrame.new(nudge, 0, 0) else baseCf
-	return cam.CFrame
+	local targetCf = if nudge ~= 0 then baseCf * CFrame.new(nudge, 0, 0) else baseCf
+	lockedCamCFrame = targetCf
+	lockedCamFov = fov or cam.FieldOfView
+	cam.CFrame = targetCf
+	if not camStepBound and game then
+		local okBind = pcall(function()
+			local rs = game:GetService("RunService")
+			if rs and rs.BindToRenderStep then
+				local prio = 205
+				if Enum and Enum.RenderPriority and Enum.RenderPriority.Camera then
+					prio = Enum.RenderPriority.Camera.Value + 5
+				end
+				rs:BindToRenderStep(CAM_STEP_NAME, prio, function()
+					local c = ws and ws.CurrentCamera
+					if c and lockedCamCFrame then
+						c.CameraType = Enum.CameraType.Scriptable
+						if lockedCamFov then
+							c.FieldOfView = lockedCamFov
+						end
+						c.CFrame = lockedCamCFrame
+					end
+				end)
+			end
+		end)
+		if okBind then
+			camStepBound = true
+		end
+	end
+	return targetCf
 end
 
 function GeomOverlay.rotateStageDeg(stageModel, pivot, deg)
@@ -447,14 +557,26 @@ function GeomOverlay.runPlaySoloAudit(opts)
 	local unsupportedTargets = {}
 	for _, s in wSolids do
 		if (s.shape == "other" or s.nonUniform) and #unsupportedTargets < 12 then
-			local span = math.max(1.0, math.sqrt(s.w * s.w + s.h * s.h + s.d * s.d))
-			table.insert(unsupportedTargets, {
-				name = s.name,
-				class = s.class,
-				center = { s.x, s.y, s.z },
-				span = span,
-				cameraPos = { s.x + span * 1.1, s.y + span * 0.45, s.z + span * 1.1 },
-			})
+			local nearExisting = false
+			for _, prev in unsupportedTargets do
+				local dx = s.x - prev.center[1]
+				local dy = s.y - prev.center[2]
+				local dz = s.z - prev.center[3]
+				if dx * dx + dy * dy + dz * dz < 1.0 then
+					nearExisting = true
+					break
+				end
+			end
+			if not nearExisting then
+				local span = math.max(1.0, math.sqrt(s.w * s.w + s.h * s.h + s.d * s.d))
+				table.insert(unsupportedTargets, {
+					name = s.name,
+					class = s.class,
+					center = { s.x, s.y, s.z },
+					span = span,
+					cameraPos = { s.x + span * 0.45, s.y + span * 0.25, s.z + span * 1.15 },
+				})
+			end
 		end
 	end
 
@@ -462,6 +584,7 @@ function GeomOverlay.runPlaySoloAudit(opts)
 	local viewportReports = {}
 	local seenVp = {}
 	local stageIdx = 0
+	local allOk = wReport.ok
 	local overlay = ws:FindFirstChild(GeomOverlay.OVERLAY_NAME)
 	if opts.scanViewports ~= false then
 		for _, root in envGuiRoots(opts) do
@@ -478,6 +601,9 @@ function GeomOverlay.runPlaySoloAudit(opts)
 				end
 				local vpRep = GeomAudit.auditViewportFrame(inst, opts)
 				if vpRep then
+					if not vpRep.ok then
+						allOk = false
+					end
 					local cam = inst.CurrentCamera or inst:FindFirstChildWhichIsA("Camera")
 					local plain = GeomAudit.plain(vpRep, "ViewportFrame:" .. inst:GetFullName())
 					table.insert(viewportReports, plain)
@@ -494,7 +620,7 @@ function GeomOverlay.runPlaySoloAudit(opts)
 	end
 
 	return {
-		ok = wReport.ok,
+		ok = allOk,
 		world = GeomAudit.plain(wReport, "Workspace"),
 		worldVisual = worldVisual,
 		viewports = viewportReports,

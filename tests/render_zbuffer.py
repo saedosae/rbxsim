@@ -628,6 +628,94 @@ def test_flicker_diff_tolerates_1px_shift_and_flags_gpu_zfight():
         assert dirty["flickerDetected"] and dirty["flickerPixels"] > 1000, f"GPU flicker missed: {dirty}"
         assert os.path.isfile(p_out)
 
+        p_la = os.path.join(tmp, "line_a.png")
+        p_lb = os.path.join(tmp, "line_b.png")
+        la = np.zeros((32, 32, 3), dtype=np.uint8)
+        lb = np.zeros((32, 32, 3), dtype=np.uint8)
+        la[:, 10] = 255
+        lb[:, 11] = 255
+        Image.fromarray(la).save(p_la)
+        Image.fromarray(lb).save(p_lb)
+        line_res = flicker_diff_images(p_la, p_lb, threshold=16, min_pixels=1)
+        assert not line_res["flickerDetected"] and line_res["flickerPixels"] == 0, f"1px line shift false-flagged: {line_res}"
+
+        p_za = os.path.join(tmp, "zebra_a.png")
+        p_zb = os.path.join(tmp, "zebra_b.png")
+        za = np.zeros((32, 32, 3), dtype=np.uint8)
+        zb = np.zeros((32, 32, 3), dtype=np.uint8)
+        za[:, ::2] = (255, 0, 0)
+        za[:, 1::2] = (0, 255, 0)
+        zb[:, ::2] = (0, 255, 0)
+        zb[:, 1::2] = (255, 0, 0)
+        Image.fromarray(za).save(p_za)
+        Image.fromarray(zb).save(p_zb)
+        zebra_res = flicker_diff_images(p_za, p_zb, threshold=16, min_pixels=24)
+        assert zebra_res["flickerDetected"] and zebra_res["stripePixels"] > 500, f"R/G zebra missed: {zebra_res}"
+
+
+def test_review_renderer_regressions_wedge_grazing_glass_ball_order_and_alpha():
+    import math
+    ang = math.radians(2.0)
+    ca, sa = math.cos(ang), math.sin(ang)
+    wedge = dict(
+        part((0, 0, -10), (2, 2, 2), (0.8, 0.5, 0.2)),
+        shape="Wedge", right=[ca, 0, -sa], up=[0, 1, 0], look=[sa, 0, ca],
+    )
+    r_w = Renderer({"camera": BASE_CAMERA, "parts": [wedge]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_w.render()
+    mid = px(r_w, (0, 0, -10))
+    assert r_w.nbuf[mid][1] > 0.5, f"wedge slope normal inverted under 2deg yaw: {r_w.nbuf[mid]}"
+
+    ang75 = math.radians(75.0)
+    c75, s75 = math.cos(ang75), math.sin(ang75)
+    nx, nz = s75, c75
+    g1 = dict(
+        part((0, 1, -8), (6, 4, 0.4), (0.9, 0.1, 0.1)),
+        id="g1", right=[c75, 0, -s75], up=[0, 1, 0], look=[-nx, 0, -nz],
+    )
+    g2 = dict(
+        part((nx * 0.01, 1, -8 + nz * 0.01), (6, 4, 0.4), (0.1, 0.2, 0.9)),
+        id="g2", right=[c75, 0, -s75], up=[0, 1, 0], look=[-nx, 0, -nz],
+    )
+    rg = Renderer({"camera": BASE_CAMERA, "parts": [g1, g2]}, 200, 160, no_telemetry=True, highlight_geom=True)
+    rg.render()
+    assert rg.zfight_mask.sum() > 20, "grazing 75deg coplanar pair must trigger zfight_mask via normal projection"
+
+    glass_a = dict(part((0, 1, -8), (4, 4, 2), (0.9, 0.1, 0.1)), id="gla", transparency=0.5)
+    glass_b = dict(part((0, 1, -6), (4, 4, 2), (0.1, 0.4, 0.9)), id="glb", transparency=0.5)
+    r_gl = Renderer({"camera": BASE_CAMERA, "parts": [glass_a, glass_b]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_gl.render()
+    assert r_gl.zfight_mask.sum() > 20, "flush opposing transparent panels must flag zfight_mask"
+
+    pa = dict(part((0, 1, -10), (6, 6, 1), (0.9, 0.1, 0.1)), id="oa")
+    pb = dict(part((0, 1, -10), (6, 6, 1), (0.1, 0.1, 0.9)), id="ob")
+    ball = dict(part((0, 1, -9.49), (1.0, 1.0, 1.0), (0.2, 0.9, 0.2)), shape="Ball", id="occ_ball")
+    r_after = Renderer({"camera": BASE_CAMERA, "parts": [pa, pb, ball]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_after.render()
+    r_before = Renderer({"camera": BASE_CAMERA, "parts": [ball, pa, pb]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_before.render()
+    b_mid = px(r_after, (0, 1, -9.0))
+    assert not r_after.zfight_mask[b_mid] and not r_before.zfight_mask[b_mid], "closer opaque ball must clear zfight_mask in either draw order"
+
+    blue_glass = dict(part((0, 1, -8), (4, 4, 1), (0.1, 0.2, 0.9)), id="bg", transparency=0.5)
+    vp_scene = {
+        "name": "AlphaCheck",
+        "path": "PlayerGui.AlphaCheck",
+        "camera": BASE_CAMERA,
+        "parts": [blue_glass],
+        "geomOverlay": {"gap": 0.025, "componentClipParts": ["bg"], "turntableClipParts": []},
+    }
+    vr = ViewportRenderer(vp_scene, 120, 120, highlight_geom=True)
+    arr = np.array(vr.image())
+    center_alpha = int(arr[60, 60, 3])
+    assert 150 <= center_alpha <= 180, f"expected source-over highlight alpha ~163, got {center_alpha}"
+
+    cyl_x = part((0, 0, 0), (4, 1.5, 1.5), DUMMY_C)
+    _, sky = shot(camera=TOP_CAMERA)
+    r_sc, sc_img = shot([dict(cyl_x, mesh={"kind": "SpecialCylinder", "scale": [1, 1, 1]})], camera=TOP_CAMERA)
+    assert not np.array_equal(sc_img[px(r_sc, (1.6, 0, 0))], sky[px(r_sc, (1.6, 0, 0))]), "SpecialCylinder must extend along X"
+    assert np.array_equal(sc_img[px(r_sc, (0, 0, 1.6))], sky[px(r_sc, (0, 0, 1.6))]), "SpecialCylinder must stay narrow along Z"
+
 
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

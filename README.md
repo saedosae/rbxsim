@@ -67,7 +67,7 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 - Consoles: `client:setControllerProfile("xbox"|"ps5"|"ps4"|"switch"|"generic")` drives `GetStringForKeyCode` (PlayStation reports `ButtonCross`, `ButtonCircle`, ...) and `GetImageForKeyCode`; `setConsole(bool)` sets `IsTenFootInterface`. Gamepad1..8 are separate: `connectGamepad(n)`, `disconnectGamepad(n)`, `pressGamepad(btn, hold, n)`, `setGamepadStick("L"|"R", x, y, n)`, `setGamepadTrigger("L2"|"R2", z, n)`. Only Gamepad1 drives engine GUI navigation, which follows `NextSelection*`, `SelectionGroup` + `SelectionBehavior*=Stop`, and sinks `ButtonA` on a selected button. `HapticService` (`sim:getHapticLog()`) and `GamepadService` are stubbed.
 - Mobile: touch gestures keep one `InputObject` per finger from Begin to End (`tapScreen`, `touchDrag`, `touchPinch`, `touchHold` advance simulated time). Touch mode adds a `PlayerGui.TouchGui` (thumbstick + jump) that follows `GuiService.TouchControlsEnabled`; `setTouchMoveVector(x, z)` feeds `PlayerModule:GetControls():GetMoveVector()` and walks the default avatar. `setSafeInsets(top, bottom, left, right)` and `setDevicePreset(desktop|phone_se|phone_notch|tablet|xbox_720|ps5_720|ps5_1080|switch_720)` apply `ScreenInsets` safe areas; `sim:auditDevice(1, preset)` adds the `notch_unsafe`, `thumbstick_overlap`, `tv_overscan` and `console_small_text` rules.
 - Headless rendering supports Z-buffered PNG, contact sheets, H.264 MP4, and pixel diff. `renderer/render.py` and `viewer/index.html` render `SurfaceGui` content in perspective on 3D part faces.
-- **Browser viewer:** Explorer, Properties, Network, UI Audit and live `Config` Tune tabs, free camera, viewport presets, Server/Client Luau console, `Snap` button.
+- **Browser viewer:** Explorer, Properties, Network, UI Audit and live `Config` Tune tabs, free camera, viewport presets, Server/Client Luau console, `Geom` (`Alt+G`) Z-fight/clip highlight mode (`?geom=1`), `Snap` button.
 
 ## CLI reference
 
@@ -96,14 +96,14 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 
 ### Baseline-aware gate
 
-Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` fail only on new ones:
+Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` / `--strict-geometry` fail only on new ones:
 
 ```sh
-rbxsim gate . --write-baseline .rbxsim/baseline.json   # records ui[] and waits[] (suppresses strict UI/wait failures only)
-rbxsim gate . --strict --overlay ../staged             # fails only on new UI issues / waits
+rbxsim gate . --audit-geometry --write-baseline .rbxsim/baseline.json   # records ui[], waits[], and optional geom[]
+rbxsim gate . --strict --strict-geometry --overlay ../staged            # fails only on new UI/wait/geometry errors (and budget truncation)
 ```
 
-`.rbxsim/baseline.json` is picked up automatically when no `--baseline` is given; `--baseline none` disables tracking and `--baseline boot` audits the unpatched project in the same run (requires `--overlay`, otherwise exit 2). Baselines are `version: 1` JSON; fingerprints carry resolution, kind and instance path but no pixels, so a 1px layout drift stays "known". A bad version fails cleanly with exit 1.
+`.rbxsim/baseline.json` is picked up automatically when no `--baseline` is given; `--baseline none` disables tracking and `--baseline boot` audits the unpatched project in the same run (requires `--overlay`, otherwise exit 2). Baselines are `version: 1` JSON; fingerprints carry resolution, kind and instance path (or target, kind, sorted pair and optional resolution for `geom`) with no pixels, so a 1px layout drift stays "known". Older baselines without `geom` stay compatible and treat geometry issues as new until re-written with `--audit-geometry`. A bad version fails cleanly with exit 1.
 
 ### One-shot agent gate
 

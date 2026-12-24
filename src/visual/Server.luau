@@ -71,6 +71,10 @@ local function finite(value: any, default: number): number
 	return if n and n == n and math.abs(n) < math.huge then n else default
 end
 
+local function geomRequested(query: any): boolean
+	return query.geom == "1" or query.geom == "true"
+end
+
 local function safe(value: any): any
 	return Snapshot.jsonValue(value, 0)
 end
@@ -299,14 +303,21 @@ function Server.start(sim: any, opts: any?)
 		return json(200, { cursor = #logs + #remotes * CURSOR_BASE, logs = outLogs, remotes = outRemotes })
 	end
 
-	local function routeControl(body: any)
+	local function routeControl(body: any, query: any)
 		local action = body.action
 		local s = state.sim
 		if action == "capture" then
 			if type(opts.onCapture) ~= "function" then
 				return json(400, {ok=false,error="capture handler unavailable"})
 			end
-			local ok, path = pcall(opts.onCapture,state.sim,state.view)
+			local ok, path
+			if body.highlightGeom == true or geomRequested(query) then
+				local view = state.view
+				local snapshot = Snapshot.attachGeomOverlay(Snapshot.capture(s, view), s, view)
+				ok, path = pcall(opts.onCapture, s, view, { highlightGeom = true, snapshot = snapshot })
+			else
+				ok, path = pcall(opts.onCapture, s, state.view)
+			end
 			if not ok or type(path) ~= "string" then
 				return json(500, {ok=false,error=tostring(path)})
 			end
@@ -558,6 +569,11 @@ function Server.start(sim: any, opts: any?)
 				return routeState()
 			elseif path == "/api/snapshot" then
 				local view = viewFromQuery(query)
+				if geomRequested(query) then
+					local snap = Snapshot.attachGeomOverlay(Snapshot.capture(s, view), s, view)
+					snap.parts = Json.array(snap.parts)
+					return { status = 200, headers = JSON_HEADERS, body = Json.encode(snap) }
+				end
 				return { status = 200, headers = JSON_HEADERS, body = Snapshot.captureJson(s, view) }
 			elseif path == "/api/tree" then
 				return json(200, Snapshot.serializeTree(s, viewFromQuery(query), query.root, tonumber(query.depth)))
@@ -582,7 +598,7 @@ function Server.start(sim: any, opts: any?)
 				body = decoded
 			end
 			if path == "/api/control" then
-				return routeControl(body)
+				return routeControl(body, query)
 			elseif path == "/api/input" then
 				return routeInput(body)
 			elseif path == "/api/eval" then

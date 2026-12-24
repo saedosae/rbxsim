@@ -815,16 +815,30 @@ local notableMaterials = {
 	Glass = true, ForceField = true, Ice = true, Sand = true, Snow = true,
 	Granite = true, Concrete = true, Pavement = true,
 }
-local primitiveMeshes = { Sphere = true, Cylinder = true, Wedge = true, Head = true, Brick = true }
+local primitiveMeshes = { Sphere = true, Cylinder = true, SpecialCylinder = true, Wedge = true, Head = true, Brick = true }
 
 local function partDetails(inst, size)
-	local mesh, visualSize, decals
+	local mesh, visualSize, meshOffset, decals
 	for _, child in rawget(inst, "__children") or {} do
 		local class = rawget(child, "__className")
-		if class == "SpecialMesh" and not mesh then
-			local kind = enumName(field(child, "MeshType"), "Head")
+		if (class == "SpecialMesh" or class == "CylinderMesh" or class == "BlockMesh") and not mesh then
 			local scale = field(child, "Scale") or Vector3.one
+			local offset = field(child, "Offset")
+			local kind
+			if class == "CylinderMesh" then
+				kind = "Cylinder"
+			elseif class == "BlockMesh" then
+				kind = "Brick"
+			else
+				kind = enumName(field(child, "MeshType"), "Head")
+				if kind == "Cylinder" then
+					kind = "SpecialCylinder"
+				end
+			end
 			mesh = { kind = kind, scale = arr3(scale) }
+			if offset and (offset.X ~= 0 or offset.Y ~= 0 or offset.Z ~= 0) then
+				meshOffset = offset
+			end
 			if primitiveMeshes[kind] then
 				visualSize = arr3(size * scale)
 			end
@@ -840,7 +854,7 @@ local function partDetails(inst, size)
 			end
 		end
 	end
-	return mesh, visualSize, decals
+	return mesh, visualSize, decals, meshOffset
 end
 
 local function collectParts(wsDescendants: { any }): { any }
@@ -862,7 +876,10 @@ local function collectParts(wsDescendants: { any }): { any }
 				local uv = cf.UpVector
 				local lv = cf.LookVector
 				local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
-				local mesh, visualSize, decals = partDetails(inst, size)
+				local mesh, visualSize, decals, meshOffset = partDetails(inst, size)
+				if meshOffset then
+					pos = pos + rv * meshOffset.X + uv * meshOffset.Y - lv * meshOffset.Z
+				end
 				table.insert(out, {
 					id = simId(inst),
 					name = tostring(if props then props.Name else inst.Name),
@@ -1484,6 +1501,7 @@ function Snapshot.captureViewportScenes(sim: any, opts: any?): { any }
 		table.insert(scenes, {
 			name = tostring(field(vp, "Name") or "ViewportFrame"),
 			path = fullPath(vp),
+			aspect = GeomAudit.aspectOfViewport(vp),
 			camera = camData,
 			cameraUnavailable = camUnavailable,
 			pivot = pivot,

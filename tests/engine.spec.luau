@@ -554,6 +554,56 @@ return function(t)
 		end)
 	end)
 
+	t.test("Fingerprint.geom is deterministic, order independent and resolution aware", function()
+		local Fingerprint = require("../src/engine/Fingerprint")
+		local issue = { kind = "z_fight_coplanar", severity = "error", target = " Server.Workspace ",
+			nameA = "Workspace.Model.PartB", nameB = "Workspace.Model.PartA", detail = "area=1.000", idA = "7" }
+		local fp = Fingerprint.geom(issue)
+		t.eq(fp, "geom|Server.Workspace|z_fight_coplanar|Workspace.Model.PartA&Workspace.Model.PartB")
+		local swapped = table.clone(issue)
+		swapped.nameA, swapped.nameB, swapped.idA, swapped.detail = issue.nameB, issue.nameA, "99", "area=2.500"
+		t.eq(Fingerprint.geom(swapped), fp)
+
+		local wide, narrow = table.clone(issue), table.clone(issue)
+		wide.resolution, narrow.resolution = "1280x720", "667x375"
+		t.eq(Fingerprint.geom(wide), fp .. "|1280x720")
+		t.ok(Fingerprint.geom(wide) ~= Fingerprint.geom(narrow))
+
+		local warn = table.clone(issue)
+		warn.severity = "warning"
+		t.eq(Fingerprint.geom(warn), fp .. "|warning")
+
+		local span = { kind = "viewport_precision", severity = "error", scope = "viewport", detail = "span 0.300 < 0.40 studs" }
+		local drifted = table.clone(span)
+		drifted.detail = "span 0.310 < 0.40 studs"
+		t.eq(Fingerprint.geom(span), Fingerprint.geom(drifted))
+		t.eq(Fingerprint.geom({ part = "Model.Egg" }), "geom|Workspace|geom|Model.Egg")
+
+		local tagged = Fingerprint.tagGeomIssues({ table.clone(issue), table.clone(swapped) })
+		t.eq(tagged[1].fingerprint, fp)
+		t.eq(tagged[2].fingerprint, fp .. "#2")
+	end)
+
+	t.test("Fingerprint baselines round-trip geom and keep older files untracked", function()
+		local Fingerprint = require("../src/engine/Fingerprint")
+		local text = Fingerprint.serializeBaseline({}, {}, {}, { "geom|b", { fingerprint = "geom|a" }, "geom|b" })
+		local tracked = Fingerprint.parseBaseline(text)
+		t.eq(#tracked.geomEntries, 2)
+		t.eq(tracked.geomEntries[1].fingerprint, "geom|a")
+		t.ok(tracked.geom["geom|a"] ~= nil and tracked.geom["geom|b"] ~= nil)
+
+		local empty = Fingerprint.parseBaseline(Fingerprint.serializeBaseline({}, {}, {}, {}))
+		t.ok(empty.geom ~= nil and next(empty.geom) == nil)
+
+		t.ok(not Fingerprint.serializeBaseline({}, {}, {}):find('"geom"', 1, true))
+		local legacy = Fingerprint.parseBaseline('{"version":1,"ui":[],"waits":[]}')
+		t.eq(legacy.geom, nil)
+
+		local bad, err = Fingerprint.parseBaseline('{"version":1,"ui":[],"waits":[],"geom":{"a":"b"}}')
+		t.eq(bad, nil)
+		t.contains(err, "'geom' must be an array")
+	end)
+
 	t.test("Fingerprint rejects non-array baselines and avoids #n collisions", function()
 		local Fingerprint = require("../src/engine/Fingerprint")
 		local waits = Fingerprint.tagWaits({
@@ -3329,6 +3379,7 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 				t.ok(selBoxes >= 2 and spherePins >= 1)
 				t.eq(#out.stages, 1)
 				t.eq(#out.stages[1].cameras, 4)
+				t.ok(out.stages[1].pivot ~= nil)
 				local stageModel = folder:FindFirstChild(out.stages[1].name)
 				t.ok(stageModel ~= nil)
 				local clonedBase = stageModel:FindFirstChild("Base")
@@ -3373,4 +3424,132 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			if not okRun then error(res, 0) end
 		end)
 	end)
+
+	t.test("GeomAudit review regressions: curved SAT, orbit envelope, SpawnLocation, Humanoid viewport, auditMap duplicates, dedup and budget", function()
+			local wb = GeomAudit.fromSolids({
+				{ name = "W", shape = "wedge", x = 0, y = 0, z = 0, w = 100, h = 2, d = 2 },
+				{ name = "B", shape = "ball", x = 0, y = 1.9, z = 1.48, w = 2, h = 2, d = 2 },
+			})
+			local gWB = GeomAudit.sat(wb[1], wb[2])
+			t.near(gWB, 0.02, 0.005)
+
+			local cb = GeomAudit.fromSolids({
+				{ name = "C", shape = "cylinder", x = 0, y = 0, z = 0, w = 4, h = 20, d = 20 },
+				{ name = "X", shape = "box", x = 0, y = 10.85, z = 5.96, w = 4, h = 2, d = 8 },
+			})
+			local gCB = GeomAudit.sat(cb[1], cb[2])
+			t.near(gCB, 0.0431, 0.005)
+
+			local bf = GeomAudit.fromSolids({
+				{ name = "B", shape = "ball", x = 0.207389582, y = 0, z = -0.42, w = 0.2, h = 0.2, d = 0.2 },
+			})
+			local rBF = GeomAudit.audit(bf, {
+				mode = "viewport",
+				cameraPos = { 0, 0, 0 },
+				cameraLook = { 0, 0, -1 },
+				cameraFov = 40,
+				cameraAspect = 1,
+				nearPlaneMin = 0.35,
+				nearPlaneZ = 0.1,
+			})
+			t.eq(rBF.errors, 0)
+
+			local rOrbit = GeomAudit.auditTurntable(
+				{
+					{ name = "Left", shape = "box", x = -5, y = 0, z = 0, w = 1, h = 1, d = 1 },
+					{ name = "Right", shape = "box", x = 5, y = 0, z = 0, w = 1, h = 1, d = 1 },
+				},
+				{
+					{ name = "OrbitMote", shape = "box", x = 1, y = 0, z = 0, w = 0.5, h = 0.5, d = 0.5, turntableStage = true, turntableOrbit = true },
+				}
+			)
+			t.eq(#rOrbit.findings, 0)
+
+			local ocStage, ocOrbit = GeomAudit.isStagePartName("OrbitalCannon")
+			t.eq(ocStage, false)
+			t.eq(ocOrbit, false)
+
+			local ctx, ws, physics = makeEnv()
+			local floor = part(ctx, ws, "Floor", Vector3.new(0, 0, 0), Vector3.new(30, 1, 30))
+			floor.Color = Color3.fromRGB(40, 40, 40)
+			local spawn = Instance.new("SpawnLocation", ctx)
+			spawn.Anchored, spawn.Size, spawn.CFrame, spawn.Color, spawn.Parent = true, Vector3.new(6, 1, 6), CFrame.new(0, 0, 0), Color3.fromRGB(220, 40, 40), ws
+			local dupA = part(ctx, ws, "DupA", Vector3.new(12, 4, 0), Vector3.new(4, 4, 4))
+			dupA.Color = Color3.fromRGB(255, 0, 0)
+			local dupB = part(ctx, ws, "DupB", Vector3.new(12, 4, 0), Vector3.new(4, 4, 4))
+			dupB.Color = Color3.fromRGB(0, 0, 255)
+			local mapRes = SceneAudits.auditMap(ws, physics)
+			local zfCount = 0
+			for _, iss in mapRes.issues do
+				if iss.kind == "z_fighting" then zfCount += 1 end
+			end
+			t.ok(zfCount >= 2, "auditMap must flag both flush SpawnLocation and duplicate box parts")
+
+			local sim, cleanup = bootEmpty({ players = 1 })
+			local okRun, errRun = pcall(function()
+				sim:evalServer([[
+					local a = Instance.new("Part")
+					a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "RepA", true, Vector3.new(4, 4, 1), CFrame.new(0, 5, 0), Color3.fromRGB(220, 40, 40)
+					a.Parent = workspace
+					local b = Instance.new("Part")
+					b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "RepB", true, Vector3.new(3, 3, 1), CFrame.new(0, 5, 0.005), Color3.fromRGB(40, 80, 220)
+					b.Parent = workspace
+				]])
+				sim:stepFrames(2)
+				local client = sim:getClient(1)
+				client:eval([[
+					local pg = game:GetService("Players").LocalPlayer.PlayerGui
+					local gui = Instance.new("ScreenGui")
+					gui.Name = "RigCardGui"
+					gui.Parent = pg
+					local vp = Instance.new("ViewportFrame")
+					vp.Name = "RigVP"
+					vp.Size = UDim2.fromOffset(200, 200)
+					vp.Parent = gui
+					local cam = Instance.new("Camera")
+					cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 8), Vector3.new(0, 1, 0))
+					cam.FieldOfView = 50
+					cam.Parent = vp
+					vp.CurrentCamera = cam
+					local wm = Instance.new("WorldModel")
+					wm.Parent = vp
+					local rig = Instance.new("Model")
+					rig.Name = "HeroRig"
+					rig.Parent = wm
+					Instance.new("Humanoid").Parent = rig
+					local torso = Instance.new("Part")
+					torso.Name, torso.Anchored, torso.Size, torso.CFrame, torso.Color = "Torso", true, Vector3.new(2, 2, 1), CFrame.new(0, 1, 0), Color3.fromRGB(200, 100, 30)
+					torso.Parent = rig
+					local arm = Instance.new("Part")
+					arm.Name, arm.Anchored, arm.Size, arm.CFrame, arm.Color = "RightArm", true, Vector3.new(1, 2, 1), CFrame.new(1.2, 1, 0), Color3.fromRGB(40, 160, 220)
+					arm.Parent = rig
+					local joint = Instance.new("Motor6D")
+					joint.Part0, joint.Part1, joint.Parent = torso, arm, torso
+					local stageNear = Instance.new("Part")
+					stageNear.Name, stageNear.Anchored, stageNear.Size, stageNear.CFrame = "StagePedestal", true, Vector3.new(2, 2, 2), CFrame.new(0, 2, 7.8)
+					stageNear.Parent = wm
+				]])
+				local rep = sim:auditGeometry()
+				t.eq(rep.viewportsPopulated, 1, "Humanoid rig inside ViewportFrame must be audited")
+				local repZfCount = 0
+				local hasStageNear = false
+				for _, iss in rep.issues do
+					if iss.kind == "z_fight_coplanar" and (iss.nameA == "Workspace.RepA" or iss.nameB == "Workspace.RepA") then
+						repZfCount += 1
+					end
+					if iss.kind == "viewport_precision" then
+						hasStageNear = true
+					end
+				end
+				t.eq(repZfCount, 1, "replicated Workspace defect must not be double-counted across Server and Client")
+				t.eq(hasStageNear, true, "single stage solid inside ViewportFrame must receive near-plane audit")
+
+				local truncRep = sim:auditGeometry({ maxParts = 1 })
+				t.eq(truncRep.truncated, true)
+				t.eq(truncRep.ok, false)
+				t.ok(truncRep.skippedBudget >= 1)
+			end)
+			cleanup()
+			if not okRun then error(errRun, 0) end
+		end)
 end

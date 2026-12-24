@@ -1921,6 +1921,82 @@ require(shared.Stuck)]],
 		end)
 	end)
 
+	t.slow("gate --strict-geometry fails only on geometry errors absent from the baseline", function()
+		local function walls(x)
+			return string.format([[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "WallA", true, Vector3.new(6, 6, 1), CFrame.new(%d, 3, -10), Color3.fromRGB(220, 40, 40)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "WallB", true, Vector3.new(4, 4, 1), CFrame.new(%d, 3, -10.005), Color3.fromRGB(40, 40, 220)
+b.Parent = workspace
+]], x, x)
+		end
+		withProject({
+			["src/server/Main.server.luau"] = walls(0),
+			["src/client/Main.client.luau"] = [[
+local gui = Instance.new("ScreenGui")
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+local vp = Instance.new("ViewportFrame")
+vp.Name = "Card"
+vp.Size = UDim2.fromScale(0.3, 0.3)
+local cam = Instance.new("Camera")
+cam.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+cam.Parent = vp
+vp.CurrentCamera = cam
+vp.Parent = gui
+for i, color in { Color3.fromRGB(255, 220, 40), Color3.fromRGB(40, 220, 40) } do
+	local p = Instance.new("Part")
+	p.Name, p.Anchored, p.Size, p.CFrame, p.Color = "Face" .. i, true, Vector3.new(5 - i, 5 - i, 1), CFrame.new(), color
+	p.Parent = vp
+end
+]],
+		}, function(root)
+			local base = { "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }
+			local function gate(extra, code)
+				local args = table.clone(base)
+				table.move(extra, 1, #extra, #args + 1, args)
+				return runJson(args, code, root)
+			end
+
+			local unbaselined = gate({}, 1)
+			local errors = unbaselined.geomAudit.errors
+			t.ok(errors >= 3)
+			t.eq(unbaselined.baseline.geom.newErrors, errors)
+			t.contains(unbaselined.geomAudit.issues[1].fingerprint, "geom|")
+
+			gate({ "--write-baseline", "b.json" }, 0)
+			local written = serde.decode("json", fs.readFile(root .. "/b.json"))
+			t.eq(#written.geom, unbaselined.geomAudit.total)
+
+			local known = gate({ "--baseline", "b.json" }, 0)
+			t.eq(known.baseline.geom.new, 0)
+			t.eq(known.baseline.geom.baseline, unbaselined.geomAudit.total)
+			t.eq(known.baseline.geom.resolved, 0)
+
+			writeFiles(root .. "/added", { ["src/server/Extra.server.luau"] = walls(30) })
+			local added = gate({ "--overlay", "added", "--baseline", "b.json" }, 1)
+			local addedErrors = added.geomAudit.errors - errors
+			t.ok(addedErrors >= 1)
+			t.eq(added.baseline.geom.newErrors, addedErrors)
+			t.contains(table.concat(added.failReasons, ","), "strictGeometry:" .. addedErrors)
+			local plain = run({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--overlay", "added", "--baseline", "b.json" }, 1, root)
+			t.contains(plain.stdout, string.format("geom-baseline: new=%d", added.baseline.geom.new))
+
+			writeFiles(root .. "/clean", { ["src/shared/Unrelated.luau"] = "return 1" })
+			local boot = gate({ "--overlay", "clean", "--baseline", "boot" }, 0)
+			t.eq(boot.baseline.geom.new, 0)
+			t.eq(boot.baseline.geom.baseline, unbaselined.geomAudit.total)
+			local bootAdded = gate({ "--overlay", "added", "--baseline", "boot" }, 1)
+			t.eq(bootAdded.baseline.geom.newErrors, addedErrors)
+
+			run({ "gate", ".", "--seconds", "0.1", "--write-baseline", "legacy.json" }, 0, root)
+			t.eq(serde.decode("json", fs.readFile(root .. "/legacy.json")).geom, nil)
+			local legacy = gate({ "--baseline", "legacy.json" }, 1)
+			t.eq(legacy.baseline.geom.newErrors, errors)
+		end)
+	end)
+
 	t.slow("gate --audit-geometry/--strict-geometry and capture --viewport-sheet/--highlight-geom", function()
 		withProject({
 			["src/server/Main.server.luau"] = [[
