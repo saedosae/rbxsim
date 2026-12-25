@@ -153,6 +153,7 @@ local function findChildOfClass(inst: any, className: string): any?
 end
 
 local udims = setmetatable({}, { __mode = "k" })
+local udim2s = setmetatable({}, { __mode = "k" })
 
 local function udimPx(u: any, base: number, scale: number): number
 	if u == nil then
@@ -170,14 +171,14 @@ local function udimPx(u: any, base: number, scale: number): number
 end
 
 local function udim2Px(u: any, baseX: number, baseY: number, scale: number): (number, number)
-	local known = udims[u]
+	local known = udim2s[u]
 	if not known then
 		if typeof(u) ~= "UDim2" then
 			return udimPx(u.X, baseX, scale), udimPx(u.Y, baseY, scale)
 		end
 		local x, y = u.X, u.Y
 		known = { x.Scale, x.Offset, y.Scale, y.Offset }
-		udims[u] = known
+		udim2s[u] = known
 	end
 	return known[1] * baseX + known[2] * scale, known[3] * baseY + known[4] * scale
 end
@@ -803,7 +804,7 @@ local COLUMNS = { "inst", "x", "y", "w", "h", "childScale", "parts", "ctx", "rot
 
 local function newSolved(sg: any, displayOrder: number, sgIndex: number, room: number): any
 	local solved: any = {
-		sg = sg, displayOrder = displayOrder, sgIndex = sgIndex, global = false, count = 0, painted = 0, lookups = 0,
+		sg = sg, displayOrder = displayOrder, sgIndex = sgIndex, global = false, shared = false, count = 0, painted = 0, lookups = 0,
 		contentSizes = {}, scrolls = {}, recs = {},
 	}
 	for _, name in COLUMNS do
@@ -1099,8 +1100,12 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 		internal = isInternal(sg),
 	}
 	-- Remember every descendant (layouts and constraints too) so removing one dirties this screen.
-	local owner, real = self._owner, isInstance(sg)
+	local owner, solvedScreens, real = self._owner, self._screenCache, isInstance(sg)
 	local function own(node: any)
+		local previous = owner[node]
+		if previous and previous ~= sg and solvedScreens[previous] then
+			solvedScreens[previous].shared = true
+		end
 		owner[node] = sg
 		for _, c in if real then node.__children else children(node) do
 			own(c)
@@ -1168,8 +1173,12 @@ function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 		solvedOf[sg] = solved
 	end
 
+	local shared = false
+	for _, solved in screens do
+		shared = shared or solved.shared
+	end
 	cached = {
-		key = key, result = result, screens = screens, solvedOf = solvedOf, listed = false, mapped = false,
+		key = key, result = result, screens = screens, solvedOf = solvedOf, listed = false, mapped = false, shared = shared,
 		viewport = viewport, guiInset = guiInset, fixed = safe == nil and isFixed(viewport) and (guiInset == nil or isFixed(guiInset)),
 	}
 	self._cache[playerGui] = cached
@@ -1189,14 +1198,22 @@ function GuiLayout:_listed(playerGui: any, viewport: any?, guiInset: any?)
 	return result, assembled
 end
 
-function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
-	local result, assembled = self:_listed(playerGui, viewport, guiInset)
+local function recordsOf(assembled: any): any
+	local records = assembled.result.records
 	if not assembled.mapped then
-		for _, rec in result.order do
-			result.records[rec.inst] = rec
+		for _, solved in assembled.screens do
+			for at, inst in solved.inst do
+				records[inst] = recordAt(solved, at)
+			end
 		end
 		assembled.mapped = true
 	end
+	return records
+end
+
+function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
+	local result, assembled = self:_listed(playerGui, viewport, guiInset)
+	recordsOf(assembled)
 	return result
 end
 
@@ -1213,6 +1230,9 @@ local function onScreen(inst: any, playerGui: any): boolean
 end
 
 function GuiLayout:_find(inst: any, assembled: any): any?
+	if assembled.mapped or assembled.shared then
+		return recordsOf(assembled)[inst]
+	end
 	local solved = assembled.solvedOf[self._owner[inst]]
 	if solved == nil or not rolesOf(inst).object then
 		return nil
@@ -1222,8 +1242,8 @@ function GuiLayout:_find(inst: any, assembled: any): any?
 		at = solved.slots[inst]
 	elseif solved.lookups < 50 then
 		solved.lookups += 1
-		for slot, obj in solved.inst do
-			if rawequal(obj, inst) then
+		for slot = solved.count, 1, -1 do
+			if rawequal(solved.inst[slot], inst) then
 				at = slot
 				break
 			end
