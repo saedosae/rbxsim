@@ -20,7 +20,7 @@ Measured on the author's games (timings depend on hardware):
 ## Requirements
 
 - Lune 0.10.4
-- Python 3 with `Pillow` and `numpy` for rendering; `ffmpeg` for MP4
+- Python 3 with `Pillow` 10 or later and `numpy` for rendering; `ffmpeg` for MP4
 - `luau-lsp`, only for `gate --analyze`
 
 ## Quick start

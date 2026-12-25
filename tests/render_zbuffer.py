@@ -523,6 +523,51 @@ def test_viewport_frame_draws_its_parts_inside_the_frame():
     assert 90 < through[200, 200][0] < 170 and 90 < through[200, 200][2] < 170, "glass blends with the frame"
 
 
+def test_opaque_triangles_match_plain_numpy():
+    rng = np.random.default_rng(7)
+    r = Renderer({"camera": BASE_CAMERA}, 700, 300)
+    r._reset_buffers(np.zeros((300, 700, 4), dtype=np.uint8))
+    rgba, zbuf, glow = r.rgba.copy(), r.zbuf.copy(), np.zeros((300, 700, 3), dtype=np.uint8)
+    xs, ys = np.arange(700)[None, :] + 0.5, np.arange(300)[:, None] + 0.5
+    for i in range(400):
+        spread = (3, 12, 60, 900)[i % 4]
+        points = rng.uniform((-20, -20), (720, 320)) + rng.uniform(-spread, spread, (3, 2))
+        if i % 3 == 0:
+            points = np.round(points) + 0.5
+        depth = [0.25] * 3 if i % 5 == 0 else rng.uniform(0.01, 5, 3)
+        verts = [(float(x), float(y), float(w)) for (x, y), w in zip(points, depth)]
+        color, emissive = tuple(int(c) for c in rng.integers(0, 256, 3)), i % 7 == 0
+        r._raster_tri_opaque(*verts, color, emissive)
+        (x0, y0, w0), (x1, y1, w1), (x2, y2, w2) = verts
+        area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if area < 0:
+            x1, y1, w1, x2, y2, w2, area = x2, y2, w2, x1, y1, w1, -area
+        if area < 1e-4:
+            continue
+        e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+        e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+        e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+        invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+        shown = (e0 >= 0) & (e1 >= 0) & (e2 >= 0) & (invz > zbuf)
+        zbuf[shown], rgba[shown], glow[shown] = invz[shown], (*color, 255), color if emissive else 0
+    assert np.array_equal(r.zbuf, zbuf), "depth differs"
+    assert np.array_equal(r.rgba, rgba), "colour differs"
+    assert np.array_equal(r.emissive, glow), "glow differs"
+
+
+def test_gui_items_leave_nothing_for_the_next_item():
+    items = [gui_item([10 + 30 * i, 20, 200, 60], bgColor=[1, 0.2, 0.1], bgTransparency=0.5 * (i % 3), text="Faint text",
+                      textColor=[1, 1, 1], textSize=30, textTransparency=0.99 if i % 2 else 0.3, strokeThickness=i % 2)
+             for i in range(6)]
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA}
+    shared, one = Renderer(snap), Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    many = one.copy()
+    for item in items:
+        many = shared.draw_gui_item(many, item)
+        one = Renderer(snap).draw_gui_item(one, item)
+    assert many.tobytes() == one.tobytes()
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

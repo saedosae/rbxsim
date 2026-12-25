@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import html
 import json
 import math
@@ -36,6 +37,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import numpy as np
 
 NEAR = 0.1
+SMALL_TRIANGLE = 200
+TILE_WIDTH, TILE_HEIGHT = 256, 64
 
 # --------------------------------------------------------------------------
 # Small math / colour helpers
@@ -88,12 +91,12 @@ def lerp(a, b, t):
 
 
 def mix3(a, b, t):
-    return tuple(lerp(a[i], b[i], t) for i in range(3))
+    return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t
 
 
 def c255(c):
     """0..1 rgb triple -> 0..255 int triple."""
-    return tuple(int(round(clamp(x, 0.0, 1.0) * 255.0)) for x in c[:3])
+    return tuple([int(round(clamp(x, 0.0, 1.0) * 255.0)) for x in c[:3]])
 
 
 def _mix3(a, b, c, wb, wc):
@@ -396,6 +399,13 @@ def shape_local_faces(shape, size):
     return None  # ball / sphere handled separately
 
 
+@functools.lru_cache(maxsize=4096)
+def shape_mesh(shape, size):
+    ids = {}
+    faces = [[ids.setdefault(point, len(ids)) for point in face] for face in shape_local_faces(shape, size) or ()]
+    return list(ids), faces
+
+
 MESH_SHAPES = {"Sphere": "MeshSphere", "Head": "MeshHead", "Cylinder": "MeshCylinder",
                "Wedge": "Wedge", "Brick": "Block"}
 MATTE_MATERIALS = {"Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"}
@@ -439,6 +449,8 @@ class Renderer:
         self.fog_start = float(light.get("fogStart", 0.0))
         self.fog_end = float(light.get("fogEnd", 100000.0))
 
+        self._lit = {}
+        self._layer = None
         self.sun = sun_direction(self.clock)
         self.sun_color = sun_color(self.clock)
         self.night = clamp(-self.sun[1] / 0.3)
@@ -491,13 +503,13 @@ class Renderer:
 
     def _project_cs(self, cs):
         cx, cy, depth = cs
-        nx = cx / (depth * self.tanHalfV * self.aspect)
-        ny = cy / (depth * self.tanHalfV)
-        px = (nx * 0.5 + 0.5) * self.width
-        py = (0.5 - ny * 0.5) * self.height
+        scale = depth * self.tanHalfV
+        px = (cx / (scale * self.aspect) * 0.5 + 0.5) * self.width
+        py = (0.5 - cy / scale * 0.5) * self.height
         LIM = 1e6
-        px = max(-LIM, min(LIM, px))
-        py = max(-LIM, min(LIM, py))
+        if not (-LIM <= px <= LIM and -LIM <= py <= LIM):
+            px = max(-LIM, min(LIM, px))
+            py = max(-LIM, min(LIM, py))
         return (px, py, depth)
 
     def clip_near(self, poly):
@@ -556,6 +568,9 @@ class Renderer:
     def lit_color(self, base01, n, material, pos=None, nearby=None):
         if material in ("Neon", "Glow"):
             return base01
+        key = (base01, n, material) if nearby is None and material not in SHINY_MATERIALS else None
+        if key in self._lit:
+            return self._lit[key]
         diffuse = max(0.0, n[0] * self.sun[0] + n[1] * self.sun[1] + n[2] * self.sun[2])
         if material in MATTE_MATERIALS:
             diffuse *= 0.88 + 0.24 * diffuse
@@ -582,8 +597,11 @@ class Renderer:
             view_len = max(1e-6, math.hypot(*view))
             half = tuple(self.sun[i] + view[i] / view_len for i in range(3))
             spec = 0.28 * max(0.0, sum(a * b for a, b in zip(n, half)) / max(1e-6, math.hypot(*half))) ** 18
-        return tuple(1 - math.exp(-(ambient_base[i] * self.ambient[i]
-                                   + base01[i] * (sun[i] + local[i]) + spec)) for i in range(3))
+        lit = tuple([1 - math.exp(-(ambient_base[i] * self.ambient[i]
+                                   + base01[i] * (sun[i] + local[i]) + spec)) for i in (0, 1, 2)])
+        if key:
+            self._lit[key] = lit
+        return lit
 
     def horizon_row(self):
         hx, hz = self.look[0], self.look[2]
@@ -611,6 +629,8 @@ class Renderer:
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
+        self._flat_z = memoryview(self.zbuf).cast("B").cast("f")
+        self._flat_rgba = memoryview(rgba).cast("B").cast("I")
 
     def _draw_translucent(self):
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
@@ -715,8 +735,8 @@ class Renderer:
 
     def add_part(self, part):
         shape = part.get("shape", "Block")
-        pos = tuple(float(x) for x in part["pos"])
-        size = tuple(float(x) for x in part.get("size", [1, 1, 1]))
+        pos = tuple(map(float, part["pos"]))
+        size = tuple(map(float, part.get("size", [1, 1, 1])))
         mesh = part.get("mesh") or {}
         if mesh.get("kind") in MESH_SHAPES:
             shape = MESH_SHAPES[mesh["kind"]]
@@ -728,10 +748,10 @@ class Renderer:
                 or abs(cx) > cz * self.tanHalfH + rad * self.secH
                 or abs(cy) > cz * self.tanHalfV + rad * self.secV):
             return
-        right = tuple(float(x) for x in part.get("right", [1, 0, 0]))
-        up = tuple(float(x) for x in part.get("up", [0, 1, 0]))
-        look = tuple(float(x) for x in part.get("look", [0, 0, -1]))
-        color = tuple(float(x) for x in part.get("color", [0.8, 0.8, 0.8]))
+        right = tuple(map(float, part.get("right", [1, 0, 0])))
+        up = tuple(map(float, part.get("up", [0, 1, 0])))
+        look = tuple(map(float, part.get("look", [0, 0, -1])))
+        color = tuple(map(float, part.get("color", [0.8, 0.8, 0.8])))
         transparency = float(part.get("transparency", 0.0))
         alpha = int(round((1.0 - transparency) * 255.0))
         if alpha <= 0:
@@ -744,15 +764,20 @@ class Renderer:
 
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
-            local_faces = shape_local_faces(shape, size)
+            points, local_faces = shape_mesh(shape, size)
         if not local_faces:
             self.add_ball(pos, size, color, alpha, material, nearby, silhouette)
             return
 
         decals = _as_list(part.get("decals"))
         smooth = shape in ("MeshSphere", "MeshHead")
+        corners = [self.local_to_world(pos, right, up, look, point) for point in points]
+        cam_corners = [self.camspace(point) for point in corners]
+        in_front = all([c[2] >= NEAR for c in cam_corners])
+        if in_front:
+            screen = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in cam_corners]
         for lf in local_faces:
-            world = [self.local_to_world(pos, right, up, look, lp) for lp in lf]
+            world = [corners[i] for i in lf]
             n = self._face_normal(world, pos)
             if n is None:
                 continue
@@ -762,27 +787,29 @@ class Renderer:
             vz = world[0][2] - self.cpos[2]
             if n[0] * vx + n[1] * vy + n[2] * vz >= 0:
                 continue
-            cspoly = [self.camspace(wp) for wp in world]
-            clipped = self.clip_near(cspoly)
-            if len(clipped) < 3:
-                continue
-            verts = []
-            for c in clipped:
-                p = self._project_cs(c)
-                verts.append((p[0], p[1], 1.0 / c[2]))
+            clipped = [cam_corners[i] for i in lf]
+            if in_front:
+                verts = [screen[i] for i in lf]
+            else:
+                clipped = self.clip_near(clipped)
+                if len(clipped) < 3:
+                    continue
+                verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in clipped]
             # A pixel's screen footprint extends from its index to the next index.
-            if (max(v[0] for v in verts) < 0 or min(v[0] for v in verts) >= self.width
-                    or max(v[1] for v in verts) < 0 or min(v[1] for v in verts) >= self.height):
+            xs, ys = [v[0] for v in verts], [v[1] for v in verts]
+            if max(xs) < 0 or min(xs) >= self.width or max(ys) < 0 or min(ys) >= self.height:
                 continue
             if silhouette is not None:
                 silhouette.append(verts)
-            center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
+            center = None
+            if decals or nearby is not None or material in SHINY_MATERIALS:
+                center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
             base_lit = self.lit_color(color, n, material, center, nearby)
-            depth = sum(c[2] for c in clipped) / len(clipped)
+            depth = sum([c[2] for c in clipped]) / len(clipped)
             fogf = self.fog_factor(depth)
             tlit = mix3(base_lit, self.fog_color, fogf)
             col = c255(tlit)
-            outline = None if smooth or emissive else tuple(int(v * 0.35) for v in col)
+            outline = None if smooth or emissive else tuple([int(v * 0.35) for v in col])
 
             if alpha >= 255:
                 slope = self._face_slope(verts)
@@ -903,6 +930,64 @@ class Renderer:
         maxy = min(self.height - 1, int(math.ceil(max(y0, y1, y2))))
         if minx > maxx or miny > maxy:
             return
+        if (maxx - minx + 1) * (maxy - miny + 1) <= SMALL_TRIANGLE:
+            self._raster_tri_small(x0, y0, w0, x1, y1, w1, x2, y2, w2, 1.0 / area,
+                                   minx, maxx, miny, maxy, col, emissive)
+            return
+        for tile in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+            self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, *tile, col, emissive)
+
+    @staticmethod
+    def _tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+        if maxx - minx < TILE_WIDTH and maxy - miny < TILE_HEIGHT:
+            yield minx, maxx, miny, maxy
+            return
+        edges = ((x2 - x1, y2 - y1, x1, y1), (x0 - x2, y0 - y2, x2, y2), (x1 - x0, y1 - y0, x0, y0))
+        for top in range(miny, maxy + 1, TILE_HEIGHT):
+            bottom = min(maxy, top + TILE_HEIGHT - 1)
+            for left in range(minx, maxx + 1, TILE_WIDTH):
+                right = min(maxx, left + TILE_WIDTH - 1)
+                for dx, dy, ex, ey in edges:
+                    if (max(dx * (top + 0.5 - ey), dx * (bottom + 0.5 - ey))
+                            < min(dy * (left + 0.5 - ex), dy * (right + 0.5 - ex))):
+                        break
+                else:
+                    yield left, right, top, bottom
+
+    def _raster_tri_small(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, scale, minx, maxx, miny, maxy, col, emissive):
+        dx0, dy0, dx1, dy1, dx2, dy2 = x2 - x1, y2 - y1, x0 - x2, y0 - y2, x1 - x0, y1 - y0
+        columns = [(dy0 * (x + 0.5 - x1), dy1 * (x + 0.5 - x2), dy2 * (x + 0.5 - x0))
+                   for x in range(minx, maxx + 1)]
+        zbuf, rgba = self._flat_z, self._flat_rgba
+        pixel = int.from_bytes((col[0], col[1], col[2], 255), sys.byteorder)
+        drawn = []
+        for row in range(miny, maxy + 1):
+            y = row + 0.5
+            r0, r1, r2 = dx0 * (y - y1), dx1 * (y - y2), dx2 * (y - y0)
+            i = row * self.width + minx - 1
+            inside = False
+            for c0, c1, c2 in columns:
+                i += 1
+                if r0 >= c0 and r1 >= c1 and r2 >= c2:
+                    inside = True
+                    invz = ((r0 - c0) * w0 + (r1 - c1) * w1 + (r2 - c2) * w2) * scale
+                    before = zbuf[i]
+                    if invz > before:
+                        zbuf[i] = invz
+                        if zbuf[i] > before:
+                            rgba[i] = pixel
+                            drawn.append(i)
+                elif inside:
+                    break
+        if drawn and (emissive or self.emissive is not None):
+            if self.emissive is None:
+                self.emissive = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+            glow = memoryview(self.emissive).cast("B")
+            value = bytes(col) if emissive else b"\0\0\0"
+            for i in drawn:
+                glow[3 * i:3 * i + 3] = value
+
+    def _raster_tri_tile(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, area, minx, maxx, miny, maxy, col, emissive):
         xs = self._xs[minx:maxx + 1][None, :]
         ys = self._ys[miny:maxy + 1][:, None]
         e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
@@ -1001,8 +1086,6 @@ class Renderer:
         bh = maxy - miny + 1
         hit = np.zeros((bh, bw), dtype=bool)
         invz_map = np.zeros((bh, bw), dtype=np.float32)
-        xs = self._xs[minx:maxx + 1][None, :]
-        ys = self._ys[miny:maxy + 1][:, None]
         v0 = verts[0]
         for i in range(1, len(verts) - 1):
             x0, y0, w0 = v0
@@ -1014,14 +1097,18 @@ class Renderer:
                 area = -area
             if area < 1e-4:
                 continue
-            e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
-            e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
-            e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
-            tmask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
-            if tmask.any():
-                tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
-                hit |= tmask
-                invz_map[tmask] = tinvz[tmask]
+            for left, right, top, bottom in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+                xs = self._xs[left:right + 1][None, :]
+                ys = self._ys[top:bottom + 1][:, None]
+                e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+                e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+                e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+                tmask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
+                if tmask.any():
+                    tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+                    tile = np.s_[top - miny:bottom - miny + 1, left - minx:right - minx + 1]
+                    hit[tile] |= tmask
+                    invz_map[tile][tmask] = tinvz[tmask]
         vis = hit & (invz_map > self.zbuf[miny:maxy + 1, minx:maxx + 1])
         sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
         if outline is not None:
@@ -1309,6 +1396,15 @@ class Renderer:
         items = _as_list(sg.get("items"))
         if cw <= 0 or ch <= 0 or not items:
             return
+        z_off = float(sg.get("zOffset", 0.0))
+        avg_depth = sum(p[2] for p in pts) / 4.0
+        payload = (pts, functools.partial(self._surface_texture, cw, ch, items), on_top)
+        if on_top:
+            self.on_top.append((avg_depth - z_off * 1e-3, payload))
+        else:
+            self.trans_faces.append((avg_depth - 1e-4 - z_off * 1e-3, "surface", payload))
+
+    def _surface_texture(self, cw, ch, items):
         k = min(1.0, 1024.0 / max(cw, ch))
         tex = Image.new("RGBA", (max(1, int(round(cw * k))), max(1, int(round(ch * k)))), (0, 0, 0, 0))
         for item in items:
@@ -1320,15 +1416,9 @@ class Renderer:
             for key in ("cornerRadius", "strokeThickness", "textStrokeThickness", "textSize"):
                 g[key] = float(item.get(key, 0)) * k
             tex = self.draw_gui_item(tex, g)
-        z_off = float(sg.get("zOffset", 0.0))
-        avg_depth = sum(p[2] for p in pts) / 4.0
-        payload = (pts, np.array(tex), on_top)
-        if on_top:
-            self.on_top.append((avg_depth - z_off * 1e-3, payload))
-        else:
-            self.trans_faces.append((avg_depth - 1e-4 - z_off * 1e-3, "surface", payload))
+        return np.array(tex)
 
-    def _raster_surface(self, pts, tex, on_top):
+    def _raster_surface(self, pts, texture, on_top):
         minx = max(0, int(math.floor(min(p[0] for p in pts))))
         maxx = min(self.width - 1, int(math.ceil(max(p[0] for p in pts))))
         miny = max(0, int(math.floor(min(p[1] for p in pts))))
@@ -1366,6 +1456,7 @@ class Renderer:
             mask &= invz * np.float32(1.001) >= subz
         if not mask.any():
             return
+        tex = texture()
         th, tw = tex.shape[:2]
         texels = tex[
             np.clip((v[mask] * th).astype(np.int64), 0, th - 1),
@@ -1612,7 +1703,9 @@ class Renderer:
                 or scene):
             return canvas
 
-        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        if self._layer is None or self._layer.size != canvas.size:
+            self._layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        layer = self._layer
         d = ImageDraw.Draw(layer)
 
         if bg_a > 0:
@@ -1681,7 +1774,11 @@ class Renderer:
 
         if clip:
             self._apply_clip(layer, clip)
-        return Image.alpha_composite(canvas, layer)
+        box = layer.getbbox(alpha_only=False)
+        if box:
+            canvas.alpha_composite(layer.crop(box), box[:2])
+            layer.paste((0, 0, 0, 0), box)
+        return canvas
 
     def _rounded(self, d, box, radius, **kw):
         try:
@@ -1696,16 +1793,12 @@ class Renderer:
         width, height = layer.size
         x1 = min(width, int(round(cx0 + cw)))
         y1 = min(height, int(round(cy0 + ch)))
-        if x1 <= x0 or y1 <= y0:
-            arr = np.array(layer)
-            arr[:] = 0
-            layer.paste(Image.fromarray(arr))
+        if (x0, y0, x1, y1) == (0, 0, width, height):
             return
-        arr = np.array(layer)
-        mask = np.zeros((height, width), dtype=bool)
-        mask[y0:y1, x0:x1] = True
-        arr[~mask] = 0
-        layer.paste(Image.fromarray(arr))
+        kept = layer.crop((x0, y0, x1, y1)) if x0 < x1 and y0 < y1 else None
+        layer.paste((0, 0, 0, 0), (0, 0, width, height))
+        if kept:
+            layer.paste(kept, (x0, y0))
 
     def _gui_font_size(self, tsize, tscaled, text, w, h):
         fs = int(tsize)

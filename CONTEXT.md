@@ -10,7 +10,7 @@ rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agent
 - `renderer/render.py`: Pillow + NumPy software renderer (PNG, contact sheet, MP4 via ffmpeg, pixel diff). `viewer/index.html`: zero-build browser inspector.
 - `scenarios/`: per-game end-to-end scripts (boxline, ryadc, taabs arena/e2e/devices, workflow benchmarks). `tests/`: `run_all.luau` plus `core`, `engine`, `agent_tools`, `gui_and_visual`, `multiplayer`, `studio` specs (`tests/studio/`: scripts that ran in Roblox Studio and what they printed there; the simulator must print the same) and `render_zbuffer.py`.
 - Commands: `proto`, `serve`, `gate` (`--overlay`, `--analyze` needs `luau-lsp`, `--baseline`, `--strict`, `--fuzz-remotes`), `inspect` (`--act`), `diff`, `fuzz`, `selftest`.
-- Needs Python 3 with Pillow and numpy; ffmpeg for MP4. Test: `rbxsim selftest` and `lune run tests/run_all.luau`.
+- Needs Python 3 with Pillow 10+ and numpy; ffmpeg for MP4. Test: `rbxsim selftest` and `lune run tests/run_all.luau`.
 
 ## Current state (2026-12-25)
 
