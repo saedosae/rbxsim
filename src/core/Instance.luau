@@ -941,6 +941,7 @@ function Methods:_rawSet(key, value, silent)
 		mutate(self, "prop", key, value, old)
 		return
 	end
+	if key == "Font" and kind == textKind and value ~= nil and value.Name == "Unknown" then return end
 	local old = if kind == spatialKind then readProp(props, key) else props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
 	local ctx = self.__ctx

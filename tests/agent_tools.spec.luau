@@ -1744,6 +1744,12 @@ end)
 			t.contains(run(capture, 1, root).stdout, "returned false")
 			capture[4] = "yes.luau"
 			run(capture, 0, root)
+			writeFiles(root, { ["temp.luau"] = "local process = require('@lune/process')\nprocess.env.TEMP = 'Z:/elsewhere'\nreturn true" })
+			run({ "test", ".", "temp.luau" }, 0, root)
+			local noTemp = { RBXSIM_ROOT = ROOT, TEMP = root .. "/yes.luau/no", TMP = root .. "/yes.luau/no" }
+			for file, code in { ["yes.luau"] = 0, ["no.luau"] = 1 } do
+				t.eq(process.exec(luneExecutable(), { "run", ROOT .. "/src/cli.luau", "--", "test", ".", file }, { cwd = root, env = noTemp }).code, code, "TEMP that cannot be written: " .. file)
+			end
 		end)
 	end)
 

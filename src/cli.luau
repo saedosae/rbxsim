@@ -29,6 +29,9 @@ local SUPERVISED = { gate = true, diff = true, fuzz = true, inspect = true, boot
 local function doneFile(tag: string): string
 	return (process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp")) .. "/rbxsim-runs/" .. tag .. ".done"
 end
+-- Fixed before a scenario can change TEMP.
+local ownRun = table.find(process.args, "--_run")
+local ownDoneFile = if ownRun and table.find(process.args, "--_supervised") then doneFile(process.args[ownRun + 1]) else nil
 
 local REAPER_DELAY = 2 -- most runs are over by then and never pay for it
 local function startReaper(program: string, tag: string): any
@@ -45,6 +48,10 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	args = table.clone(args)
 	table.insert(args, "--_run")
 	table.insert(args, tag)
+	pcall(function()
+		fs.writeDir((string.gsub(doneFile(tag), "/[^/]*$", "")))
+		fs.writeFile(doneFile(tag), "")
+	end)
 	local child = process.create(program, args, { env = extraEnv })
 	local reaper = nil
 	local reaperTimer = task.delay(REAPER_DELAY, function()
@@ -108,7 +115,9 @@ local function timeoutSeconds(): number
 end
 
 local function hasVerdict(code: number, tag: string): boolean
-	return code >= DONE and code < DONE + 8 and fs.isFile(doneFile(tag))
+	if code < DONE or code >= DONE + 8 then return false end
+	local ok, text = pcall(fs.readFile, doneFile(tag))
+	return not ok or text ~= "" -- no file: TEMP cannot be written, so only the exit code is left
 end
 
 local function launchChild(args: { string }, seconds: number, onChunk: ((string, boolean) -> ())?): (boolean, any)
@@ -3813,11 +3822,9 @@ if not finished then pcall(stdio.ewrite, tostring(exitCode) .. "\n") end
 if runFolder and (not finished or exitCode >= 0) then pcall(fs.removeDir, runFolder) end
 if not finished then process.exit(1) end
 if exitCode >= 0 then
-	local run = table.find(process.args, "--_run")
-	if run and table.find(process.args, "--_supervised") then
-		local path = doneFile(process.args[run + 1])
-		pcall(fs.writeDir, (string.gsub(path, "/[^/]*$", "")))
-		pcall(fs.writeFile, path, "")
+	if ownDoneFile and fs.isFile(ownDoneFile) then
+		local ok, err = pcall(fs.writeFile, ownDoneFile, "done")
+		if not ok then pcall(stdio.ewrite, string.format("rbxsim: cannot write %s: %s\n", ownDoneFile, tostring(err))) end
 	end
 	process.exit(if table.find(process.args, "--_supervised") then exitCode + DONE else exitCode)
 end
