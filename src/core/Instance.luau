@@ -294,10 +294,13 @@ local function changed(self, key, value, old)
 end
 
 local function listening(node, event)
-	local out = {}
+	local out = nil
 	while node do
 		local sig = node.__signals[event]
-		if sig and #sig.connections > 0 then table.insert(out, sig) end
+		if sig and #sig.connections > 0 then
+			out = out or {}
+			table.insert(out, sig)
+		end
 		node = rawget(node, "__parent")
 	end
 	return out
@@ -408,7 +411,7 @@ local function announceAncestry(node, moved, parent)
 			if rawget(child, "__parent") == node then announceAncestry(child, moved, parent) end
 		end
 	end
-	fire(node.__signals, "AncestryChanged", moved, parent)
+	if node.__signals.AncestryChanged then fire(node.__signals, "AncestryChanged", moved, parent) end
 	if node.__className == "Tool" then updateTool(node, true) end
 end
 
@@ -431,20 +434,20 @@ function Instance.markSpatial(index, nodes)
 end
 
 local function setParent(self, parent, silent, destroying)
-	local old = self.Parent
+	local old = rawget(self, "__parent")
 	if old == parent then return end
 	assert(not parent or (type(parent) == "table" and rawget(parent,"__rbxType") == "Instance"), "invalid Parent")
 	if parent and self.__destroyed or rawget(self, "__destroying") and not self.__destroyed then
 		error(string.format("The Parent property of %s is locked, current parent: %s, new parent %s", self.Name,
 			if old then old.Name else "NULL", if parent then parent.Name else "NULL"), 3)
 	end
-	assert(not parent or (self ~= parent and not parent:IsDescendantOf(self)), "cyclic Parent")
+	assert(not isLive(parent, self), "cyclic Parent")
 	local holder = if destroying then nil else old
 	while holder do
 		if rawget(holder, "__destroying") then error("trying to set locked parent!", 3) end
 		holder = rawget(holder, "__parent")
 	end
-	if refused(self, parent) then return end
+	if rawget(self, "__parentChanging") and refused(self, parent) then return end
 	rawset(self, "__parentChanging", true)
 	local ctx = self.__ctx
 	ctx.moving = (ctx.moving or 0) + 1
@@ -456,7 +459,7 @@ local function setParent(self, parent, silent, destroying)
 	if old then
 		if not silent then
 			local signals = listening(old, "DescendantRemoving")
-			if #signals > 0 or left then announce(self, signals, left, false) end
+			if signals or left then announce(self, signals or {}, left, false) end
 			if parent and parent:IsDescendantOf(self) then
 				rawset(self, "__parentChanging", nil)
 				ctx.moving -= 1
@@ -505,7 +508,7 @@ local function setParent(self, parent, silent, destroying)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
 		local signals = listening(parent, "DescendantAdded")
-		if #signals > 0 or entered then announce(self, signals, entered, true) end
+		if signals or entered then announce(self, signals or {}, entered, true) end
 		fire(parent.__signals, "ChildAdded", self)
 	end
 	if self.__className == "Tool" then updateTool(self) end
@@ -596,7 +599,7 @@ function Methods:ClearAllChildren()
 end
 
 local function destroy(self, doomed)
-	if self.__destroyed or self.__destroying then return end
+	if self.__destroyed or rawget(self, "__destroying") then return end
 	rawset(self, "__destroying", true)
 	fire(self.__signals, "Destroying")
 	local stays = refused(self, nil)
@@ -605,10 +608,12 @@ local function destroy(self, doomed)
 		setParent(self, nil, false, true)
 	end
 	rawset(self, "__destroying", nil)
-	for _, child in self:GetChildren() do
-		if not doomed or doomed[child] then destroy(child, doomed) end
+	if #self.__children > 0 then
+		for _, child in self:GetChildren() do
+			if not doomed or doomed[child] then destroy(child, doomed) end
+		end
 	end
-	if not stays then
+	if not stays and next(self.__tags) then
 		for _, tag in self:GetTags() do self:RemoveTag(tag) end
 	end
 	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
