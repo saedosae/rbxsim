@@ -1643,6 +1643,16 @@ for _, method in {"Raycast","GetPartBoundsInBox","GetPartBoundsInRadius","GetPar
 	end
 end
 function Methods:GetServerTimeNow() return self.__ctx.scheduler:unixNow() end
+local function moveQuietly(part, cf)
+	cf = D.fromRoblox(cf)
+	local props = part.__props
+	local old = props.CFrame
+	if old == cf then return end
+	local position = cf.Position
+	if props.Position ~= position then props.Position = position end
+	props.CFrame = cf
+	replicate(part, "prop", "CFrame", cf, old)
+end
 function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	if type(partList) ~= "table" or type(cframeList) ~= "table" then return end
 	local count = math.min(#partList, #cframeList)
@@ -1650,9 +1660,10 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	for i = 1, count do
 		local part, cf = partList[i], cframeList[i]
 		if part and cf then
+			-- Quiet for listeners only: clients still get the move.
+			if quiet and setKind(part.__className) == "Spatial" then moveQuietly(part, cf) continue end
 			local old = part.__props.CFrame
 			Methods._rawSet(part, "CFrame", cf, quiet)
-			-- Quiet for listeners only: clients still get the move.
 			local now = part.__props.CFrame
 			if quiet and old ~= now then replicate(part, "prop", "CFrame", now, old) end
 		end
