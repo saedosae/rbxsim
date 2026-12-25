@@ -229,12 +229,12 @@ local function luneExecutable(): string
 	return lunePath :: string
 end
 
-local function runCli(args: { string })
+local function runCli(args: { string }, temp: string?)
 	local full = { "run", ROOT .. "/src/cli.luau", "--" }
 	for _, a in args do
 		table.insert(full, a)
 	end
-	return process.exec(luneExecutable(), full, { env = { RBXSIM_ROOT = ROOT } })
+	return process.exec(luneExecutable(), full, { env = { RBXSIM_ROOT = ROOT, TEMP = temp } })
 end
 
 return function(t)
@@ -1401,19 +1401,12 @@ return function(t)
 		local png = root .. "/shot.png"
 		local sheet = root .. "/sheet.png"
 		local ok, err = pcall(function()
-			local result = runCli({ "capture", root, "--seconds", "0.4", "--fps", "10", "--png", png, "--sheet", sheet, "--cols", "2" })
+			local result = runCli({ "capture", root, "--seconds", "0.4", "--fps", "10", "--png", png, "--sheet", sheet, "--cols", "2" }, root .. "/temp")
 			t.eq(result.code, 0, result.stdout .. result.stderr)
 			t.ok(fs.isFile(png) and #fs.readFile(png) > 1024, "PNG written")
 			t.ok(fs.isFile(sheet) and #fs.readFile(sheet) > 1024, "contact sheet written")
 			t.contains(result.stdout, "wrote")
-			local temp = normalize(process.env.TEMP or ".")
-			local leftovers = 0
-			for _, name in fs.readDir(temp) do
-				if string.find(name, "^rbxsim_frames_%d+%.jsonl$") then
-					leftovers += 1
-				end
-			end
-			t.eq(leftovers, 0, "temporary frames.jsonl removed")
+			t.eq(#fs.readDir(root .. "/temp/rbxsim-runs"), 0, "temporary frames removed")
 		end)
 		pcall(fs.removeDir, root)
 		if not ok then

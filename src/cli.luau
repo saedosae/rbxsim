@@ -47,13 +47,13 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 		reaper = if ok then started else nil
 	end)
 	local out = { stdout = {}, stderr = {} }
-	local open, timedOut = 2, false
+	local open, timedOut, reaping = 2, false, false
 	for name, parts in out do
 		task.spawn(function()
 			while true do
 				local ok, chunk = pcall(function() return child[name]:read() end)
 				if not ok or chunk == nil or chunk == "" then break end
-				if onChunk then onChunk(chunk, name == "stderr") end
+				if onChunk then pcall(onChunk, chunk, name == "stderr") end
 				table.insert(parts, chunk)
 			end
 			open -= 1
@@ -73,11 +73,22 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 			local ok, started = pcall(startReaper, program, tag)
 			reaper = if ok then started else nil
 		end
-		if reaper then pcall(function() reaper.stdin:close() end) end
+		if reaper then
+			reaping = true
+			task.spawn(function()
+				pcall(function()
+					reaper.stdin:close()
+					reaper:status()
+				end)
+				reaping = false
+			end)
+		end
 	end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
+	deadline = os.clock() + 15
+	while reaping and os.clock() < deadline do task.wait(0.01) end
 	return { code = status.code, timedOut = timedOut, stdout = table.concat(out.stdout), stderr = table.concat(out.stderr) }
 end
 
@@ -124,14 +135,14 @@ local function supervise()
 	if not ok then return end -- no Lune to launch: run unsupervised in this process
 	local code, message = verdictOf(res, seconds)
 	if code then
-		if json then stdio.write(res.stdout) end
+		if json then pcall(stdio.write, res.stdout) end
 		process.exit(code)
 	end
 	if json then
-		print(require("@lune/serde").encode("json", { ok = false, error = message, timedOut = res.timedOut,
+		pcall(print, require("@lune/serde").encode("json", { ok = false, error = message, timedOut = res.timedOut,
 			stderr = if res.stderr ~= "" then string.sub(res.stderr, 1, 800) else nil }, true))
 	else
-		print("rbxsim: " .. message)
+		pcall(print, "rbxsim: " .. message)
 	end
 	process.exit(1)
 end
@@ -530,7 +541,8 @@ gate --device-matrix audits and captures desktop_1280x720, tablet_1024x768, phon
   --json adds a deviceMatrix array. Device audits join the UI baseline and --strict-ui like resolution audits.
 
 Scenario scripts receive one argument, a table:
-  { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts), render(snapshotPath, opts) }
+  { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts),
+    captureLater(sim, outPng, opts), render(snapshotPath, opts) }
 
 --act STR runs semicolon-separated simulator actions after boot; repeatable on inspect, gate, capture, diff, and fuzz.
 --latency MS injects per-step latency (ms). --fail-datastore PAT fails DataStore reads/writes matching PAT (repeatable).
@@ -943,8 +955,24 @@ local function findPython(): string
 end
 
 local function tempDir(): string
-	local base = process.env.TEMP or process.env.TMP or "."
-	return normalize(base)
+	return normalize(process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp"))
+end
+
+local runFolder: string? = nil
+local function runTemp(): string
+	if not runFolder or not fs.isDir(runFolder) then
+		local runs = toAbsolute(tempDir()) .. "/rbxsim-runs"
+		fs.writeDir(runs)
+		for _, name in fs.readDir(runs) do
+			local started = tonumber(string.match(name, "^rbxsim%-run%-(%d+)%-"))
+			if started and os.time() - started > 86400 then pcall(fs.removeDir, runs .. "/" .. name) end
+		end
+		local at = table.find(process.args, "--_run")
+		local folder = runs .. "/" .. (if at then process.args[at + 1] else string.format("rbxsim-run-%d-%d", os.time(), math.random(1, 1e9)))
+		fs.writeDir(folder)
+		runFolder = folder
+	end
+	return runFolder :: string
 end
 
 -- Renderer processes waiting for this run's next picture. They end when their input closes, which it does when we exit.
@@ -1014,10 +1042,10 @@ local function render(snapshotPath: string, opts: any): any
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
 
+local snapshotCount = 0
 local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?): string
-	-- Agents share a project's _preview/ folder, so two runs may capture to the same PNG at once.
-	local unique = if keep then "" else string.format(".%08x", math.random(0, 0x7ffffffe))
-	local jsonPath = string.gsub(outPng, "%.png$", "") .. unique .. ".snapshot.json"
+	snapshotCount += 1
+	local jsonPath = (if keep then string.gsub(outPng, "%.png$", "") else runTemp() .. "/" .. snapshotCount) .. ".snapshot.json"
 	local Snapshot = require("./visual/Snapshot")
 	fs.writeFile(jsonPath, if keep then serde.encode("json", Snapshot.capture(sim, view)) else Snapshot.PACKED .. Snapshot.capturePacked(sim, view))
 	return jsonPath
@@ -1057,8 +1085,9 @@ end
 
 local pendingCaptures, runningCaptures = {}, 0
 local function waitForCapture(outPng: string)
+	local target = string.lower(toAbsolute(outPng))
 	for _, entry in pendingCaptures do
-		while entry.path == outPng and not entry.done do task.wait(0.01) end
+		while entry.target == target and not entry.done do task.wait(0.01) end
 	end
 end
 
@@ -1071,7 +1100,7 @@ local function captureLater(sim: any, outPng: string, opts: any)
 	opts.snapshot = writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
 	while runningCaptures >= 4 do task.wait(0.01) end
 	runningCaptures += 1
-	local entry = { path = outPng, done = false, result = nil }
+	local entry = { path = outPng, target = string.lower(toAbsolute(outPng)), done = false, result = nil }
 	table.insert(pendingCaptures, entry)
 	task.spawn(function()
 		entry.result = captureOne(nil, outPng, opts)
@@ -1254,12 +1283,14 @@ local function testMany(parsed): number
 				if ok then code, message = verdictOf(res, seconds) else code, message = nil, tostring(res) end
 				local result = { code = code, message = message, seconds = os.clock() - before, stdout = if ok then res.stdout else "" }
 				results[index] = result
-				if not json then
-					print(string.format("== %s", scenarios[index]))
-					stdio.write(result.stdout)
+				pcall(function()
+					if not json then
+						print(string.format("== %s", scenarios[index]))
+						stdio.write(result.stdout)
+					end
 					if ok then stdio.ewrite(res.stderr) end
-					if message then print("rbxsim: " .. message) end
-				end
+					if message and not json then print("rbxsim: " .. message) end
+				end)
 			end
 			busy -= 1
 		end)
@@ -1362,7 +1393,7 @@ function commands.capture(parsed): number
 		return 1
 	end
 
-	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d_%d.jsonl", os.time(), math.random(1000000000))
+	local framesPath = runTemp() .. "/frames.jsonl"
 	local lines = {}
 	if parsed.opts.overview == true then
 		-- --overview frames use the computed overview camera.
@@ -1822,16 +1853,14 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 	end
 
 	local tempStage = nil
-	local tmp = toAbsolute(tempDir())
-	local unique = opts.run or string.format("%d_%d", os.time(), math.random(1000, 9999))
-	local tmpMap = tmp .. "/rbxsim_sourcemap_" .. unique .. ".json"
+	local tmpMap = runTemp() .. "/sourcemap.json"
 	local okExec, res = pcall(function()
 		local projectJson = fs.readFile(manifest)
 		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, root)
 		local workDir = root
 		local candidates
 		if #overlays > 0 then
-			tempStage = tmp .. "/rbxsim_stage_" .. unique
+			tempStage = runTemp() .. "/stage"
 			fs.writeDir(tempStage)
 			-- Stage baseline project roots first, then overlay winners on top (authoritative
 			-- logicalPath from resolveOverlays handles src/ precedence and mapped $path roots).
@@ -2318,7 +2347,7 @@ function commands.gate(parsed): number
 	if parsed.opts.isolate == true and parsed.opts["_isolated-worker"] ~= true then
 		local baseDiag = parsed.opts["_diag-dir"]
 		if not baseDiag or baseDiag == "" then
-			baseDiag = tempDir()
+			baseDiag = runTemp()
 		end
 		local runDir = string.gsub(normalize(baseDiag), "/+$", "")
 			.. string.format("/rbxsim_diag_%d_%d", os.time(), math.random(10000, 99999))
@@ -2454,9 +2483,9 @@ function commands.gate(parsed): number
 	if runAnalyze then
 		waitForAnalyze = startLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
 			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
-			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true, run = parsed.opts._run,
+			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true,
 		})
-		if strictPerf or parsed.opts["max-avg-step-ms"] then
+		if strictPerf or parsed.opts["max-avg-step-ms"] or parsed.opts["diff-overlay"] then
 			analyzeResult = waitForAnalyze()
 			waitForAnalyze = nil
 		end
@@ -3518,7 +3547,10 @@ local function main(): number
 	return if success then code else 1
 end
 
-local exitCode = main()
+local finished, exitCode = pcall(main)
+if not finished then pcall(stdio.ewrite, tostring(exitCode) .. "\n") end
+if runFolder and (not finished or exitCode >= 0) then pcall(fs.removeDir, runFolder) end
+if not finished then process.exit(1) end
 if exitCode >= 0 then
 	process.exit(if table.find(process.args, "--_supervised") then exitCode + DONE else exitCode)
 end

@@ -618,6 +618,7 @@ end)
 			t.eq(beside.warningCount, 3000)
 			t.ok(serde.encode("json", beside) == serde.encode("json", runJson(args, 0, root).analyze), "same report as a serial run")
 			writeFiles(root, { ["crash.luau"] = "require('@lune/process').exit(3)", ["temp/keep.txt"] = "" })
+			local kept = { "other", "still running" }
 			local function endsEarly(text, args)
 				local full = { "run", ROOT .. "/src/cli.luau", "--", "gate", ".", "--analyze", "--overlay", "staged", "--analyze-scope", "all", "--seconds", "0.1" }
 				table.move(args, 1, #args, #full + 1, full)
@@ -626,14 +627,10 @@ end)
 				t.eq(res.code, 1, res.stdout .. res.stderr)
 				t.contains(res.stdout .. res.stderr, text)
 				t.ok(not string.find(res.stdout, "GATE:", 1, true), "the gate stopped before its verdict")
-				local left
-				for _ = 1, 40 do
-					left = fs.readDir(root .. "/temp")
-					if #left == 1 then break end
-					task.wait(0.5)
-				end
-				t.eq(left, { "keep.txt" })
+				t.eq({ #fs.readDir(root .. "/temp"), #fs.readDir(root .. "/temp/rbxsim-runs") }, { 2, #kept }, "left behind when the command returns")
 			end
+			writeFiles(root, { ["temp/rbxsim-runs/rbxsim-run-1000000000-1-1/stage/a.txt"] = "days old", ["temp/rbxsim-runs/other/a.txt"] = "not ours",
+				["temp/rbxsim-runs/rbxsim-run-" .. os.time() .. "-1-1/a.txt"] = "still running" })
 			endsEarly("rbxsim:", { "--write-baseline", "src" })
 			endsEarly("run crashed (exit 3)", { "--scenario", "crash.luau" })
 			endsEarly("CRASH during isolated run", { "--scenario", "crash.luau", "--isolate" })
@@ -1750,6 +1747,18 @@ end)
 			local mixed = runJson({ "test", ".", "noisy.luau", "b.luau", "--jobs", "2", "--json" }, 0, root)
 			t.contains(mixed.scenarios[1].error, "not valid JSON")
 			t.eq(mixed.scenarios[2].report.ok, true)
+			local reader = [[
+import subprocess, sys
+p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+for _ in range(int(sys.argv[1])): p.stdout.readline()
+p.stdout.close()
+try: print("ended with", p.wait(60))
+finally: p.kill()
+]]
+			for _, case in { { "1" }, { "0", "--json" } } do
+				t.contains(process.exec("python", { "-c", reader, case[1], luneExecutable(), "run", ROOT .. "/src/cli.luau", "--", "test", ".", "b.luau", "b.luau", "--jobs", "2", case[2] },
+					{ cwd = root, env = { RBXSIM_ROOT = ROOT } }).stdout, "ended with 1", "a reader that stops early, as head does")
+			end
 			t.contains(run({ "test", ".", "a.luau", "b.luau" }, 2, root).stdout, "--jobs N")
 			run({ "gate", ".", "--jobs", "2" }, 2, root)
 		end)
@@ -1786,7 +1795,7 @@ for i = 1, 6 do
 	ctx.sim:advance(0.2, 30)
 end
 ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 1920, height = 1080 })
-ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 64, height = 36 })
+ctx.captureLater(ctx.sim, "./Twice.png", { view = "client:1", width = 64, height = 36 })
 ctx.captureLater(ctx.sim, "both.png", { view = "client:1", width = 1920, height = 1080 })
 assert(ctx.capture(ctx.sim, "both.png", { view = "client:1", width = 64, height = 36 }).ok)
 local blocked = ctx.capture(ctx.sim, "blocked.png", { view = "client:1" })
@@ -1797,6 +1806,7 @@ ctx.sim:setCamera(Vector3.new(0, 10, 12), Vector3.new(0, 4, -20))
 ctx.captureLater(ctx.sim, "packed.png", { view = "client:1" })
 assert(ctx.capture(ctx.sim, "plain.png", { view = "client:1", keepSnapshot = true }).ok)]],
 			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
+			["dies.luau"] = "local ctx = ... for i = 1, 3 do ctx.captureLater(ctx.sim, 'dies' .. i .. '.png', { view = 'client:1' }) end require('@lune/process').exit(3)",
 			["blocked.png/keep.txt"] = "a folder",
 		}, function(root)
 			run({ "test", ".", "shots.luau" }, 0, root)
@@ -1814,6 +1824,10 @@ assert(ctx.capture(ctx.sim, "plain.png", { view = "client:1", keepSnapshot = tru
 			t.ok(alone.ok and fs.readFile(root .. "/alone.png") == fs.readFile(root .. "/small.png"), "the shared renderer draws what a single run draws")
 			t.ok(fs.readFile(root .. "/packed.png") == fs.readFile(root .. "/plain.png"), "a packed and a plain snapshot draw the same")
 			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
+			run({ "test", ".", "dies.luau" }, 1, root)
+			for _, name in fs.readDir(root) do
+				t.ok(not string.find(name, "snapshot", 1, true) or name == "small.snapshot.json" or name == "plain.snapshot.json", name .. " was left behind")
+			end
 			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
 		end)
 	end)

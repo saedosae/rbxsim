@@ -15,6 +15,5 @@ else
 	process.exec("pkill", { "-KILL", "-f", tag })
 end
 local fs = require("@lune/fs")
-local temp = (process.env.TEMP or process.env.TMP or ".") .. "/"
-pcall(fs.removeFile, temp .. "rbxsim_sourcemap_" .. tag .. ".json")
-pcall(fs.removeDir, temp .. "rbxsim_stage_" .. tag)
+local temp = process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp")
+pcall(fs.removeDir, temp .. "/rbxsim-runs/" .. tag)
