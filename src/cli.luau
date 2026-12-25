@@ -947,10 +947,45 @@ local function tempDir(): string
 	return normalize(base)
 end
 
+-- Renderer processes waiting for this run's next picture. They end when their input closes, which it does when we exit.
+local idleRenderers = {}
+local function startRenderer(): any
+	return process.create(findPython(), { rbxsimRoot .. "/renderer/render.py", "--serve" })
+end
+
+-- Lets Python start while the snapshot is written.
+local function warmRenderer()
+	if #idleRenderers > 0 then return end
+	local ok, child = pcall(startRenderer)
+	if ok then table.insert(idleRenderers, child) end
+end
+
+-- nil means no picture: the caller then starts a renderer of its own, which reports what is wrong.
+local function askRenderer(args: { string }): any?
+	local child = nil
+	local ok, reply = pcall(function()
+		child = table.remove(idleRenderers) or startRenderer()
+		child.stdin:write(serde.encode("json", args) .. "\n")
+		local text = ""
+		repeat
+			local chunk = child.stdout:read()
+			assert(chunk and chunk ~= "", "the renderer ended")
+			text ..= chunk
+		until string.find(text, "\n", 1, true)
+		return serde.decode("json", text)
+	end)
+	if ok then
+		table.insert(idleRenderers, child)
+	elseif child then
+		pcall(function() child:kill() end)
+	end
+	return if ok and reply.ok then { ok = true, code = 0, stdout = reply.stdout, stderr = reply.stderr } else nil
+end
+
 -- Runs renderer/render.py on a snapshot json/jsonl file.
 local function render(snapshotPath: string, opts: any): any
 	opts = opts or {}
-	local args = { rbxsimRoot .. "/renderer/render.py", "--input", snapshotPath }
+	local args = { "--input", snapshotPath }
 	local function add(flag: string, value: any?)
 		if value ~= nil then
 			table.insert(args, flag)
@@ -972,6 +1007,9 @@ local function render(snapshotPath: string, opts: any): any
 	if opts.noTelemetry then
 		table.insert(args, "--no-telemetry")
 	end
+	local picture = if opts.png and not opts.sheet and not opts.mp4 then askRenderer(args) else nil
+	if picture then return picture end
+	table.insert(args, 1, rbxsimRoot .. "/renderer/render.py")
 	local result = process.exec(findPython(), args)
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
@@ -996,6 +1034,7 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 	local jsonPath = opts.snapshot
 	local ok, r = pcall(function()
 		ensureParent(outPng)
+		if not jsonPath then warmRenderer() end
 		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
 		return render(jsonPath, {
 			png = outPng,
@@ -1027,6 +1066,7 @@ local function captureLater(sim: any, outPng: string, opts: any)
 	findPython()
 	waitForCapture(outPng)
 	ensureParent(outPng)
+	if runningCaptures < 4 then warmRenderer() end
 	opts.snapshot = writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
 	while runningCaptures >= 4 do task.wait(0.01) end
 	runningCaptures += 1

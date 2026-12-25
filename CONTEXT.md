@@ -17,5 +17,6 @@ rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agent
 - Version 0.9.0.
 - Every CLI run except `serve`, `proto` and `selftest` goes through a supervisor process in `src/cli.luau`: it enforces `--timeout` and turns a run that ends without a verdict (a silent yield, a native crash) into exit 1. `src/reaper.luau` ends the child if the supervisor itself is killed.
 - `gate --analyze` runs `luau-lsp` beside the simulation, except when step times decide the verdict (`--strict-perf`, `--max-avg-step-ms`). `test --jobs N` runs each scenario as a child process of its own.
+- The pictures of one run share one renderer process (`render.py --serve`). A picture it cannot draw is drawn again by a process of its own, which reports the error.
 - Tests: `lune run tests/run_parallel.luau [N]` is the full suite in N processes (about a minute); `tests/run_all.luau` runs it in one process (several minutes); `RBXSIM_TIER=fast` is the ~10s loop.
 - The global `rbxsim` runs `%USERPROFILE%\.local\rbxsim-stable`; `sync-stable.ps1` promotes a clean checkout there after the suite passes and stamps `BUILD.json`.

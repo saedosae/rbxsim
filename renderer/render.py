@@ -17,8 +17,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import html
+import io
 import json
 import math
 import os
@@ -30,6 +32,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -2109,5 +2112,19 @@ def main(argv=None):
     return 0
 
 
+def serve():
+    """One JSON list of arguments per line in, one JSON reply per line out, so a run's pictures share one start-up."""
+    global _warned_old_billboards
+    for line in sys.stdin.buffer:
+        _warned_old_billboards = False
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
+            try:
+                ok = main(json.loads(line)) == 0
+            except (Exception, SystemExit):
+                ok = False
+        print(json.dumps({"ok": ok, "stdout": out.getvalue(), "stderr": err.getvalue()}), flush=True)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(serve() if sys.argv[1:] == ["--serve"] else main())

@@ -1769,7 +1769,9 @@ ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 1920, height
 ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 64, height = 36 })
 ctx.captureLater(ctx.sim, "both.png", { view = "client:1", width = 1920, height = 1080 })
 assert(ctx.capture(ctx.sim, "both.png", { view = "client:1", width = 64, height = 36 }).ok)
-ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36 })]],
+local blocked = ctx.capture(ctx.sim, "blocked.png", { view = "client:1" })
+assert(not blocked.ok and blocked.code == 1 and string.find(blocked.stderr, "blocked.png", 1, true), "the renderer's own error")
+assert(ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36, keepSnapshot = true }).ok)]],
 			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
 			["blocked.png/keep.txt"] = "a folder",
 		}, function(root)
@@ -1784,6 +1786,8 @@ ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36 }
 			for _, name in { "twice", "both" } do
 				t.ok(fs.readFile(root .. "/" .. name .. ".png") == fs.readFile(root .. "/small.png"), name .. ": the last picture stays")
 			end
+			local alone = process.exec("python", { ROOT .. "/renderer/render.py", "--input", root .. "/small.snapshot.json", "--png", root .. "/alone.png", "--width", "64", "--height", "36" })
+			t.ok(alone.ok and fs.readFile(root .. "/alone.png") == fs.readFile(root .. "/small.png"), "the shared renderer draws what a single run draws")
 			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
 			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
 		end)

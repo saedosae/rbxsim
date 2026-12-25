@@ -6,15 +6,18 @@ Plain asserts, exit 0 on pass / non-zero on failure, no pytest needed:
 Camera sits at (0, 2, 0) looking down -Z, so "depth d" below means world z = -d.
 """
 import io
+import json
 import os
+import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import Renderer, make_sheet  # noqa: E402
+from render import Renderer, main, make_sheet  # noqa: E402
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -566,6 +569,35 @@ def test_gui_items_leave_nothing_for_the_next_item():
         many = shared.draw_gui_item(many, item)
         one = Renderer(snap).draw_gui_item(one, item)
     assert many.tobytes() == one.tobytes()
+
+
+def test_one_process_draws_several_pictures_like_single_runs():
+    script = os.path.join(sys.path[0], "render.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+        for name, color in (("a", FLOOR_C), ("b", WALL_C)):
+            with open(path(name + ".json"), "w") as f:
+                json.dump({"meta": {"viewport": [160, 120]}, "camera": BASE_CAMERA, "parts": [part((0, 2, -9), (3, 3, 1), color)],
+                           "fx": {"billboards": [{"pos": [0, 2, -5], "text": "old", "size": [20, 9]}]}}, f)
+        server = subprocess.Popen([sys.executable, script, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        replies = []
+        for args in (["--input", path("a.json"), "--png", path("a1.png")], ["--input", path("none.json"), "--png", path("c.png")], ["--bad"],
+                     ["--input", path("b.json"), "--png", path("b1.png")], ["--input", path("a.json"), "--png", path("a2.png")]):
+            server.stdin.write(json.dumps(args).encode() + b"\n")
+            server.stdin.flush()
+            replies.append(json.loads(server.stdout.readline()))
+        server.stdin.close()
+        assert server.wait(20) == 0
+        assert [r["ok"] for r in replies] == [True, False, False, True, True], replies
+        assert "older rbxsim" in replies[0]["stderr"] == replies[4]["stderr"], "each picture gets its own warnings"
+        pictures = {}
+        for name in ("a", "b"):
+            assert main(["--input", path(name + ".json"), "--png", path(name + ".png")]) == 0
+        for name in ("a", "b", "a1", "a2", "b1"):
+            with open(path(name + ".png"), "rb") as f:
+                pictures[name] = f.read()
+        assert pictures["a1"] == pictures["a2"] == pictures["a"] != pictures["b"] == pictures["b1"]
 
 
 if __name__ == "__main__":
