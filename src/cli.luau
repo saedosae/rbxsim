@@ -1018,7 +1018,8 @@ local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?
 	-- Agents share a project's _preview/ folder, so two runs may capture to the same PNG at once.
 	local unique = if keep then "" else string.format(".%08x", math.random(0, 0x7ffffffe))
 	local jsonPath = string.gsub(outPng, "%.png$", "") .. unique .. ".snapshot.json"
-	fs.writeFile(jsonPath, serde.encode("json", require("./visual/Snapshot").capture(sim, view)))
+	local Snapshot = require("./visual/Snapshot")
+	fs.writeFile(jsonPath, if keep then serde.encode("json", Snapshot.capture(sim, view)) else Snapshot.PACKED .. Snapshot.capturePacked(sim, view))
 	return jsonPath
 end
 
@@ -1369,10 +1370,10 @@ function commands.capture(parsed): number
 		sim:setCamera(eye, target)
 	end
 	local function snap(label)
-		local frame = Snapshot.capture(sim, view)
-		if type(label) == "string" and label ~= "" then frame.label = label end
-		if parsed.opts["no-hud"] then frame.gui = {} end
-		table.insert(lines, serde.encode("json", frame))
+		table.insert(lines, Snapshot.capturePacked(sim, view, function(frame)
+			if type(label) == "string" and label ~= "" then frame.label = label end
+			if parsed.opts["no-hud"] then frame.gui = {} end
+		end))
 	end
 	local mapSheet, animSheet, vfxSheet = parsed.opts["map-sheet"], parsed.opts["anim-sheet"], parsed.opts["vfx-sheet"]
 	local sheet = mapSheet or animSheet or vfxSheet or parsed.opts.sheet
@@ -1401,7 +1402,7 @@ function commands.capture(parsed): number
 		snap()
 		stepFor(sim, seconds, fps, snap)
 	end
-	fs.writeFile(framesPath, table.concat(lines, "\n") .. "\n")
+	fs.writeFile(framesPath, Snapshot.PACKED .. table.concat(lines))
 
 	local png = parsed.opts.png or parsed.opts.out
 	for _, out in { png or "", sheet or "", parsed.opts.mp4 or "" } do ensureParent(out) end

@@ -42,6 +42,9 @@ import numpy as np
 NEAR = 0.1
 SMALL_TRIANGLE = 200
 TILE_WIDTH, TILE_HEIGHT = 256, 64
+PACKED = b"rbxsim packed snapshots\n"
+PART_COLUMNS = 22
+PACKED_SHAPES = ("Block", "Ball", "Cylinder", "Wedge", "CornerWedge")
 
 # --------------------------------------------------------------------------
 # Small math / colour helpers
@@ -733,8 +736,25 @@ class Renderer:
     # -- parts -------------------------------------------------------------
 
     def draw_parts(self):
-        for part in _as_list(self.snap.get("parts")):
+        parts = self.snap.get("parts")
+        packed = isinstance(parts, dict) and "rows" in parts
+        for part in self._packed_parts(parts) if packed else _as_list(parts):
             self.add_part(part)
+
+    def _packed_parts(self, parts):
+        rows, details = parts["rows"], parts["details"]
+        rel = rows[:, :3] - self.cpos
+        cx, cy, cz = [rel[:, 0] * v[0] + rel[:, 1] * v[1] + rel[:, 2] * v[2] for v in (self.right, self.up, self.look)]
+        rad = 0.5 * np.sqrt((rows[:, 3:6] ** 2).sum(axis=1))
+        rad += 1e-6 * (1 + rad + np.abs(rel).sum(axis=1))
+        hidden = ((cz + rad < NEAR)
+                  | (np.abs(cx) > cz * self.tanHalfH + rad * self.secH)
+                  | (np.abs(cy) > cz * self.tanHalfV + rad * self.secV))
+        hidden[[int(i) for i in details]] = False
+        for i, r in zip(np.flatnonzero(~hidden).tolist(), rows[~hidden].tolist()):
+            yield {"pos": r[0:3], "size": r[3:6], "right": r[6:9], "up": r[9:12], "look": r[12:15], "color": r[15:18],
+                   "transparency": r[18], "shape": PACKED_SHAPES[int(r[19])], "material": parts["materials"][int(r[20])],
+                   "id": str(int(r[21])) if r[21] >= 0 else "", **details.get(str(i), {})}
 
     def add_part(self, part):
         shape = part.get("shape", "Block")
@@ -1934,7 +1954,22 @@ def render_viewport(scene, w, h, group_alpha):
 # --------------------------------------------------------------------------
 
 
+def load_packed(f):
+    snaps = []
+    while line := f.readline():
+        snap = json.loads(line)
+        parts = snap["parts"]
+        if "count" in parts:
+            rows = np.frombuffer(f.read(parts["count"] * PART_COLUMNS * 8), dtype="<f8")
+            parts["rows"] = rows.reshape(-1, PART_COLUMNS) + 0.0
+        snaps.append(snap)
+    return snaps
+
+
 def load_snapshots(path):
+    with open(path, "rb") as f:
+        if f.read(len(PACKED)) == PACKED:
+            return load_packed(f)
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
     try:

@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import Renderer, main, make_sheet  # noqa: E402
+from render import PACKED, PACKED_SHAPES, Renderer, load_snapshots, main, make_sheet  # noqa: E402
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -557,6 +557,45 @@ def test_opaque_triangles_match_plain_numpy():
     assert np.array_equal(r.zbuf, zbuf), "depth differs"
     assert np.array_equal(r.rgba, rgba), "colour differs"
     assert np.array_equal(r.emissive, glow), "glow differs"
+
+
+def packed_file(path, snaps):
+    with open(path, "wb") as f:
+        f.write(PACKED)
+        for snap in snaps:
+            parts, materials = snap["parts"], sorted({p.get("material", "Plastic") for p in snap["parts"]})
+            details = {str(i): {k: p[k] for k in ("mesh", "visualSize", "decals") if k in p} for i, p in enumerate(parts)}
+            rows = [[*p["pos"], *p["size"], *p["right"], *p["up"], *p["look"], *p["color"], p["transparency"], PACKED_SHAPES.index(p["shape"]),
+                     materials.index(p.get("material", "Plastic")), int(p.get("id", -1))] for p in parts]
+            head = {"count": len(parts), "materials": materials, "details": {k: v for k, v in details.items() if v}}
+            f.write(json.dumps({**snap, "parts": head}).encode() + b"\n" + np.array(rows, dtype="<f8").tobytes())
+
+
+def test_packed_parts_draw_what_the_plain_list_draws():
+    rng = np.random.default_rng(11)
+    parts = [floor(), wall(6.0)]
+    for i in range(260):
+        spin = rng.permutation(np.eye(3)) * rng.choice([-1, 1], 3)[:, None] if i % 4 else np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        size = rng.integers(1, 4, 3) * (4.0 if i % 9 == 0 else 1.0)
+        p = part(rng.integers((-16, 0, -50), (17, 14, 3)) * 0.5, size, rng.random(3), 0.4 if i % 10 == 0 else 0.0)
+        p.update(right=spin[0].tolist(), up=spin[1].tolist(), look=spin[2].tolist(), material=("Plastic", "Metal", "Neon", "Wood")[i % 4],
+                 shape=PACKED_SHAPES[i % 5 if i % 3 == 0 else 0])
+        if i % 20 == 5:
+            p.update(mesh={"kind": "Sphere", "scale": [3, 2, 3]}, visualSize=(size * (3, 2, 3)).tolist())
+        if i % 20 == 7:
+            p["decals"] = [{"face": "Front", "color": [1, 0, 0], "alpha": 1}]
+        parts += [p] if i % 3 else [p, dict(p, color=rng.random(3).tolist())]
+    parts = [dict(p, id=str(i), size=[float(v) for v in p["size"]], pos=[float(v) for v in p["pos"]]) for i, p in enumerate(parts)]
+    marks = [{"parts": [str(i) for i in rng.integers(2, len(parts), 12)], "alwaysOnTop": on_top} for on_top in (True, False)]
+    snaps = [{"meta": {"viewport": [320, 240]}, "camera": camera, "lighting": {"clockTime": clock}, "parts": parts, "fx": {"highlights": marks}}
+             for camera in (BASE_CAMERA, TOP_CAMERA) for clock in (14.0, 0.0)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "packed")
+        packed_file(path, snaps)
+        for plain, packed in zip(snaps, load_snapshots(path), strict=True):
+            in_order, quick = Renderer(plain), Renderer(packed)
+            assert np.array_equal(np.array(in_order.render()), np.array(quick.render())), "the picture differs"
+            assert np.array_equal(in_order.zbuf, quick.zbuf), "depth differs"
 
 
 def test_gui_items_leave_nothing_for_the_next_item():

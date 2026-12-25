@@ -1758,6 +1758,26 @@ end)
 	t.slow("ctx.captureLater draws the picture ctx.capture draws, and a missing picture fails the run", function()
 		withProject({
 			["src/client/Main.client.luau"] = "local g = Instance.new('ScreenGui') g.Parent = game.Players.LocalPlayer.PlayerGui local f = Instance.new('Frame') f.Size = UDim2.fromScale(0.3, 0.3) f.Parent = g game:GetService('RunService').RenderStepped:Connect(function() f.Position += UDim2.fromOffset(5, 0) end)",
+			["src/server/Scene.server.luau"] = [[
+local function part(i, shape)
+	local p = Instance.new("Part")
+	p.Shape, p.Anchored = Enum.PartType[shape], true
+	p.Size, p.Color = Vector3.new(3, 2 + i % 3, 2), Color3.fromHSV(i / 12, 0.8, 0.9)
+	p.CFrame = CFrame.new(i * 4 - 24, 4, -20) * CFrame.Angles(0.3 * i, 0.5 * i, 0.2)
+	p.Parent = workspace
+	return p
+end
+for i, shape in { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" } do part(i, shape) end
+part(6, "Block").Transparency = 0.5
+part(7, "Block").Material = Enum.Material.Neon
+part(8, "Block").Material = Enum.Material.Metal
+Instance.new("SpecialMesh", part(9, "Block")).MeshType = Enum.MeshType.Sphere
+Instance.new("Decal", part(10, "Block")).Texture = "rbxassetid://1"
+Instance.new("Highlight", part(11, "Block"))
+local wall, hidden = part(12, "Block"), part(13, "Block")
+wall.Size, wall.CFrame = Vector3.new(80, 20, 1), CFrame.new(0, 10, -30)
+hidden.CFrame = CFrame.new(0, 10, -40)
+]],
 			["shots.luau"] = [[
 local ctx = ...
 for i = 1, 6 do
@@ -1771,7 +1791,11 @@ ctx.captureLater(ctx.sim, "both.png", { view = "client:1", width = 1920, height 
 assert(ctx.capture(ctx.sim, "both.png", { view = "client:1", width = 64, height = 36 }).ok)
 local blocked = ctx.capture(ctx.sim, "blocked.png", { view = "client:1" })
 assert(not blocked.ok and blocked.code == 1 and string.find(blocked.stderr, "blocked.png", 1, true), "the renderer's own error")
-assert(ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36, keepSnapshot = true }).ok)]],
+assert(ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36, keepSnapshot = true }).ok)
+local Vector3 = require("@lune/roblox").Vector3
+ctx.sim:setCamera(Vector3.new(0, 10, 12), Vector3.new(0, 4, -20))
+ctx.captureLater(ctx.sim, "packed.png", { view = "client:1" })
+assert(ctx.capture(ctx.sim, "plain.png", { view = "client:1", keepSnapshot = true }).ok)]],
 			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
 			["blocked.png/keep.txt"] = "a folder",
 		}, function(root)
@@ -1788,6 +1812,7 @@ assert(ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height
 			end
 			local alone = process.exec("python", { ROOT .. "/renderer/render.py", "--input", root .. "/small.snapshot.json", "--png", root .. "/alone.png", "--width", "64", "--height", "36" })
 			t.ok(alone.ok and fs.readFile(root .. "/alone.png") == fs.readFile(root .. "/small.png"), "the shared renderer draws what a single run draws")
+			t.ok(fs.readFile(root .. "/packed.png") == fs.readFile(root .. "/plain.png"), "a packed and a plain snapshot draw the same")
 			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
 			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
 		end)

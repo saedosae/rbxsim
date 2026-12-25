@@ -842,48 +842,111 @@ local function partDetails(inst, size)
 	return mesh, visualSize, decals
 end
 
+local function drawnPart(inst: any): (number?, any, any, any)
+	local cn = rawget(inst, "__className")
+	local isBasePart = if type(cn) == "string"
+		then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
+		else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
+	if not isBasePart then return nil end
+	local props = rawget(inst, "__props")
+	local transparency = num(if props then props.Transparency else field(inst, "Transparency"), 0)
+	if transparency >= 1 then return nil end
+	return transparency, props, if props and props.CFrame then props.CFrame else inst.CFrame,
+		if props and props.Size then props.Size else inst.Size
+end
+
 local function collectParts(wsDescendants: { any }): { any }
 	local pathCache: { [any]: string } = {}
 	local out = {}
 	for _, inst in wsDescendants do
-		local cn = rawget(inst, "__className")
-		local isBasePart = if type(cn) == "string"
-			then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
-			else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
-		if isBasePart then
-			local props = rawget(inst, "__props")
-			local transparency = num(if props then props.Transparency else field(inst, "Transparency"), 0)
-			if transparency < 1 then
-				local cf = if props and props.CFrame then props.CFrame else inst.CFrame
-				local size = if props and props.Size then props.Size else inst.Size
-				local pos = cf.Position
-				local rv = cf.RightVector
-				local uv = cf.UpVector
-				local lv = cf.LookVector
-				local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
-				local mesh, visualSize, decals = partDetails(inst, size)
-				table.insert(out, {
-					id = simId(inst),
-					name = tostring(if props then props.Name else inst.Name),
-					path = cachedPath(inst, pathCache),
-					shape = shapeOfFast(inst, cn, props),
-					pos = { pos.X, pos.Y, pos.Z },
-					right = { rv.X, rv.Y, rv.Z },
-					up = { uv.X, uv.Y, uv.Z },
-					look = { lv.X, lv.Y, lv.Z },
-					size = { size.X, size.Y, size.Z },
-					color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
-					transparency = transparency,
-					material = material,
-					mat = if notableMaterials[material] then material else nil,
-					mesh = mesh,
-					visualSize = visualSize,
-					decals = decals,
-				})
-			end
+		local transparency, props, cf, size = drawnPart(inst)
+		if transparency then
+			local pos = cf.Position
+			local rv = cf.RightVector
+			local uv = cf.UpVector
+			local lv = cf.LookVector
+			local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
+			local mesh, visualSize, decals = partDetails(inst, size)
+			table.insert(out, {
+				id = simId(inst),
+				name = tostring(if props then props.Name else inst.Name),
+				path = cachedPath(inst, pathCache),
+				shape = shapeOfFast(inst, rawget(inst, "__className"), props),
+				pos = { pos.X, pos.Y, pos.Z },
+				right = { rv.X, rv.Y, rv.Z },
+				up = { uv.X, uv.Y, uv.Z },
+				look = { lv.X, lv.Y, lv.Z },
+				size = { size.X, size.Y, size.Z },
+				color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
+				transparency = transparency,
+				material = material,
+				mat = if notableMaterials[material] then material else nil,
+				mesh = mesh,
+				visualSize = visualSize,
+				decals = decals,
+			})
 		end
 	end
 	return out
+end
+
+local PART_BYTES = 22 * 8
+local shapeCodes = { Block = 0, Ball = 1, Cylinder = 2, Wedge = 3, CornerWedge = 4 }
+
+local function packParts(descendants: { any }): (any, string?)
+	local rows = buffer.create(#descendants * PART_BYTES)
+	local materials, codes, details = {}, {}, {}
+	local count, sum = 0, 0
+	for _, inst in descendants do
+		local transparency, props, cf, size = drawnPart(inst)
+		if transparency then
+			local x, y, z, a, b, c, d, e, f, g, h, i = cf:GetComponents()
+			local sx, sy, sz = size.X, size.Y, size.Z
+			local color = if props then props.Color else field(inst, "Color")
+			local red, green, blue = 0.64, 0.64, 0.64
+			if color ~= nil and Datatypes.typeof(color) == "Color3" then
+				red, green, blue = color.R, color.G, color.B
+			end
+			local material = if props then props.Material else field(inst, "Material")
+			local code = codes[material or 0]
+			if not code then
+				code = #materials
+				codes[material or 0] = code
+				table.insert(materials, enumName(material, "Plastic"))
+			end
+			local at = count * PART_BYTES
+			buffer.writef64(rows, at, x)
+			buffer.writef64(rows, at + 8, y)
+			buffer.writef64(rows, at + 16, z)
+			buffer.writef64(rows, at + 24, sx)
+			buffer.writef64(rows, at + 32, sy)
+			buffer.writef64(rows, at + 40, sz)
+			buffer.writef64(rows, at + 48, a)
+			buffer.writef64(rows, at + 56, d)
+			buffer.writef64(rows, at + 64, g)
+			buffer.writef64(rows, at + 72, b)
+			buffer.writef64(rows, at + 80, e)
+			buffer.writef64(rows, at + 88, h)
+			buffer.writef64(rows, at + 96, -c)
+			buffer.writef64(rows, at + 104, -f)
+			buffer.writef64(rows, at + 112, -i)
+			buffer.writef64(rows, at + 120, red)
+			buffer.writef64(rows, at + 128, green)
+			buffer.writef64(rows, at + 136, blue)
+			buffer.writef64(rows, at + 144, transparency)
+			buffer.writef64(rows, at + 152, shapeCodes[shapeOfFast(inst, rawget(inst, "__className"), props)])
+			buffer.writef64(rows, at + 160, code)
+			buffer.writef64(rows, at + 168, rawget(inst, "__simId") or -1)
+			sum += x + y + z + a + b + c + d + e + f + g + h + i + sx + sy + sz + red + green + blue
+			local mesh, visualSize, decals = partDetails(inst, size)
+			if mesh or decals then
+				details[tostring(count)] = { mesh = mesh, visualSize = visualSize, decals = decals }
+			end
+			count += 1
+		end
+	end
+	if sum - sum ~= 0 then return nil end
+	return { count = count, materials = materials, details = details }, buffer.readstring(rows, 0, count * PART_BYTES)
 end
 
 -- Each VM owns its cache. A parent or ancestor name change can affect several
@@ -1056,7 +1119,7 @@ local function attachViewports(lists: { { any } }, roots: { any })
 	end
 end
 
-local function capture(sim: any, view: string?, encoded: boolean): any
+local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any): any
 	view = view or Snapshot.defaultView(sim)
 	local vm, kind, idx = Snapshot.resolveVM(sim, view)
 	local ws = workspaceOf(vm)
@@ -1122,7 +1185,7 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 		camera = camera,
 		lighting = lightingInfo(vm),
 		lights = Json.array(collectLights(wsDescendants, camera)),
-		parts = if encoded then partChunks(ws,wsDescendants) else collectParts(wsDescendants),
+		parts = partsOf(ws, wsDescendants),
 		particles = Json.array(live and live.particles),
 		trails = Json.array(live and live.trails),
 		blasts = Json.array(live and live.blasts),
@@ -1134,11 +1197,23 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 end
 
 function Snapshot.capture(sim: any, view: string?): any
-	return capture(sim,view,false)
+	return capture(sim, view, function(_, descendants) return collectParts(descendants) end)
+end
+
+Snapshot.PACKED = "rbxsim packed snapshots\n"
+function Snapshot.capturePacked(sim: any, view: string?, change: ((any) -> ())?): string
+	local rows
+	local frame = capture(sim, view, function(_, descendants)
+		local parts
+		parts, rows = packParts(descendants)
+		return parts or collectParts(descendants)
+	end)
+	if change then change(frame) end
+	return serde.encode("json", frame) .. "\n" .. (rows or "")
 end
 
 function Snapshot.captureJson(sim: any, view: string?): string
-	local frame = capture(sim,view,true)
+	local frame = capture(sim,view,partChunks)
 	local parts = frame.parts
 	frame.parts = nil
 	-- Keep the fast serde path for populated data while preserving empty new lists.
