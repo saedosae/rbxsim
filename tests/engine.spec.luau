@@ -1197,6 +1197,19 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.ok(math.abs(top.CFrame.LookVector.X) > 0.5, "angular velocity rotates the part")
 	end)
 
+	t.test("Physics: a speed that is not a number sideways still lets a part rise", function()
+		local ctx, ws, physics = makeEnv()
+		part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(200, 2, 200))
+		local target = part(ctx, ws, "Target", Vector3.new(40, 1, 40), Vector3.new(2, 2, 2), false)
+		target.AssemblyLinearVelocity = Vector3.new(0 / 0, 30, 0 / 0)
+		local heights = {}
+		for i = 1, 3 do
+			physics:step(ws, 1 / 60)
+			heights[i] = string.format("%.4f", target.Position.Y)
+		end
+		t.eq(heights, { "1.3861", "1.7177", "1.9948" })
+	end)
+
 	t.test("Physics preserves angular and linear impulses applied to a welded child", function()
 		local ctx, ws, physics = makeEnv()
 		ws.Gravity = 0

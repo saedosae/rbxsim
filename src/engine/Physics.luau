@@ -1478,7 +1478,9 @@ function Physics:_sweep(asm, index, motion)
 		local cf, size = get(p,"CFrame"), get(p,"Size")
 		local a,b = obbAabb(cf, size)
 		local shift = nativeVector(motion.X,motion.Y,motion.Z)
-		local lo,hi = vector.min(a, a + shift), vector.max(b, b + shift)
+		local c,d = a + shift, b + shift
+		local lo = nativeVector(math.min(a.x,c.x), math.min(a.y,c.y), math.min(a.z,c.z))
+		local hi = nativeVector(math.max(b.x,d.x), math.max(b.y,d.y), math.max(b.z,d.z))
 		for _, other in candidates(index, lo, hi, true) do
 			if not index.anchored[other] or not self:_near(other,lo,hi) or not get(other,"CanCollide",true) then continue end
 			if not self:collisionGroupsAreCollidable(get(p,"CollisionGroup"),get(other,"CollisionGroup")) then continue end
