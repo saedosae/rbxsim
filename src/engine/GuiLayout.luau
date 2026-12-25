@@ -241,6 +241,7 @@ local function rolesOf(inst: any): any
 			list = isA(inst, "UIListLayout"),
 			grid = isA(inst, "UIGridLayout"),
 			folder = isA(inst, "Folder"),
+			screen = isA(inst, "ScreenGui"),
 			modifiers = if #modifiers > 0 then modifiers else nil,
 		}
 		roles.layout = roles.list or roles.grid
@@ -261,6 +262,7 @@ function GuiLayout.new()
 	self._cache = setmetatable({}, { __mode = "k" }) -- playerGui -> assembled result
 	self._screenCache = setmetatable({}, { __mode = "k" }) -- ScreenGui -> solved screen
 	self._owner = setmetatable({}, { __mode = "kv" }) -- descendant -> ScreenGui it was solved under
+	self._counts = setmetatable({}, { __mode = "k" })
 	return self
 end
 
@@ -307,8 +309,10 @@ function GuiLayout:invalidate(inst: any?, propKey: string?)
 	end
 	local node = inst
 	while node ~= nil do
-		if isA(node, "ScreenGui") then
-			self:_dirtyScreen(node)
+		if rolesOf(node).screen then
+			if not rawequal(node, previous) then
+				self:_dirtyScreen(node)
+			end
 			break
 		end
 		node = parentOf(node)
@@ -433,7 +437,7 @@ local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: nu
 			local total, cross = 0, 0
 			local mains, crosses = {}, {}
 			for i, c in guiChildren do
-				local sizeX, sizeY = computeSize(c, roomW, roomH, childScale, depth + 1)
+				local sizeX, sizeY = computeSize(c, propsOf(c), roomW, roomH, childScale, depth + 1)
 				local main = if vertical then sizeY else sizeX
 				local cr = if vertical then sizeX else sizeY
 				mains[i], crosses[i] = main, cr
@@ -482,7 +486,7 @@ local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: nu
 		else
 			local maxR, maxB = 0, 0
 			for _, c in guiChildren do
-				local sizeX, sizeY = computeSize(c, roomW, roomH, childScale, depth + 1)
+				local sizeX, sizeY = computeSize(c, propsOf(c), roomW, roomH, childScale, depth + 1)
 				local pos = get(c, "Position")
 				local ap = get(c, "AnchorPoint", ZERO2)
 				local ax, ay = 0, 0
@@ -504,13 +508,20 @@ end
 -- Collect GuiObjects under a container (flattening Folders) plus the layout object and the first modifier of each class.
 local NO_PARTS = table.freeze({ objects = table.freeze({}) })
 
-local function addFolder(folder: any, out: { any })
+local function addObject(parts: any, obj: any, roles: any)
+	table.insert(parts.objects, obj)
+	if roles.group then
+		parts.groups = true
+	end
+end
+
+local function addFolder(parts: any, folder: any)
 	for _, c in children(folder) do
 		local roles = rolesOf(c)
 		if roles.object then
-			table.insert(out, c)
+			addObject(parts, c, roles)
 		elseif roles.folder and not roles.layout then -- layouts inside folders don't affect outer siblings
-			addFolder(c, out)
+			addFolder(parts, c)
 		end
 	end
 end
@@ -524,14 +535,14 @@ local function partsOf(container: any): any
 			continue
 		end
 		if parts == NO_PARTS then
-			parts = { objects = {} }
+			parts = { objects = {}, real = real }
 		end
 		if roles.object then
-			table.insert(parts.objects, c)
+			addObject(parts, c, roles)
 		elseif roles.layout then
 			parts.layout = parts.layout or c
 		elseif roles.folder then
-			addFolder(c, parts.objects)
+			addFolder(parts, c)
 		end
 		if roles.modifiers then
 			for _, name in roles.modifiers do
@@ -543,15 +554,14 @@ local function partsOf(container: any): any
 end
 
 -- Size of a GuiObject before layout positioning. Returns width, height, childScale and its parts.
-computeSize = function(obj: any, baseW: number, baseH: number, scale: number, depth: number): (number, number, number, any)
-	local props = propsOf(obj)
+computeSize = function(obj: any, props: any, baseW: number, baseH: number, scale: number, depth: number): (number, number, number, any)
 	local s = props.Size or get(obj, "Size")
 	local w, h = 100, 100
 	if s then
-		local constraint = enumName(props.SizeConstraint or get(obj, "SizeConstraint"), "RelativeXY")
+		local constraint = enumNames[props.SizeConstraint] or enumName(get(obj, "SizeConstraint"), "RelativeXY")
 		w, h = udim2Px(s, if constraint == "RelativeYY" then baseH else baseW, if constraint == "RelativeXX" then baseW else baseH, scale)
 	end
-	local parts = partsOf(obj)
+	local parts = if props == NO_PROPS or #obj.__children > 0 then partsOf(obj) else NO_PARTS
 	local childScale = scale
 	local uiScale = parts.UIScale
 	local scaleFactor = 1
@@ -563,7 +573,7 @@ computeSize = function(obj: any, baseW: number, baseH: number, scale: number, de
 		end
 	end
 	if depth <= 12 then
-		local auto = enumName(props.AutomaticSize or get(obj, "AutomaticSize"), "None")
+		local auto = enumNames[props.AutomaticSize] or enumName(get(obj, "AutomaticSize"), "None")
 		if auto ~= "None" then
 			w, h = measureAutoChildren(obj, parts, auto, w, h, scale, depth)
 		end
@@ -789,12 +799,17 @@ local function applyGridLayout(layout: any, first: number, last: number, ctx: an
 	solved.contentSizes[layout] = Vector2.new(contentW, contentH)
 end
 
-local function newSolved(sg: any, displayOrder: number, sgIndex: number)
-	return {
+local COLUMNS = { "inst", "x", "y", "w", "h", "childScale", "parts", "ctx", "rot", "visible", "groupAlpha", "zIndex", "paintSeq" }
+
+local function newSolved(sg: any, displayOrder: number, sgIndex: number, room: number): any
+	local solved: any = {
 		sg = sg, displayOrder = displayOrder, sgIndex = sgIndex, global = false, count = 0, painted = 0, lookups = 0,
-		inst = {}, x = {}, y = {}, w = {}, h = {}, childScale = {}, parts = {}, ctx = {}, rot = {}, visible = {}, groupAlpha = {}, zIndex = {}, paintSeq = {},
 		contentSizes = {}, scrolls = {}, recs = {},
 	}
+	for _, name in COLUMNS do
+		solved[name] = table.create(room)
+	end
+	return solved
 end
 
 local function recordAt(solved: any, at: number): any
@@ -836,27 +851,32 @@ local function sortByZIndex(items: { number }, zIndex: { number }): { number }
 end
 
 function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
-	local first, last = solved.count + 1, solved.count + #parts.objects
+	local objects, real = parts.objects, parts.real
+	local first, last = solved.count + 1, solved.count + #objects
 	solved.count = last
 	local insts, xs, ys, ws, hs = solved.inst, solved.x, solved.y, solved.w, solved.h
-	for i, obj in parts.objects do
-		local at = first + i - 1
-		local props = propsOf(obj)
-		local w, h, childScale, inner = computeSize(obj, ctx.w, ctx.h, ctx.scale, 0)
+	local scales, inners, contexts = solved.childScale, solved.parts, solved.ctx
+	local originX, originY, baseW, baseH, scale = ctx.x, ctx.y, ctx.w, ctx.h, ctx.scale
+	local at = first
+	for _, obj in objects do
+		local props = if real then obj.__props else propsOf(obj)
+		local w, h, childScale, inner = computeSize(obj, props, baseW, baseH, scale, 0)
 		local pos = props.Position or get(obj, "Position")
 		local ap = props.AnchorPoint or get(obj, "AnchorPoint", ZERO2)
-		local x, y = ctx.x, ctx.y
+		local x, y = originX, originY
 		if pos then
-			local px, py = udim2Px(pos, ctx.w, ctx.h, ctx.scale)
+			local px, py = udim2Px(pos, baseW, baseH, scale)
 			x, y = x + px, y + py
 		end
 		insts[at] = obj
-		xs[at], ys[at] = x - ap.X * w, y - ap.Y * h
-		ws[at], hs[at] = w, h
-		solved.childScale[at] = childScale
-		solved.parts[at] = inner
-		solved.ctx[at] = ctx
-		solved.paintSeq[at] = 0
+		xs[at] = x - ap.X * w
+		ys[at] = y - ap.Y * h
+		ws[at] = w
+		hs[at] = h
+		scales[at] = childScale
+		inners[at] = inner
+		contexts[at] = ctx
+		at += 1
 	end
 
 	local layout = parts.layout
@@ -869,18 +889,28 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 	end
 
 	-- Record geometry in tree order (needed for Global ZIndex ordering).
-	local zIndex = solved.zIndex
-	for at = first, last do
-		local obj = insts[at]
-		local props = propsOf(obj)
-		local groupAlpha = ctx.groupAlpha or 1
-		if rolesOf(obj).group then
+	local rots, visibles, alphas, zIndex = solved.rot, solved.visible, solved.groupAlpha, solved.zIndex
+	local baseRot, baseVisible, baseAlpha = ctx.rot, ctx.visible, ctx.groupAlpha or 1
+	at = first
+	for _, obj in objects do
+		local props = if real then obj.__props else propsOf(obj)
+		local groupAlpha = baseAlpha
+		if parts.groups and rolesOf(obj).group then
 			groupAlpha *= 1 - math.clamp(get(obj, "GroupTransparency", 0), 0, 1)
 		end
-		solved.rot[at] = ctx.rot + (props.Rotation or get(obj, "Rotation", 0) or 0)
-		solved.visible[at] = ctx.visible and get(obj, "Visible", true) ~= false and groupAlpha > 0.001
-		solved.groupAlpha[at] = groupAlpha
+		rots[at] = baseRot + (props.Rotation or get(obj, "Rotation", 0) or 0)
+		local visible = baseVisible
+		if visible then
+			visible = props.Visible
+			if visible == nil then
+				visible = get(obj, "Visible", true)
+			end
+			visible = visible ~= false and groupAlpha > 0.001
+		end
+		visibles[at] = visible
+		alphas[at] = groupAlpha
 		zIndex[at] = props.ZIndex or get(obj, "ZIndex", 1)
+		at += 1
 	end
 
 	-- Recurse; Sibling mode paints children sorted by ZIndex after their parent.
@@ -896,16 +926,16 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 			break
 		end
 	end
+	local paintSeq = solved.paintSeq
 	for item = first, last do
-		local at = if ordered then ordered[item - first + 1] else item
+		at = if ordered then ordered[item - first + 1] else item
 		solved.painted += 1
-		solved.paintSeq[at] = solved.painted
-		local obj = insts[at]
-		local inner = solved.parts[at]
+		paintSeq[at] = solved.painted
+		local obj, inner = insts[at], inners[at]
 		if #inner.objects == 0 and not inner.layout and propsOf(obj).ClipsDescendants ~= nil then
 			continue
 		end
-		local x, y, w, h, childScale = xs[at], ys[at], ws[at], hs[at], solved.childScale[at]
+		local x, y, w, h, childScale = xs[at], ys[at], ws[at], hs[at], scales[at]
 		local contentX, contentY, contentW, contentH = x, y, w, h
 		local isScroll = rolesOf(obj).scrolls
 		local scroll = ctx.scroll
@@ -923,7 +953,9 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 				rec = at, canvas = rect(contentX, contentY, contentW, contentH),
 				autoX = auto == "X" or auto == "XY", autoY = auto == "Y" or auto == "XY",
 			}
-			table.insert(solved.scrolls, scroll)
+			if scroll then
+				table.insert(solved.scrolls, scroll)
+			end
 		end
 		local padding = inner.UIPadding
 		if padding then
@@ -950,22 +982,57 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 			w = contentW,
 			h = contentH,
 			scale = childScale,
-			visible = solved.visible[at],
-			rot = solved.rot[at],
+			visible = visibles[at],
+			rot = rots[at],
 			clip = clip,
 			spin = spin,
 			scroll = scroll,
-			groupAlpha = solved.groupAlpha[at],
+			groupAlpha = alphas[at],
 		}, solved)
 	end
+end
+
+-- One LayerCollector's records in paint order (Sibling or Global ZIndex).
+local function paintOrder(solved: any): { any }
+	if solved.order then
+		return solved.order
+	end
+	local order = table.create(solved.count)
+	if solved.global then
+		local items = table.create(solved.count)
+		for at = 1, solved.count do
+			table.insert(items, at)
+		end
+		for _, at in sortByZIndex(items, solved.zIndex) do
+			table.insert(order, recordAt(solved, at))
+		end
+	else
+		for at = 1, solved.count do
+			order[solved.paintSeq[at]] = recordAt(solved, at)
+		end
+	end
+	solved.order = order
+	return order
 end
 
 function GuiLayout:_solveObjects(root: any, ctx: any, solved: any)
 	self:_processContainer(partsOf(root), ctx, solved)
 	solved.global = enumName(get(root, "ZIndexBehavior"), "Sibling") == "Global"
+	if solved.global then
+		for _, z in solved.zIndex do
+			if type(z) ~= "number" or z ~= z then
+				paintOrder(solved)
+				break
+			end
+		end
+	end
 	for _, scroll in solved.scrolls do
 		scroll.rec = recordAt(solved, scroll.rec)
 	end
+end
+
+local function isFixed(v: any): boolean
+	return type(v) == "table" and table.isfrozen(v)
 end
 
 local function cacheKey(viewport: any, guiInset: any?, safe: any?): string
@@ -987,25 +1054,6 @@ local function screenInsetMode(sg: any): string
 		return "DeviceSafeInsets"
 	end
 	return mode
-end
-
--- One LayerCollector's records in paint order (Sibling or Global ZIndex).
-local function paintOrder(solved: any): { any }
-	local order = table.create(solved.count)
-	if solved.global then
-		local items = table.create(solved.count)
-		for at = 1, solved.count do
-			table.insert(items, at)
-		end
-		for _, at in sortByZIndex(items, solved.zIndex) do
-			table.insert(order, recordAt(solved, at))
-		end
-	else
-		for at = 1, solved.count do
-			order[solved.paintSeq[at]] = recordAt(solved, at)
-		end
-	end
-	return order
 end
 
 function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: any?, displayOrder: number)
@@ -1030,7 +1078,7 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 			math.max(0, viewport.Y - inset.Y - sb)
 		)
 	end
-	local solved: any = newSolved(sg, displayOrder, 0)
+	local solved = newSolved(sg, displayOrder, 0, self._counts[sg] or 0)
 	self:_solveObjects(sg, {
 		x = rootRect.x,
 		y = rootRect.y,
@@ -1051,21 +1099,26 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 		internal = isInternal(sg),
 	}
 	-- Remember every descendant (layouts and constraints too) so removing one dirties this screen.
+	local owner, real = self._owner, isInstance(sg)
 	local function own(node: any)
-		self._owner[node] = sg
-		for _, c in children(node) do
+		owner[node] = sg
+		for _, c in if real then node.__children else children(node) do
 			own(c)
 		end
 	end
 	own(sg)
+	self._counts[sg] = solved.count
 	return solved
 end
 
 function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 	viewport = viewport or DEFAULT_VIEWPORT
 	local safe = self.safeInsets
-	local key = cacheKey(viewport, guiInset, safe)
 	local cached = self._cache[playerGui]
+	if cached and cached.fixed and safe == nil and rawequal(viewport, cached.viewport) and rawequal(guiInset, cached.guiInset) then
+		return cached
+	end
+	local key = cacheKey(viewport, guiInset, safe)
 	if cached and cached.key == key then
 		return cached
 	end
@@ -1092,7 +1145,7 @@ function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 		return a.idx < b.idx
 	end)
 
-	local screens = {}
+	local screens, solvedOf = {}, {}
 	for sgIndex, entry in screenGuis do
 		local sg = entry.inst
 		local solved = self._screenCache[sg]
@@ -1112,24 +1165,37 @@ function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 			end
 		end
 		table.insert(screens, solved)
+		solvedOf[sg] = solved
 	end
 
-	cached = { key = key, result = result, screens = screens, listed = false }
+	cached = {
+		key = key, result = result, screens = screens, solvedOf = solvedOf, listed = false, mapped = false,
+		viewport = viewport, guiInset = guiInset, fixed = safe == nil and isFixed(viewport) and (guiInset == nil or isFixed(guiInset)),
+	}
 	self._cache[playerGui] = cached
 	return cached
 end
 
-function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
+function GuiLayout:_listed(playerGui: any, viewport: any?, guiInset: any?)
 	local assembled = self:_assemble(playerGui, viewport, guiInset)
 	local result = assembled.result
 	if not assembled.listed then
-		assembled.listed = true
 		for _, solved in assembled.screens do
-			for _, rec in paintOrder(solved) do
-				result.records[rec.inst] = rec
-				table.insert(result.order, rec)
-			end
+			local order = paintOrder(solved)
+			table.move(order, 1, #order, #result.order + 1, result.order)
 		end
+		assembled.listed = true
+	end
+	return result, assembled
+end
+
+function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
+	local result, assembled = self:_listed(playerGui, viewport, guiInset)
+	if not assembled.mapped then
+		for _, rec in result.order do
+			result.records[rec.inst] = rec
+		end
+		assembled.mapped = true
 	end
 	return result
 end
@@ -1146,18 +1212,22 @@ local function onScreen(inst: any, playerGui: any): boolean
 	return false
 end
 
-function GuiLayout:_find(inst: any, res: any): any?
-	local sg = self._owner[inst]
-	if sg == nil or res.screens[sg] == nil or not rolesOf(inst).object then
+function GuiLayout:_find(inst: any, assembled: any): any?
+	local solved = assembled.solvedOf[self._owner[inst]]
+	if solved == nil or not rolesOf(inst).object then
 		return nil
 	end
-	local solved = self._screenCache[sg]
 	local at
 	if solved.slots then
 		at = solved.slots[inst]
 	elseif solved.lookups < 50 then
 		solved.lookups += 1
-		at = table.find(solved.inst, inst)
+		for slot, obj in solved.inst do
+			if rawequal(obj, inst) then
+				at = slot
+				break
+			end
+		end
 	else
 		solved.slots = {}
 		for slot, obj in solved.inst do
@@ -1170,12 +1240,14 @@ end
 
 -- Record lookup; recomputes once if the instance is missing from a stale cache.
 function GuiLayout:_record(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local res = self:_assemble(playerGui, viewport, guiInset).result
-	local rec = self:_find(inst, res)
+	local assembled = self:_assemble(playerGui, viewport, guiInset)
+	local res = assembled.result
+	local rec = self:_find(inst, assembled)
 	if rec == nil and res.screens[inst] == nil and res.contentSizes[inst] == nil and onScreen(inst, playerGui) then
 		self:invalidate()
-		res = self:_assemble(playerGui, viewport, guiInset).result
-		rec = self:_find(inst, res)
+		assembled = self:_assemble(playerGui, viewport, guiInset)
+		res = assembled.result
+		rec = self:_find(inst, assembled)
 	end
 	return rec, res
 end
@@ -1330,7 +1402,7 @@ end
 -- BasePlayerGui:GetGuiObjectsAtPosition. Unlike hitTest (screen space, like GetMouseLocation),
 -- x/y are AbsolutePosition space (top-bar inset excluded). Top-most first; Active is ignored.
 function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local sx, sy = x + res.topInset.X, y + res.topInset.Y
 	local out = {}
 	for i = #res.order, 1, -1 do
@@ -1345,7 +1417,7 @@ function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number,
 end
 
 function GuiLayout:hitTest(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): any?
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	for i = #res.order, 1, -1 do
 		local rec = res.order[i]
 		if rec.effectiveVisible and screenEnabled(res, rec) and isInteractive(rec.inst) then
@@ -1491,7 +1563,7 @@ local function recordToDrawItem(rec: any): any
 end
 
 function GuiLayout:buildDrawList(playerGui: any, viewport: any?, guiInset: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local out = {}
 	for _, rec in res.order do
 		if rec.effectiveVisible and screenEnabled(res, rec) then
@@ -1504,7 +1576,7 @@ end
 -- Draw list for a SurfaceGui in canvas pixels. Uncached: never touches self._cache.
 function GuiLayout:buildSurfaceDrawList(surfaceGui: any, canvasSizeOverride: any?): { any }
 	local canvas = canvasSizeOverride or get(surfaceGui, "CanvasSize", Vector2.new(800, 600))
-	local solved = newSolved(surfaceGui, 0, 1)
+	local solved = newSolved(surfaceGui, 0, 1, 0)
 	self:_solveObjects(surfaceGui, {
 		x = 0,
 		y = 0,
@@ -1583,7 +1655,7 @@ end
 -- opts (optional): { mode = "touch"|"gamepad"|"desktop", isConsole, touchControlsEnabled,
 --   safeInsets = { top, bottom, left, right } }. Without opts only the device-agnostic rules run.
 function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local vp = res.viewport
 	local issues = {}
 	local function push(severity, kind, rec, message)
