@@ -17,6 +17,7 @@ local roblox = require("@lune/roblox")
 local Vector3 = D.Vector3
 local CFrame = D.CFrame
 local Enum = D.Enum
+local nativeVector = vector.create
 
 local INF = math.huge
 local EPS = 1e-9
@@ -483,24 +484,39 @@ function Physics:_near(part, lo, hi)
 	local cf, size = props.CFrame, props.Size
 	if not cf or not size then return false end
 	local bounds = self:_partBounds(part,cf,size)
-	local a,b = bounds.min,bounds.max
 	local pad = 1e-5 * (1 + size.X + size.Y + size.Z + hi.X-lo.X + hi.Y-lo.Y + hi.Z-lo.Z)
-	return b.X+pad>=lo.X and a.X-pad<=hi.X and b.Y+pad>=lo.Y and a.Y-pad<=hi.Y and b.Z+pad>=lo.Z and a.Z-pad<=hi.Z
+	return bounds.x1+pad>=lo.X and bounds.x0-pad<=hi.X and bounds.y1+pad>=lo.Y and bounds.y0-pad<=hi.Y
+		and bounds.z1+pad>=lo.Z and bounds.z0-pad<=hi.Z
+end
+
+local function measure(bounds,cf,size)
+	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents()
+	local sx,sy,sz = size.X,size.Y,size.Z
+	local a,b,c = sx/2,sy/2,sz/2
+	local ex = math.abs(xx)*a + math.abs(xy)*b + math.abs(xz)*c
+	local ey = math.abs(yx)*a + math.abs(yy)*b + math.abs(yz)*c
+	local ez = math.abs(zx)*a + math.abs(zy)*b + math.abs(zz)*c
+	local lo,hi = nativeVector(x-ex,y-ey,z-ez),nativeVector(x+ex,y+ey,z+ez)
+	bounds.cf,bounds.size,bounds.pad = cf,size,1e-5*(sx+sy+sz)
+	bounds.x0,bounds.y0,bounds.z0,bounds.x1,bounds.y1,bounds.z1 = lo.x,lo.y,lo.z,hi.x,hi.y,hi.z
+	return bounds
 end
 
 -- _near over a list. Moving parts are not in the grid, so every query walks all of them.
-function Physics:_filterNear(list, lo, hi, visit)
-	local store = self._bounds
+function Physics:_filterNear(list, known, lo, hi, visit)
 	local lx,ly,lz,hx,hy,hz = lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z
 	local span = 1e-5 * (1 + hx-lx + hy-ly + hz-lz)
-	for _, part in list do
+	for i, part in list do
 		local props = part.__props
 		if not props then visit(part) continue end
 		local cf, size = props.CFrame, props.Size
 		if not cf or not size then continue end
-		local bounds = store[part]
-		if not bounds or not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+		local bounds = known[i]
+		if not bounds then
 			bounds = self:_partBounds(part,cf,size)
+			known[i] = bounds
+		elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+			measure(bounds,cf,size)
 		end
 		local pad = span + bounds.pad
 		if bounds.x1+pad >= lx and bounds.x0-pad <= hx and bounds.y1+pad >= ly and bounds.y0-pad <= hy
@@ -510,10 +526,11 @@ end
 
 function Physics:_partBounds(part,cf,size)
 	local bounds = self._bounds[part]
-	if not bounds or bounds.cf ~= cf or bounds.size ~= size then
-		local a,b = obbAabb(cf,size)
-		bounds = {min=a,max=b,cf=cf,size=size,x0=a.X,y0=a.Y,z0=a.Z,x1=b.X,y1=b.Y,z1=b.Z,pad=1e-5*(size.X+size.Y+size.Z)}
+	if not bounds then
+		bounds = measure({},cf,size)
 		self._bounds[part] = bounds
+	elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+		measure(bounds,cf,size)
 	end
 	return bounds
 end
@@ -546,10 +563,13 @@ end
 -- Static cells are padded so exact face/edge contacts survive roundoff.
 local CELL = 32
 local function cell(x) return math.floor(x / CELL) + 0 end
-local function cellKey(x,y,z) return x .. ":" .. y .. ":" .. z end
-local function cells(lo,hi,pad,limit,visit)
-	local x,y,z = cell(lo.X-pad),cell(lo.Y-pad),cell(lo.Z-pad)
-	local a,b,c = cell(hi.X+pad),cell(hi.Y+pad),cell(hi.Z+pad)
+local function cellKey(x,y,z)
+	if math.max(math.abs(x),math.abs(y),math.abs(z)) < 65536 then return (x*131072+y)*131072+z end
+	return x .. ":" .. y .. ":" .. z
+end
+local function cells(x0,y0,z0,x1,y1,z1,pad,limit,visit)
+	local x,y,z = cell(x0-pad),cell(y0-pad),cell(z0-pad)
+	local a,b,c = cell(x1+pad),cell(y1+pad),cell(z1+pad)
 	local count = (a-x+1)*(b-y+1)*(c-z+1)
 	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return false end
 	for i=x,a do
@@ -582,11 +602,12 @@ local function candidates(index,lo,hi,anchoredOnly)
 		end
 	end
 	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
-	if not cells(lo,hi,pad,4096,function(key)
+	if not cells(lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z,pad,4096,function(key)
 		local list = index.grid[key]
 		if list then for _,p in list do visit(p) end end
 	end) then return allParts(index) end
-	index.owner:_filterNear(if anchoredOnly then index.anchoredMoving else index.moving, lo, hi, visit)
+	if anchoredOnly then index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visit)
+	else index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visit) end
 	-- Restore workspace traversal order before applying MaxParts.
 	if #found > 1 then table.sort(found,function(a,b) return index.order[a] < index.order[b] end) end
 	return found
@@ -623,7 +644,7 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 		seen[part] = true
 		if self:_near(part,lo,hi) then exact(part) end
 	end
-	self:_filterNear(index.moving,lo,hi,exact)
+	self:_filterNear(index.moving,index.movingBounds,lo,hi,exact)
 	local x,y,z = cell(origin.X),cell(origin.Y),cell(origin.Z)
 	local sx,tx,dx = axis(origin.X,direction.X,x)
 	local sy,ty,dy = axis(origin.Y,direction.Y,y)
@@ -1128,7 +1149,10 @@ local function observe(ws)
 		rawset(ws,"BulkMoveTo",function(root,parts,...)
 			local index = rawget(root,"__physicsIndex")
 			if index and type(parts)=="table" then
-				for _,part in parts do moved(index,part) end
+				local static = index.static
+				for _,part in parts do
+					if static[part] then moved(index,part) end
+				end
 			end
 			return bulk(root,parts,...)
 		end)
@@ -1195,7 +1219,7 @@ function Physics:_settle(index,part)
 	if index.anchored[part] and not index.jointed[part] then
 		local size, keys = get(part,"Size"), {}
 		local bounds = self:_partBounds(part,get(part,"CFrame"),size)
-		if cells(bounds.min,bounds.max,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
+		if cells(bounds.x0,bounds.y0,bounds.z0,bounds.x1,bounds.y1,bounds.z1,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
 			local list = index.grid[key]
 			if list then table.insert(list,part) else index.grid[key] = {part} end
 			table.insert(keys,key)
@@ -1275,6 +1299,7 @@ function Physics:_finish(index)
 	if index.rejoin then self:_rejoin(index) end
 	-- New tables, so a caller part-way through the old ones is not disturbed.
 	index.moving, index.anchoredMoving, index.parts = ranked(index,index.movingSet), {}, nil
+	index.movingBounds, index.anchoredBounds = {}, {}
 	for _, part in index.moving do
 		if index.anchored[part] then table.insert(index.anchoredMoving,part) end
 	end
