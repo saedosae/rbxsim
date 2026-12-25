@@ -1002,6 +1002,36 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 	return r
 end
 
+local pendingCaptures, runningCaptures = {}, 0
+local function captureLater(sim: any, outPng: string, opts: any)
+	opts = table.clone(opts or {})
+	ensureParent(outPng)
+	opts.snapshot = writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
+	findPython()
+	while runningCaptures >= 4 do task.wait(0.01) end
+	runningCaptures += 1
+	local entry = { path = outPng, done = false, result = nil }
+	table.insert(pendingCaptures, entry)
+	task.spawn(function()
+		entry.result = captureOne(nil, outPng, opts)
+		entry.done = true
+		runningCaptures -= 1
+	end)
+	task.wait(0.02)
+end
+
+local function finishCaptures(): string?
+	local failure = nil
+	for _, entry in pendingCaptures do
+		while not entry.done do task.wait(0.01) end
+		if not entry.result.ok then
+			failure = failure or string.format("captureLater %s failed: %s", entry.path, tostring(entry.result.stderr))
+		end
+	end
+	table.clear(pendingCaptures)
+	return failure
+end
+
 -- Loads the AI-agent tool suite (engine/AgentTools). Sibling Worker 1 creates it.
 local function loadAgentTools(): any
 	return require("./engine/AgentTools")
@@ -1104,13 +1134,14 @@ local function scenarioContext(SimWorld: any, projectPath: string, parsed, sim: 
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed, extra))
 		end,
 		capture = captureOne,
+		captureLater = captureLater,
 		render = render,
 	}
 end
 
 local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
 	scenarioExercised = true
-	return pcall(function()
+	local ok, result = pcall(function()
 		local src = string.gsub(fs.readFile(scenarioPath), "^\239\187\191", "")
 		local bare = string.gsub(string.gsub(src, "%-%-%[(=*)%[.-%]%1%]", ""), "%-%-[^\n]*", "")
 		assert(string.match(bare, "%S"), "scenario file is empty: " .. scenarioPath)
@@ -1132,6 +1163,9 @@ local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
 		end
 		return res
 	end)
+	local failure = finishCaptures()
+	if ok and failure then return false, failure end
+	return ok, result
 end
 
 local function testMany(parsed): number

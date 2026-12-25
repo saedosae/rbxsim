@@ -1743,6 +1743,32 @@ end)
 		end)
 	end)
 
+	t.slow("ctx.captureLater draws the picture ctx.capture draws, and a missing picture fails the run", function()
+		withProject({
+			["src/client/Main.client.luau"] = "local g = Instance.new('ScreenGui') g.Parent = game.Players.LocalPlayer.PlayerGui local f = Instance.new('Frame') f.Size = UDim2.fromScale(0.3, 0.3) f.Parent = g game:GetService('RunService').RenderStepped:Connect(function() f.Position += UDim2.fromOffset(5, 0) end)",
+			["shots.luau"] = [[
+local ctx = ...
+for i = 1, 6 do
+	assert(ctx.capture(ctx.sim, "now" .. i .. ".png", { view = "client:1" }).ok)
+	ctx.captureLater(ctx.sim, "later" .. i .. ".png", { view = "client:1" })
+	ctx.sim:advance(0.2, 30)
+end]],
+			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
+			["blocked.png/keep.txt"] = "a folder",
+		}, function(root)
+			run({ "test", ".", "shots.luau" }, 0, root)
+			local seen = {}
+			for i = 1, 6 do
+				local later = fs.readFile(root .. "/later" .. i .. ".png")
+				t.ok(later == fs.readFile(root .. "/now" .. i .. ".png"), "picture " .. i)
+				t.ok(not seen[later], "the frame moved")
+				seen[later] = true
+			end
+			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
+			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
+		end)
+	end)
+
 	t.slow("killing the supervisor does not leave a looping child behind", function()
 		if process.os ~= "windows" then return end
 		withProject({ ["src/server/Main.server.luau"] = "while true do end" }, function(root)
