@@ -528,7 +528,7 @@ end
 function Physics:_partBounds(part,cf,size)
 	local bounds = self._bounds[part]
 	if not bounds then
-		bounds = measure({},cf,size)
+		bounds = measure({min=false,max=false,cf=false,size=false,pad=0},cf,size)
 		self._bounds[part] = bounds
 	elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
 		measure(bounds,cf,size)
@@ -589,14 +589,21 @@ local function allParts(index)
 	return index.parts
 end
 
-local function candidates(index,lo,hi,anchoredOnly)
-	local found,seen = {},{}
-	local function visit(p)
-		if not seen[p] then
-			seen[p] = true
-			table.insert(found,p)
-		end
+local function ranked(index,set)
+	local ranks, byRank, out = {}, {}, {}
+	for node in set do
+		local rank = index.order[node]
+		table.insert(ranks,rank)
+		byRank[rank] = node
 	end
+	table.sort(ranks)
+	for i, rank in ranks do out[i] = byRank[rank] end
+	return out
+end
+
+local function candidates(index,lo,hi,anchoredOnly)
+	local seen = {}
+	local function visit(p) seen[p] = true end
 	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
 	local x,y,z,a,b,c = cells(lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z,pad,4096)
 	if not x then return allParts(index) end
@@ -605,15 +612,14 @@ local function candidates(index,lo,hi,anchoredOnly)
 		for j=y,b do
 			for k=z,c do
 				local list = grid[cellKey(i,j,k)]
-				if list then for _,p in list do visit(p) end end
+				if list then for _,p in list do seen[p] = true end end
 			end
 		end
 	end
 	if anchoredOnly then index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visit)
 	else index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visit) end
 	-- Restore workspace traversal order before applying MaxParts.
-	if #found > 1 then table.sort(found,function(a,b) return index.order[a] < index.order[b] end) end
-	return found
+	return ranked(index,seen)
 end
 
 local function axis(origin,dir,pos)
@@ -1204,28 +1210,16 @@ local function unlink(index,node)
 	if after then index.prev[after] = before end
 end
 
-local function ranked(index,set)
-	local ranks, byRank, out = {}, {}, {}
-	for node in set do
-		local rank = index.order[node]
-		table.insert(ranks,rank)
-		byRank[rank] = node
-	end
-	table.sort(ranks)
-	for i, rank in ranks do out[i] = byRank[rank] end
-	return out
-end
-
 -- Fixed parts live in the grid; everything else is walked by every query.
 function Physics:_settle(index,part)
-	index.shifted[part] = nil
+	if index.shifted[part] then index.shifted[part] = nil end
 	if index.anchored[part] and not index.jointed[part] then
 		local size = get(part,"Size")
 		local bounds = self:_partBounds(part,get(part,"CFrame"),size)
 		local lo,hi = bounds.min,bounds.max
 		local x,y,z,a,b,c = cells(lo.x,lo.y,lo.z,hi.x,hi.y,hi.z,1e-5*(1+size.X+size.Y+size.Z),128)
 		if x then
-			local grid, keys = index.grid, {}
+			local grid, keys = index.grid, table.create((a-x+1)*(b-y+1)*(c-z+1))
 			for i=x,a do
 				for j=y,b do
 					for k=z,c do
@@ -1236,7 +1230,8 @@ function Physics:_settle(index,part)
 					end
 				end
 			end
-			index.static[part], index.movingSet[part] = keys, nil
+			index.static[part] = keys
+			if index.movingSet[part] then index.movingSet[part] = nil end
 			return
 		end
 	end
@@ -1310,11 +1305,13 @@ end
 function Physics:_finish(index)
 	if index.rejoin then self:_rejoin(index) end
 	-- New tables, so a caller part-way through the old ones is not disturbed.
-	index.moving, index.anchoredMoving, index.parts = ranked(index,index.movingSet), {}, nil
-	index.movingBounds, index.anchoredBounds = {}, {}
-	for _, part in index.moving do
-		if index.anchored[part] then table.insert(index.anchoredMoving,part) end
+	local moving, anchoredMoving, free = {}, {}, {}
+	for part in index.movingSet do
+		table.insert(moving,part)
+		if index.anchored[part] then table.insert(anchoredMoving,part) else free[part] = true end
 	end
+	index.moving, index.anchoredMoving, index.free, index.parts = moving, anchoredMoving, ranked(index,free), nil
+	index.movingBounds, index.anchoredBounds = {}, {}
 end
 
 function Physics:_build(ws)
@@ -1751,8 +1748,7 @@ function Physics:stepTouches(workspace: any, dt: number, characters: { [any]: bo
 	for _, part in listeners do
 		if listening[part] then near(part, part.__props.CFrame) end
 	end
-	for _, part in index.moving do
-		if index.anchored[part] then continue end
+	for _, part in index.free do
 		local props = part.__props
 		local v = props.AssemblyLinearVelocity
 		if v.Magnitude * SUBSTEP * 2 < math.min(props.Size.X, props.Size.Y, props.Size.Z) and dt <= 1 / 30 then continue end
