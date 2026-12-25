@@ -1720,6 +1720,29 @@ end)
 		end)
 	end)
 
+	t.slow("test --jobs runs each scenario as a run of its own and fails when one fails, hangs or never resumes", function()
+		withProject({
+			["src/server/Main.server.luau"] = "workspace:SetAttribute('Runs', (workspace:GetAttribute('Runs') or 0) + 1)",
+			["a.luau"] = "local ctx = ... print('a sees', ctx.sim:evalServer(\"local n = workspace:GetAttribute('Runs') workspace:SetAttribute('Runs', 9) return n\"))",
+			["b.luau"] = "local ctx = ... print('b sees', ctx.sim:evalServer(\"return workspace:GetAttribute('Runs')\"))",
+			["bad.luau"] = "error('scenario boom')",
+			["stuck.luau"] = "coroutine.yield()",
+			["loop.luau"] = "while true do end",
+		}, function(root)
+			local good = run({ "test", ".", "a.luau", "b.luau", "a.luau", "--jobs", "2", "--players", "1" }, 0, root).stdout
+			t.contains(good, "b sees 1")
+			t.contains(good, "3 of 3 scenarios passed, 2 at a time")
+			t.contains(good, "RESULT: PASS")
+			local bad = run({ "test", ".", "a.luau", "bad.luau", "stuck.luau", "loop.luau", "--jobs", "2", "--timeout", "6" }, 1, root).stdout
+			for _, text in { "scenario boom", "never resumed", "timed out after 6s", "1 of 4 scenarios passed", "RESULT: FAIL" } do t.contains(bad, text) end
+			local data = runJson({ "test", ".", "bad.luau", "b.luau", "--jobs", "2", "--json" }, 1, root)
+			t.eq({ data.ok, data.passed, data.scenarios[1].ok, data.scenarios[2].ok }, { false, 1, false, true })
+			t.contains(data.scenarios[1].report.scenarioError, "scenario boom")
+			t.contains(run({ "test", ".", "a.luau", "b.luau" }, 2, root).stdout, "--jobs N")
+			run({ "gate", ".", "--jobs", "2" }, 2, root)
+		end)
+	end)
+
 	t.slow("killing the supervisor does not leave a looping child behind", function()
 		if process.os ~= "windows" then return end
 		withProject({ ["src/server/Main.server.luau"] = "while true do end" }, function(root)

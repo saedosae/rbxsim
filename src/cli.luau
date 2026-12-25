@@ -65,7 +65,6 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
 	pcall(task.cancel, reaperTimer)
-	-- After a timeout it stays: it ends what the killed child had started once this process is gone.
 	if reaper and not timedOut then pcall(function() reaper:kill() end) end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
@@ -81,33 +80,40 @@ local function timeoutSeconds(): number
 	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else default
 end
 
+local function launchChild(args: { string }, seconds: number, onChunk: ((string, boolean) -> ())?): (boolean, any)
+	local ok, res = pcall(runLimited, process.env.RBXSIM_LUNE or "lune", args, {}, seconds, onChunk)
+	if ok then return ok, res end
+	return pcall(runLimited, (process.env.USERPROFILE or "") .. "/.local/bin/lune.exe", args, {}, seconds, onChunk)
+end
+
+local function verdictOf(res: any, seconds: number): (number?, string?)
+	if not res.timedOut and res.code >= DONE and res.code < DONE + 8 then return res.code - DONE, nil end
+	return nil, if res.timedOut
+		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
+		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
+		else string.format("run crashed (exit %d)", res.code)
+end
+
 local function supervise()
 	local function has(flag) return table.find(process.args, flag) ~= nil end
 	local first = if process.args[1] == "--" then 2 else 1
 	if not SUPERVISED[process.args[first] or ""] or has("--_supervised") or has("--_isolated-worker")
-		or has("--isolate") or has("--help") or has("-h") then
+		or has("--isolate") or has("--help") or has("-h") or has("--jobs") then
 		return
 	end
 	local source = string.gsub(debug.info(1, "s"), "%.luau$", "") .. ".luau"
 	local args = table.move(process.args, first, #process.args, 4, { "run", source, "--" })
 	table.insert(args, "--_supervised")
 	local json, seconds = has("--json"), timeoutSeconds()
-	local function launch(program)
-		return pcall(runLimited, program, args, {}, seconds, function(chunk, isErr)
-			if isErr then stdio.ewrite(chunk) elseif not json then stdio.write(chunk) end
-		end)
-	end
-	local ok, res = launch(process.env.RBXSIM_LUNE or "lune")
-	if not ok then ok, res = launch((process.env.USERPROFILE or "") .. "/.local/bin/lune.exe") end
+	local ok, res = launchChild(args, seconds, function(chunk, isErr)
+		if isErr then stdio.ewrite(chunk) elseif not json then stdio.write(chunk) end
+	end)
 	if not ok then return end -- no Lune to launch: run unsupervised in this process
-	if not res.timedOut and res.code >= DONE and res.code < DONE + 8 then
+	local code, message = verdictOf(res, seconds)
+	if code then
 		if json then stdio.write(res.stdout) end
-		process.exit(res.code - DONE)
+		process.exit(code)
 	end
-	local message = if res.timedOut
-		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
-		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
-		else string.format("run crashed (exit %d)", res.code)
 	if json then
 		print(require("@lune/serde").encode("json", { ok = false, error = message, timedOut = res.timedOut,
 			stderr = if res.stderr ~= "" then string.sub(res.stderr, 1, 800) else nil }, true))
@@ -315,6 +321,7 @@ local VALUE_OPTS = {
 	["against-flag"] = true,
 	["allow-remote"] = true,
 	["deny-remote"] = true,
+	jobs = true,
 }
 local SHORT = { h = "help", f = "file" }
 
@@ -335,7 +342,7 @@ local NUMERIC = {
 	step = { 0, false, true }, cols = { 1, true }, latency = { 0 }, steps = { 0, true }, ["fuzz-steps"] = { 0, true },
 	seed = { -math.huge, true }, epoch = { 0, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
 	["max-frame-instances"] = { 0, true }, ["max-frame-descendants"] = { 0 }, ["max-avg-step-ms"] = { 0 },
-	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 },
+	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 }, jobs = { 1, true },
 }
 
 local function checkNumber(name: string, value: string)
@@ -394,13 +401,14 @@ local function checkCommandArgs(name: string, parsed: any)
 		end
 	end
 	local extra = parsed.positional[(MAX_POSITIONAL[name] or math.huge) + 1]
-	if extra then
-		error(string.format("unexpected argument '%s' (quote paths that contain spaces)", extra), 0)
+	if extra and not (name == "test" and parsed.given.jobs) then
+		error(string.format("unexpected argument '%s' (quote paths that contain spaces%s)", extra,
+			if name == "test" then "; add --jobs N to run several scenarios" else ""), 0)
 	end
 end
 
 local function parseArgs(argv: { string })
-	local parsed = { positional = {}, opts = {}, lists = {}, given = {} }
+	local parsed = { positional = {}, opts = {}, lists = {}, given = {}, optionArgs = {} }
 	local i = 1
 	if argv[1] == "--" then
 		i = 2
@@ -439,6 +447,10 @@ local function parseArgs(argv: { string })
 			else
 				error("unknown option --" .. name)
 			end
+			if name ~= "jobs" then
+				table.insert(parsed.optionArgs, arg)
+				if VALUE_OPTS[name] then table.insert(parsed.optionArgs, argv[i]) end
+			end
 		else
 			table.insert(parsed.positional, arg)
 		end
@@ -468,6 +480,7 @@ Usage:
                            [--profile] [--audit-resolutions 1280x720,844x390] [--no-studio|--prod] [--json]
   rbxsim test    <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]...
                            [--profile] [--allow-errors] [--json]
+  rbxsim test    <project> <a.luau> <b.luau>... --jobs N   (N scenarios at a time, at most 4, a process each)
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
                            [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png] [--frames N] [--step S]
@@ -1121,11 +1134,70 @@ local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
 	end)
 end
 
+local function testMany(parsed): number
+	local started = os.clock()
+	local scenarios = table.move(parsed.positional, 3, #parsed.positional, 1, {})
+	local jobs = math.min(tonumber(parsed.opts.jobs) :: number, 4, #scenarios)
+	local json, seconds = parsed.opts.json == true, timeoutSeconds()
+	local source = string.gsub(debug.info(1, "s"), "%.luau$", "") .. ".luau"
+	local results, nextScenario, busy = {}, 1, 0
+	for _ = 1, jobs do
+		busy += 1
+		task.spawn(function()
+			while nextScenario <= #scenarios do
+				local index = nextScenario
+				nextScenario += 1
+				local args = { "run", source, "--", "test", parsed.positional[2], scenarios[index] }
+				table.move(parsed.optionArgs, 1, #parsed.optionArgs, #args + 1, args)
+				table.insert(args, "--_supervised")
+				local before = os.clock()
+				local ok, res = launchChild(args, seconds)
+				local code, message
+				if ok then code, message = verdictOf(res, seconds) else code, message = nil, tostring(res) end
+				local result = { code = code, message = message, seconds = os.clock() - before, stdout = if ok then res.stdout else "" }
+				results[index] = result
+				if not json then
+					print(string.format("== %s", scenarios[index]))
+					stdio.write(result.stdout)
+					if ok then stdio.ewrite(res.stderr) end
+					if message then print("rbxsim: " .. message) end
+				end
+			end
+			busy -= 1
+		end)
+	end
+	while busy > 0 do task.wait(0.01) end
+
+	local passed, rows = 0, {}
+	for index, scenario in scenarios do
+		local result = results[index]
+		local ok = result ~= nil and result.code == 0
+		if ok then passed += 1 end
+		if json then
+			table.insert(rows, string.format('{"scenario":%s,"ok":%s,"exitCode":%d,"seconds":%.2f,"error":%s,"report":%s}',
+				serde.encode("json", scenario), tostring(ok), result.code or 1, result.seconds,
+				if result.message then serde.encode("json", result.message) else "null", if result.code then result.stdout else "null"))
+		else
+			table.insert(rows, string.format("%s %7.1fs  %s", if ok then "PASS" else "FAIL", result.seconds, scenario))
+		end
+	end
+	local allOk = passed == #scenarios
+	if json then
+		print(string.format('{"ok":%s,"passed":%d,"wallSeconds":%.2f,"scenarios":[%s]}', tostring(allOk), passed, os.clock() - started, table.concat(rows, ",")))
+	else
+		print(string.format("== %d of %d scenarios passed, %d at a time", passed, #scenarios, jobs))
+		print(table.concat(rows, "\n"))
+		print(string.format("%s in %.2fs", if allOk then "RESULT: PASS" else "RESULT: FAIL", os.clock() - started))
+	end
+	return if allOk then 0 else 1
+end
+
 function commands.test(parsed): number
 	local projectPath, scenarioPath = parsed.positional[2], parsed.positional[3]
 	if not projectPath or not scenarioPath then
 		error("usage: rbxsim test <projectPath> <scenarioScript.luau> [options]")
 	end
+	if parsed.given.jobs then return testMany(parsed) end
 	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local started = os.clock()
@@ -1609,7 +1681,6 @@ local function dedupDiagnostics(diags: { any }): ({ any }, number, number, numbe
 end
 
 -- In touched scope, diagnostics on other mapped files are baseline.
--- opts.launched(child) is called once luau-lsp runs; nothing but its output is needed after that.
 local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: any): any
 	local scope = opts.scope or (if #overlays > 0 then "touched" else "all")
 	local allowMissing = opts.allowMissingAnalyzer == true
@@ -2056,8 +2127,6 @@ local function findSyntaxErrors(sim: any): { any }
 end
 
 local unfinishedAnalysis = nil
--- Starts the analyzer and returns a function that waits for its report. luau-lsp only reads files, so it can
--- run beside the simulation, which keeps Lune's scheduler busy: rojo must be done before that.
 local function startLuauAnalyze(projectPath: string, overlays: { string }, opts: any): () -> any
 	local state: any = {}
 	opts.launched = function(child) state.child = child end
@@ -2286,7 +2355,6 @@ function commands.gate(parsed): number
 			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
 			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true, run = parsed.opts._run,
 		})
-		-- Step times are a verdict here, so nothing may run beside the simulation.
 		if strictPerf or parsed.opts["max-avg-step-ms"] then
 			analyzeResult = waitForAnalyze()
 			waitForAnalyze = nil
