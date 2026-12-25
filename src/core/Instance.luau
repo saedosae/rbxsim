@@ -91,13 +91,19 @@ function Instance.new(className, context)
 end
 
 function Instance:__tostring() return self.__props.Name end
-function Methods:IsA(class) return Types.isA(self.__className, class) end
+local ancestry = Types.ancestry
+function Methods:IsA(class)
+	local known = ancestry[self.__className]
+	local answer = known and known[class]
+	if answer == nil then return Types.isA(self.__className, class) end
+	return answer
+end
 function Methods:GetChildren() return table.clone(self.__children) end
 
 local function collect(self, out)
 	for _, child in self.__children do
 		table.insert(out, child)
-		collect(child, out)
+		if #child.__children > 0 then collect(child, out) end
 	end
 	return out
 end
@@ -124,10 +130,10 @@ local function find(self, key, recursive, test)
 end
 
 local function ancestor(self, key, test)
-	local node = self.Parent
+	local node = rawget(self, "__parent")
 	while node do
 		if test(node, key) then return node end
-		node = node.Parent
+		node = rawget(node, "__parent")
 	end
 	return nil
 end
@@ -139,7 +145,7 @@ local function nameArg(name)
 	if type(name) == "number" then return tostring(name) end
 	error(if name == nil then "Argument 1 missing or nil" else "invalid argument #1 (string expected, got " .. D.scriptTypeof(name) .. ")", 3)
 end
-local function exact(node, key) return node.ClassName == key end
+local function exact(node, key) return node.__className == key end
 function Methods:FindFirstChild(name, recursive) return find(self, nameArg(name), recursive, named) end
 function Methods:FindFirstChildOfClass(class) return find(self, class, false, exact) end
 function Methods:FindFirstChildWhichIsA(class, recursive) return find(self, class, recursive, Methods.IsA) end
@@ -148,19 +154,25 @@ function Methods:FindFirstAncestorOfClass(class) return ancestor(self, class, ex
 function Methods:FindFirstAncestorWhichIsA(class) return ancestor(self, class, Methods.IsA) end
 function Methods:GetActor() return self:FindFirstAncestorOfClass("Actor") end
 function Methods:IsDescendantOf(other)
-	local node = self.Parent
+	local node = rawget(self, "__parent")
 	while node do
 		if node == other then return true end
-		node = node.Parent
+		node = rawget(node, "__parent")
 	end
 	return false
 end
 function Methods:IsAncestorOf(other) return other:IsDescendantOf(self) end
 function Methods:GetFullName()
-	local names, node = {self.Name}, self.Parent
-	while node and node.ClassName ~= "DataModel" do
-		table.insert(names, 1, node.Name)
-		node = node.Parent
+	local depth, node = 1, rawget(self, "__parent")
+	while node and node.__className ~= "DataModel" do
+		depth += 1
+		node = rawget(node, "__parent")
+	end
+	local names = table.create(depth)
+	node = self
+	for i = depth, 1, -1 do
+		names[i] = node.__props.Name
+		node = rawget(node, "__parent")
 	end
 	return table.concat(names, ".")
 end
@@ -724,11 +736,20 @@ end
 
 Instance.recordGap = recordGap
 
+local direct = {}
+local derived = {ContentText=true, WorldPivot=true, Mass=true, CenterOfMass=true, AssemblyMass=true, AssemblyRootPart=true,
+	AssemblyCenterOfMass=true, WorldCFrame=true, WorldPosition=true}
 function Instance:__index(key)
+	if key == "Parent" then return rawget(self, "__parent") end
+	local known = direct[key]
+	if known == true then
+		local value = self.__props[key]
+		if value ~= nil then return value end
+	elseif known then return known
+	elseif key == "ClassName" then return self.__className end
 	if type(key) == "string" and string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then return nil end
 	local method = methodFor(self.__className, key)
 	if method then return method end
-	if key == "Parent" or key == "ClassName" then return Methods._rawGet(self, key) end
 	local getter = layoutGetters[key]
 	local layout = self.__ctx.layoutProvider
 	if getter and layout and layout[getter] then
@@ -763,7 +784,10 @@ function Instance:__index(key)
 		return if key == "WorldCFrame" then cf else cf.Position
 	end
 	local value = readProp(props, key)
-	if value ~= nil then return value end
+	if value ~= nil then
+		if type(key) == "string" and Methods[key] == nil and not getter and not derived[key] then direct[key] = true end
+		return value
+	end
 	if self.__signals[key] or hasEvent(self.ClassName, key) then return signal(self, self.__signals, key) end
 	if Types.hasProperty(self.ClassName, key) then
 		if Types.isNewerProperty(self.__className, key) then
@@ -797,18 +821,22 @@ function Instance:__index(key)
 	error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.ClassName, self:GetFullName()), 2)
 end
 
-local palette = {}
+local palette, reds, greens, blues = {}, {}, {}, {}
 local brickCache = {}
 local function nearestBrick(color)
 	local key = math.floor(color.R * 255 + 0.5) * 65536 + math.floor(color.G * 255 + 0.5) * 256 + math.floor(color.B * 255 + 0.5)
 	if brickCache[key] then return brickCache[key] end
 	if #palette == 0 then
-		for i = 1, 128 do table.insert(palette, r.BrickColor.palette(i)) end
+		for i = 1, 128 do
+			local brick = r.BrickColor.palette(i)
+			local c = brick.Color
+			palette[i], reds[i], greens[i], blues[i] = brick, c.R, c.G, c.B
+		end
 	end
+	local red, green, blue = color.R, color.G, color.B
 	local best, distance = nil, math.huge
-	for _, brick in palette do
-		local c = brick.Color
-		local d = (color.R-c.R)^2 + (color.G-c.G)^2 + (color.B-c.B)^2
+	for i, brick in palette do
+		local d = (red-reds[i])^2 + (green-greens[i])^2 + (blue-blues[i])^2
 		if d < distance then best, distance = brick, d end
 	end
 	brickCache[key] = best
@@ -1674,6 +1702,9 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 		p.bulkMoveCalls = (p.bulkMoveCalls or 0) + 1
 		p.bulkMoveParts = (p.bulkMoveParts or 0) + count
 	end
+end
+for name, method in Methods do
+	if not methodClasses[name] then direct[name] = method end
 end
 
 return Instance

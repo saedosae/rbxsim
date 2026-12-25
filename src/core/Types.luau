@@ -40,6 +40,7 @@ local function inherits(className, targetClass)
 end
 
 local ancestry = {}
+Types.ancestry = ancestry
 function Types.isA(className: string, targetClass: string): boolean
 	if not className or type(targetClass) ~= "string" then return inherits(className, targetClass) end
 	local known = ancestry[className]
