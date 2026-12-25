@@ -886,6 +886,13 @@ function Instance.setCharacter(player, character, respawned)
 	mutate(player, "prop", "Character", character, old)
 end
 
+local items = {}
+local function convert(value)
+	local result = D.fromRoblox(value)
+	if rawequal(result, value) and typeof(value) == "EnumItem" then items[value] = true end
+	return result
+end
+
 local partMoved = {"AssemblyCenterOfMass", "Orientation", "Rotation"}
 local attachmentMoved = {"Orientation", "Rotation"}
 local function announceMove(self)
@@ -906,13 +913,17 @@ local function place(props, cf)
 	return true
 end
 function Methods:_rawSet(key, value, silent)
-	if type(value) == "userdata" then value = D.fromRoblox(value) end
+	local item = nil
+	if type(value) == "userdata" then
+		item = items[value]
+		if not item then value = D.fromRoblox(value) end
+	end
 	if key == "Parent" then return setParent(self, value, silent) end
 	local props = self.__props
 	local kind = setKind(self.__className)
 	if not kind[key] then
 		local old = props[key]
-		if old == value then return end
+		if item and rawequal(old, value) or old == value then return end
 		props[key] = value
 		if kind == guiKind then invalidate(self, key) end
 		if silent then return end
@@ -1000,7 +1011,7 @@ function Instance:__newindex(key, value)
 	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
 	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
 	if key ~= "Parent" then
-		if type(value) == "userdata" then value = D.fromRoblox(value) end
+		if type(value) == "userdata" and not items[value] then value = convert(value) end
 		local ok, result = Types.coerce(self.__className, key, value)
 		if ok then
 			value = result

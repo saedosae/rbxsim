@@ -206,8 +206,10 @@ local function describe(value)
 	return if value == nil then "nil" else kind
 end
 local function exactly(kind, optional)
+	local class = D[kind]
 	return function(value)
-		if D.typeof(value) == kind or (optional and value == nil) then return true, value end
+		if typeof(value) == kind or class and getmetatable(value) == class or D.typeof(value) == kind
+			or (optional and value == nil) then return true, value end
 		return false, kind
 	end
 end
