@@ -34,7 +34,8 @@ local function startReaper(program: string, tag: string): any
 end
 
 -- Runs a CLI child process, killing it after `seconds` (0 = never). Launch failures raise.
-local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, onChunk: ((string, boolean) -> ())?): any
+-- Unless `finished` says the child reached its verdict, the reaper ends what it had started and removes its files.
+local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, finished: (number) -> boolean, onChunk: ((string, boolean) -> ())?): any
 	local tag = string.format("rbxsim-run-%d-%d-%d", os.time(), math.random(1, 1e9), math.floor(os.clock() * 1e6) % 1e9)
 	args = table.clone(args)
 	table.insert(args, "--_run")
@@ -65,7 +66,15 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
 	pcall(task.cancel, reaperTimer)
-	if reaper and not timedOut then pcall(function() reaper:kill() end) end
+	if not timedOut and finished(status.code) then
+		if reaper then pcall(function() reaper:kill() end) end
+	else
+		if not reaper then
+			local ok, started = pcall(startReaper, program, tag)
+			reaper = if ok then started else nil
+		end
+		if reaper then pcall(function() reaper.stdin:close() end) end
+	end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
@@ -80,14 +89,18 @@ local function timeoutSeconds(): number
 	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else default
 end
 
+local function hasVerdict(code: number): boolean
+	return code >= DONE and code < DONE + 8
+end
+
 local function launchChild(args: { string }, seconds: number, onChunk: ((string, boolean) -> ())?): (boolean, any)
-	local ok, res = pcall(runLimited, process.env.RBXSIM_LUNE or "lune", args, {}, seconds, onChunk)
+	local ok, res = pcall(runLimited, process.env.RBXSIM_LUNE or "lune", args, {}, seconds, hasVerdict, onChunk)
 	if ok then return ok, res end
-	return pcall(runLimited, (process.env.USERPROFILE or "") .. "/.local/bin/lune.exe", args, {}, seconds, onChunk)
+	return pcall(runLimited, (process.env.USERPROFILE or "") .. "/.local/bin/lune.exe", args, {}, seconds, hasVerdict, onChunk)
 end
 
 local function verdictOf(res: any, seconds: number): (number?, string?)
-	if not res.timedOut and res.code >= DONE and res.code < DONE + 8 then return res.code - DONE, nil end
+	if not res.timedOut and hasVerdict(res.code) then return res.code - DONE, nil end
 	return nil, if res.timedOut
 		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
 		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
@@ -1003,11 +1016,18 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 end
 
 local pendingCaptures, runningCaptures = {}, 0
+local function waitForCapture(outPng: string)
+	for _, entry in pendingCaptures do
+		while entry.path == outPng and not entry.done do task.wait(0.01) end
+	end
+end
+
 local function captureLater(sim: any, outPng: string, opts: any)
 	opts = table.clone(opts or {})
+	findPython()
+	waitForCapture(outPng)
 	ensureParent(outPng)
 	opts.snapshot = writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
-	findPython()
 	while runningCaptures >= 4 do task.wait(0.01) end
 	runningCaptures += 1
 	local entry = { path = outPng, done = false, result = nil }
@@ -1133,7 +1153,10 @@ local function scenarioContext(SimWorld: any, projectPath: string, parsed, sim: 
 		boot = function(extra: any?)
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed, extra))
 		end,
-		capture = captureOne,
+		capture = function(world, outPng, opts)
+			waitForCapture(outPng)
+			return captureOne(world, outPng, opts)
+		end,
 		captureLater = captureLater,
 		render = render,
 	}
@@ -1208,9 +1231,11 @@ local function testMany(parsed): number
 		local ok = result ~= nil and result.code == 0
 		if ok then passed += 1 end
 		if json then
+			local readable = result.code ~= nil and pcall(serde.decode, "json", result.stdout)
+			if result.code and not readable then result.message = "the report is not valid JSON: the scenario wrote to stdout itself" end
 			table.insert(rows, string.format('{"scenario":%s,"ok":%s,"exitCode":%d,"seconds":%.2f,"error":%s,"report":%s}',
 				serde.encode("json", scenario), tostring(ok), result.code or 1, result.seconds,
-				if result.message then serde.encode("json", result.message) else "null", if result.code then result.stdout else "null"))
+				if result.message then serde.encode("json", result.message) else "null", if readable then result.stdout else "null"))
 		else
 			table.insert(rows, string.format("%s %7.1fs  %s", if ok then "PASS" else "FAIL", result.seconds, scenario))
 		end
@@ -2279,12 +2304,13 @@ function commands.gate(parsed): number
 		table.insert(workerArgs, "--_isolated-worker")
 		table.insert(workerArgs, "--_diag-dir")
 		table.insert(workerArgs, runDir)
-		local okExec, res = pcall(runLimited, luneExecutable(), workerArgs, { RBXSIM_ROOT = rbxsimRoot }, timeoutSeconds())
+		local doneMarker = runDir .. "/done.marker"
+		local okExec, res = pcall(runLimited, luneExecutable(), workerArgs, { RBXSIM_ROOT = rbxsimRoot }, timeoutSeconds(),
+			function() return fs.isFile(doneMarker) end)
 		if not okExec then
 			pcall(removeRecursive, runDir)
 			error("failed to launch isolated worker: " .. tostring(res), 0)
 		end
-		local doneMarker = runDir .. "/done.marker"
 		local crashed = not fs.isFile(doneMarker)
 		local crashReport: any = nil
 		if crashed then

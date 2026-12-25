@@ -1662,7 +1662,7 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 		local part, cf = partList[i], cframeList[i]
 		if part and cf then
 			-- Quiet for listeners only: clients still get the move.
-			if quiet and setKind(part.__className) == "Spatial" then moveQuietly(part, cf) continue end
+			if quiet and part.__props and setKind(part.__className) == "Spatial" then moveQuietly(part, cf) continue end
 			local old = part.__props.CFrame
 			Methods._rawSet(part, "CFrame", cf, quiet)
 			local now = part.__props.CFrame

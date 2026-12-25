@@ -11,10 +11,11 @@ Project and overlay paths resolve from your working directory, including `.` and
 
 ## Waiting for a run
 
-- Every run ends with one line, `RESULT: PASS|FAIL` or `GATE: PASS|FAIL`, and an exit code. Run it in the foreground, or start it as a background job and let the notice that it ended bring you back. Do not `sleep` and look again: the run is often over long before the sleep is.
+- The exit code is the verdict. `gate` prints `GATE: PASS|FAIL` and `test` prints `RESULT: PASS|FAIL` near the end; a crash or a timeout prints one `rbxsim: ...` line instead, so do not wait for a certain line. Run it in the foreground, or start it as a background job and let the notice that it ended bring you back. Do not `sleep` and look again: the run is often over long before the sleep is.
 - Send the full output to a file the first time (`rbxsim gate . > gate.log 2>&1; echo "exit $?"`), then read or search that file. To see other lines of the same run, search the file again; rerun only after something changed. The file says nothing about code edited after it was written.
 - Time grows with simulated seconds x `--fps` x (players + 1), plus every picture. Ask for the seconds, players and pictures the check needs.
 - Need both a gate and a scenario? `rbxsim gate <project> --scenario x.luau` does both in one boot. The gate has two players and `test` has one, so give `test` `--players 2` when the scenario must run in both.
+- `gate --analyze` runs the analyzer beside the simulation, which can add a little to `avgStepMs`. Judge step times with `--strict-perf` or `--max-avg-step-ms`: the analyzer then runs first, alone.
 - Several scenarios: `rbxsim test <project> a.luau b.luau c.luau --jobs 2`. Scenarios that run together must not write the same files.
 
 ## Daily Fast Loop

@@ -617,18 +617,26 @@ end)
 			table.insert(args, "100000")
 			t.eq(beside.warningCount, 3000)
 			t.ok(serde.encode("json", beside) == serde.encode("json", runJson(args, 0, root).analyze), "same report as a serial run")
-			local temp = process.env.TEMP or process.env.TMP or "."
-			local function leftovers()
-				local found = {}
-				for _, name in fs.readDir(temp) do
-					if string.find(name, "^rbxsim_stage_rbxsim%-run") or string.find(name, "^rbxsim_sourcemap_rbxsim%-run") then found[name] = true end
+			writeFiles(root, { ["crash.luau"] = "require('@lune/process').exit(3)", ["temp/keep.txt"] = "" })
+			local function endsEarly(text, args)
+				local full = { "run", ROOT .. "/src/cli.luau", "--", "gate", ".", "--analyze", "--overlay", "staged", "--analyze-scope", "all", "--seconds", "0.1" }
+				table.move(args, 1, #args, #full + 1, full)
+				local res = process.exec(luneExecutable(), full,
+					{ cwd = root, env = { RBXSIM_ROOT = ROOT, TEMP = root .. "/temp", TMP = root .. "/temp" } })
+				t.eq(res.code, 1, res.stdout .. res.stderr)
+				t.contains(res.stdout .. res.stderr, text)
+				t.ok(not string.find(res.stdout, "GATE:", 1, true), "the gate stopped before its verdict")
+				local left
+				for _ = 1, 40 do
+					left = fs.readDir(root .. "/temp")
+					if #left == 1 then break end
+					task.wait(0.5)
 				end
-				return found
+				t.eq(left, { "keep.txt" })
 			end
-			local before = leftovers()
-			local failed = run({ "gate", ".", "--analyze", "--overlay", "staged", "--seconds", "0.1", "--write-baseline", "src" }, 1, root)
-			t.ok(not string.find(failed.stdout, "GATE:", 1, true), "the gate stopped before its verdict")
-			for name in leftovers() do t.ok(before[name], "left behind: " .. name) end
+			endsEarly("rbxsim:", { "--write-baseline", "src" })
+			endsEarly("run crashed (exit 3)", { "--scenario", "crash.luau" })
+			endsEarly("CRASH during isolated run", { "--scenario", "crash.luau", "--isolate" })
 		end)
 	end)
 
@@ -1738,6 +1746,10 @@ end)
 			local data = runJson({ "test", ".", "bad.luau", "b.luau", "--jobs", "2", "--json" }, 1, root)
 			t.eq({ data.ok, data.passed, data.scenarios[1].ok, data.scenarios[2].ok }, { false, 1, false, true })
 			t.contains(data.scenarios[1].report.scenarioError, "scenario boom")
+			writeFiles(root, { ["noisy.luau"] = "require('@lune/stdio').write('noise')" })
+			local mixed = runJson({ "test", ".", "noisy.luau", "b.luau", "--jobs", "2", "--json" }, 0, root)
+			t.contains(mixed.scenarios[1].error, "not valid JSON")
+			t.eq(mixed.scenarios[2].report.ok, true)
 			t.contains(run({ "test", ".", "a.luau", "b.luau" }, 2, root).stdout, "--jobs N")
 			run({ "gate", ".", "--jobs", "2" }, 2, root)
 		end)
@@ -1752,7 +1764,12 @@ for i = 1, 6 do
 	assert(ctx.capture(ctx.sim, "now" .. i .. ".png", { view = "client:1" }).ok)
 	ctx.captureLater(ctx.sim, "later" .. i .. ".png", { view = "client:1" })
 	ctx.sim:advance(0.2, 30)
-end]],
+end
+ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 1920, height = 1080 })
+ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 64, height = 36 })
+ctx.captureLater(ctx.sim, "both.png", { view = "client:1", width = 1920, height = 1080 })
+assert(ctx.capture(ctx.sim, "both.png", { view = "client:1", width = 64, height = 36 }).ok)
+ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36 })]],
 			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
 			["blocked.png/keep.txt"] = "a folder",
 		}, function(root)
@@ -1763,6 +1780,9 @@ end]],
 				t.ok(later == fs.readFile(root .. "/now" .. i .. ".png"), "picture " .. i)
 				t.ok(not seen[later], "the frame moved")
 				seen[later] = true
+			end
+			for _, name in { "twice", "both" } do
+				t.ok(fs.readFile(root .. "/" .. name .. ".png") == fs.readFile(root .. "/small.png"), name .. ": the last picture stays")
 			end
 			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
 			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
@@ -1809,6 +1829,13 @@ end]],
 			t.contains(runJson({ "diff", ".", "--against-flag", "exploit-remotes", "--json" }, 1, root).error, "no effect on a diff")
 			t.contains(runJson({ "gate", ".", "--resolutions", "0x0", "--json" }, 1, root).error, "invalid resolution")
 			t.eq(runJson({ "eval", ".", "--code", "1+1", "--seconds", "0", "--json" }, 0, root).result, "2")
+		end)
+	end)
+
+	t.slow("a script file of zero bytes fails the run", function()
+		withProject({ ["src/server/Broken.server.luau"] = string.rep("\0", 64) }, function(root)
+			t.contains(run({ "boot", ".", "--players", "0", "--seconds", "0.1" }, 1, root).stdout, "RESULT: FAIL")
+			t.contains(run({ "gate", ".", "--no-smoke", "--seconds", "0.1" }, 1, root).stdout, "GATE: FAIL")
 		end)
 	end)
 

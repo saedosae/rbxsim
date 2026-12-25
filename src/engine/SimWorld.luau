@@ -313,7 +313,7 @@ local function environment(world,vm,obj)
 	end
 	env.loadstring=function(code,name)
 		if world.loadChains then breadcrumb(world,vm,"compile",obj,name or "loadstring",#code) end
-		local chunk=if obj and type(code)=="string" then Bytecode.get(code) or code else code
+		local chunk=if obj and type(code)=="string" and string.byte(code)~=0 then Bytecode.get(code) or code else code
 		local ok,fn=pcall(luau.load,chunk,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
 		if ok then
 			if obj then vm.sources[debug.info(fn,"s")]=obj end
