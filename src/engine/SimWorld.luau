@@ -5,6 +5,7 @@ local Scheduler=require("../core/Scheduler")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local Types=require("../core/Types")
+local Bytecode=require("../core/Bytecode")
 local Physics=require("./Physics")
 local TweenEngine=require("./TweenEngine")
 local GuiLayout=require("./GuiLayout")
@@ -312,7 +313,8 @@ local function environment(world,vm,obj)
 	end
 	env.loadstring=function(code,name)
 		if world.loadChains then breadcrumb(world,vm,"compile",obj,name or "loadstring",#code) end
-		local ok,fn=pcall(luau.load,code,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
+		local chunk=if obj and type(code)=="string" then Bytecode.get(code) or code else code
+		local ok,fn=pcall(luau.load,chunk,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
 		if ok then
 			if obj then vm.sources[debug.info(fn,"s")]=obj end
 			if world.loadChains then

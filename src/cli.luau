@@ -120,6 +120,7 @@ supervise()
 local Datatypes = require("./core/Datatypes")
 local serde = require("@lune/serde")
 local Json = require("./core/Json")
+local Bytecode = require("./core/Bytecode")
 local Fingerprint = require("./engine/Fingerprint")
 local ProjectLoader = require("./engine/ProjectLoader")
 
@@ -2028,8 +2029,8 @@ local function findSyntaxErrors(sim: any): { any }
 		end
 		local source = if seen then nil else field(inst, "Source")
 		if type(source) == "string" and source ~= "" then
-			local ok, err = pcall(luau.compile, source)
-			if not ok then
+			local compiled, err = Bytecode.get(source)
+			if not compiled then
 				local line, message = string.match(tostring(err), "(%d+): ([^\n]+)")
 				local rel = if path:sub(1, #sim.project.root + 1) == sim.project.root .. "/" then path:sub(#sim.project.root + 2) else path
 				table.insert(out, { path = rel, line = tonumber(line), message = message or tostring(err) })
