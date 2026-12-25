@@ -263,14 +263,14 @@ local function die(humanoid)
 end
 
 local function changed(self, key, value, old)
-	if self:IsA("ValueBase") then
+	if Types.isA(self.__className, "ValueBase") then
 		if key == "Value" then fire(self.__signals, "Changed", value) end
 	else
 		fire(self.__signals, "Changed", key)
 	end
 	fire(self.__propSignals, key)
 	if key == "Name" and self.Parent then fire(self.Parent.__signals, "__ChildRenamed", self) end
-	if key == "Health" and self:IsA("Humanoid") then
+	if key == "Health" and Types.isA(self.__className, "Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
 		if old > 0 and value <= 0 then
 			local dying = self.__ctx.dying
@@ -725,7 +725,7 @@ end
 Instance.recordGap = recordGap
 
 function Instance:__index(key)
-	if type(key) == "string" and key:sub(1,2) == "__" then return nil end
+	if type(key) == "string" and string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then return nil end
 	local method = methodFor(self.__className, key)
 	if method then return method end
 	if key == "Parent" or key == "ClassName" then return Methods._rawGet(self, key) end
@@ -924,7 +924,8 @@ function Methods:_rawSet(key, value, silent)
 end
 
 function Instance:__newindex(key, value)
-	if key:sub(1,2) == "__" then rawset(self,key,value) return end
+	if type(key) ~= "string" then key:sub(1, 2) end
+	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
 	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
 	if key ~= "Parent" then
 		value = D.fromRoblox(value)

@@ -28,7 +28,7 @@ local function parent(name)
 	return parents[name]
 end
 
-function Types.isA(className: string, targetClass: string): boolean
+local function inherits(className, targetClass)
 	if targetClass == "FormFactorPart" and
 		(className == "MeshPart" or className == "VehicleSeat" or className == "TrussPart"
 		or className == "CornerWedgePart" or className == "WedgePart") then return true end
@@ -37,6 +37,22 @@ function Types.isA(className: string, targetClass: string): boolean
 		className = parent(className)
 	end
 	return false
+end
+
+local ancestry = {}
+function Types.isA(className: string, targetClass: string): boolean
+	if not className or type(targetClass) ~= "string" then return inherits(className, targetClass) end
+	local known = ancestry[className]
+	if not known then
+		known = {}
+		ancestry[className] = known
+	end
+	local answer = known[targetClass]
+	if answer == nil then
+		answer = inherits(className, targetClass)
+		known[targetClass] = answer
+	end
+	return answer
 end
 
 -- Reflection provides serialized defaults. Add runtime-only properties and public aliases.

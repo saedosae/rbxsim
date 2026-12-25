@@ -241,7 +241,14 @@ function CFrame.__mul(a,b)
 end
 CFrame.identity = wrapped(CFrame,native.identity)
 for _,key in {"Angles","fromOrientation","fromEulerAnglesXYZ","fromEulerAnglesYXZ","fromAxisAngle","fromMatrix"} do
-	CFrame[key] = function(...) return wrapped(CFrame,native[key](args(...))) end
+	local make = native[key]
+	CFrame[key] = function(...)
+		if select("#",...) == 3 then
+			local a,b,c = ...
+			if type(a) == "number" and type(b) == "number" and type(c) == "number" then return wrapped(CFrame,make(a,b,c)) end
+		end
+		return wrapped(CFrame,make(args(...)))
+	end
 end
 function CFrame.fromRotationBetweenVectors(from,to)
 	local a,b = D.fromRoblox(from).Unit,D.fromRoblox(to).Unit
@@ -272,6 +279,10 @@ function CFrame.lookAt(at,target,up)
 end
 function CFrame.lookAlong(at,dir,up) return CFrame.lookAt(at,D.fromRoblox(at)+D.fromRoblox(dir),up) end
 function CFrame.new(...)
+	if select("#",...) == 3 then
+		local x,y,z = ...
+		if type(x) == "number" and type(y) == "number" and type(z) == "number" then return wrapped(CFrame,native.new(x,y,z)) end
+	end
 	if select("#",...)==2 and D.typeof((...))=="Vector3" and D.typeof(select(2,...))=="Vector3" then
 		return CFrame.lookAt(...)
 	end
