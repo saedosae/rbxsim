@@ -608,7 +608,9 @@ def test_packed_parts_draw_what_the_plain_list_draws():
         p = part(rng.integers((-16, 0, -50), (17, 14, 3)) * 0.5, size, rng.random(3), 0.4 if i % 10 == 0 else 0.0)
         p.update(right=spin[0].tolist(), up=spin[1].tolist(), look=spin[2].tolist(), material=("Plastic", "Metal", "Neon", "Wood")[i % 4],
                  shape=PACKED_SHAPES[i % 5 if i % 3 == 0 else 0])
-        if i % 20 == 5:
+        if p["shape"] == "Ball" and i % 2:
+            p.update({axis: [0.2 * v for v in p[axis]] for axis in ("right", "up", "look")})
+        if i % 20 == 5 or i % 45 == 6:
             p.update(mesh={"kind": "Sphere", "scale": [3, 2, 3]}, visualSize=(size * (3, 2, 3)).tolist())
         if i % 20 == 7:
             p["decals"] = [{"face": "Front", "color": [1, 0, 0], "alpha": 1}]

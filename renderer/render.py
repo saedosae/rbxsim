@@ -786,6 +786,7 @@ class Renderer:
         for i, detail in details.items():
             if detail.get("visualSize"):
                 half[int(i)] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
+                ball[int(i)] = False
         camera = np.array([self.right, self.up, self.look]).T
         center = (rows[:, :3] - self.cpos) @ camera
         cx, cy, cz = center.T
@@ -797,7 +798,9 @@ class Renderer:
         index = np.flatnonzero(~outside)
         if not index.size:
             return
-        reach = (rows[index, 6:15].reshape(-1, 3, 3) @ camera) * half[index][:, :, None]
+        axes = rows[index, 6:15].reshape(-1, 3, 3)
+        axes[ball[index]] = np.eye(3)
+        reach = (axes @ camera) * half[index][:, :, None]
         corners = center[index][:, None, :] + BOX_CORNERS @ reach
         near = corners[:, :, 2].min(axis=1) - slack[index]
         depth = np.maximum(corners[:, :, 2], NEAR)
