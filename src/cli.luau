@@ -1038,7 +1038,7 @@ local function render(snapshotPath: string, opts: any): any
 	local picture = if opts.png and not opts.sheet and not opts.mp4 then askRenderer(args) else nil
 	if picture then return picture end
 	table.insert(args, 1, rbxsimRoot .. "/renderer/render.py")
-	local result = process.exec(findPython(), args)
+	local result = process.exec(findPython(), args, { env = { TMPDIR = runTemp() } })
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
 
