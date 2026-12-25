@@ -594,8 +594,10 @@ def test_packed_parts_draw_what_the_plain_list_draws():
         packed_file(path, snaps)
         for plain, packed in zip(snaps, load_snapshots(path), strict=True):
             in_order, quick = Renderer(plain), Renderer(packed)
-            assert np.array_equal(np.array(in_order.render()), np.array(quick.render())), "the picture differs"
+            with patch.object(quick, "add_part", side_effect=quick.add_part) as drawn:
+                assert np.array_equal(np.array(in_order.render()), np.array(quick.render())), "the picture differs"
             assert np.array_equal(in_order.zbuf, quick.zbuf), "depth differs"
+            assert drawn.call_count < 0.7 * len(parts), f"drew {drawn.call_count} of {len(parts)} parts"
 
 
 def test_gui_items_leave_nothing_for_the_next_item():

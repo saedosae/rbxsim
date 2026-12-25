@@ -45,6 +45,7 @@ TILE_WIDTH, TILE_HEIGHT = 256, 64
 PACKED = b"rbxsim packed snapshots\n"
 PART_COLUMNS = 22
 PACKED_SHAPES = ("Block", "Ball", "Cylinder", "Wedge", "CornerWedge")
+BOX_CORNERS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
 
 # --------------------------------------------------------------------------
 # Small math / colour helpers
@@ -633,10 +634,13 @@ class Renderer:
         self.rgba = rgba
         self.emissive = None
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
+        self.owner = np.zeros((self.height, self.width), dtype=np.int32)
+        self.part_index = 0
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
         self._flat_z = memoryview(self.zbuf).cast("B").cast("f")
         self._flat_rgba = memoryview(rgba).cast("B").cast("I")
+        self._flat_owner = memoryview(self.owner).cast("B").cast("i")
 
     def _draw_translucent(self):
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
@@ -737,24 +741,65 @@ class Renderer:
 
     def draw_parts(self):
         parts = self.snap.get("parts")
-        packed = isinstance(parts, dict) and "rows" in parts
-        for part in self._packed_parts(parts) if packed else _as_list(parts):
+        if isinstance(parts, dict) and "rows" in parts:
+            self._draw_packed_parts(parts)
+            return
+        for self.part_index, part in enumerate(_as_list(parts)):
             self.add_part(part)
 
-    def _packed_parts(self, parts):
+    def _draw_packed_parts(self, parts):
         rows, details = parts["rows"], parts["details"]
-        rel = rows[:, :3] - self.cpos
-        cx, cy, cz = [rel[:, 0] * v[0] + rel[:, 1] * v[1] + rel[:, 2] * v[2] for v in (self.right, self.up, self.look)]
-        rad = 0.5 * np.sqrt((rows[:, 3:6] ** 2).sum(axis=1))
-        rad += 1e-6 * (1 + rad + np.abs(rel).sum(axis=1))
-        hidden = ((cz + rad < NEAR)
-                  | (np.abs(cx) > cz * self.tanHalfH + rad * self.secH)
-                  | (np.abs(cy) > cz * self.tanHalfV + rad * self.secV))
-        hidden[[int(i) for i in details]] = False
-        for i, r in zip(np.flatnonzero(~hidden).tolist(), rows[~hidden].tolist()):
-            yield {"pos": r[0:3], "size": r[3:6], "right": r[6:9], "up": r[9:12], "look": r[12:15], "color": r[15:18],
-                   "transparency": r[18], "shape": PACKED_SHAPES[int(r[19])], "material": parts["materials"][int(r[20])],
-                   "id": str(int(r[21])) if r[21] >= 0 else "", **details.get(str(i), {})}
+        half = rows[:, 3:6] * 0.5
+        ball = rows[:, 19] == 1
+        half[ball] = half[ball].max(axis=1, keepdims=True)
+        for i, detail in details.items():
+            if detail.get("visualSize"):
+                half[int(i)] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
+        camera = np.array([self.right, self.up, self.look]).T
+        center = (rows[:, :3] - self.cpos) @ camera
+        cx, cy, cz = center.T
+        slack = 1e-6 * (1 + np.abs(center).sum(axis=1) + half.sum(axis=1))
+        rad = np.sqrt((half ** 2).sum(axis=1)) + slack
+        outside = ((cz + rad < NEAR)
+                   | (np.abs(cx) > cz * self.tanHalfH + rad * self.secH)
+                   | (np.abs(cy) > cz * self.tanHalfV + rad * self.secV))
+        index = np.flatnonzero(~outside)
+        if not index.size:
+            return
+        reach = (rows[index, 6:15].reshape(-1, 3, 3) @ camera) * half[index][:, :, None]
+        corners = center[index][:, None, :] + BOX_CORNERS @ reach
+        near = corners[:, :, 2].min(axis=1) - slack[index]
+        depth = np.maximum(corners[:, :, 2], NEAR)
+        x = (corners[:, :, 0] / (depth * self.tanHalfH) * 0.5 + 0.5) * self.width
+        y = (0.5 - corners[:, :, 1] / (depth * self.tanHalfV) * 0.5) * self.height
+        left, top = [np.clip(np.floor(v.min(axis=1)) - 2, 0, end) for v, end in ((x, self.width), (y, self.height))]
+        right, bottom = [np.clip(np.ceil(v.max(axis=1)) + 2, 0, end) for v, end in ((x, self.width), (y, self.height))]
+        testable = near > NEAR
+        nearest = np.where(testable, 1 / np.maximum(near, NEAR), np.inf)
+        bounds = np.stack([left, right, top, bottom], axis=1)
+        bounds[~testable] = 0, 1, 0, 1
+        order = np.argsort(near, kind="stable")
+        done = []
+        shape_owners = [[] for _ in self.highlights]
+        for i, x0, x1, y0, y1, w, r in zip(index[order].tolist(), *bounds[order].astype(np.int64).T.tolist(),
+                                           nearest[order].tolist(), rows[index[order]].tolist()):
+            part_id = str(int(r[21])) if r[21] >= 0 else ""
+            highlight = self.highlight_of.get(part_id)
+            if highlight is None and (x0 >= x1 or y0 >= y1 or self._covered(x0, x1, y0, y1, w)):
+                continue
+            self.part_index, self.opaque_edges, self.trans_faces = i, [], []
+            self.add_part({"pos": r[0:3], "size": r[3:6], "right": r[6:9], "up": r[9:12], "look": r[12:15],
+                           "color": r[15:18], "transparency": r[18], "shape": PACKED_SHAPES[int(r[19])],
+                           "material": parts["materials"][int(r[20])], "id": part_id, **details.get(str(i), {})})
+            done.append((i, self.opaque_edges, self.trans_faces))
+            if highlight is not None:
+                owners = shape_owners[highlight]
+                owners.extend([i] * (len(self.highlight_shapes[highlight]) - len(owners)))
+        done.sort(key=lambda entry: entry[0])
+        self.opaque_edges = [edge for entry in done for edge in entry[1]]
+        self.trans_faces = [face for entry in done for face in entry[2]]
+        for shapes, owners in zip(self.highlight_shapes, shape_owners):
+            shapes[:] = [shape for _, shape in sorted(zip(owners, shapes), key=lambda pair: pair[0])]
 
     def add_part(self, part):
         shape = part.get("shape", "Block")
@@ -824,6 +869,8 @@ class Renderer:
                 continue
             if silhouette is not None:
                 silhouette.append(verts)
+            if self._covered(int(min(xs)) - 1, int(max(xs)) + 3, int(min(ys)) - 1, int(max(ys)) + 3, max([v[2] for v in verts])):
+                continue
             center = None
             if decals or nearby is not None or material in SHINY_MATERIALS:
                 center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
@@ -957,8 +1004,10 @@ class Renderer:
             self._raster_tri_small(x0, y0, w0, x1, y1, w1, x2, y2, w2, 1.0 / area,
                                    minx, maxx, miny, maxy, col, emissive)
             return
-        for tile in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
-            self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, *tile, col, emissive)
+        nearest = max(w0, w1, w2)
+        for left, right, top, bottom in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+            if not self._covered(left, right + 1, top, bottom + 1, nearest):
+                self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, left, right, top, bottom, col, emissive)
 
     @staticmethod
     def _tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
@@ -981,7 +1030,7 @@ class Renderer:
         dx0, dy0, dx1, dy1, dx2, dy2 = x2 - x1, y2 - y1, x0 - x2, y0 - y2, x1 - x0, y1 - y0
         columns = [(dy0 * (x + 0.5 - x1), dy1 * (x + 0.5 - x2), dy2 * (x + 0.5 - x0))
                    for x in range(minx, maxx + 1)]
-        zbuf, rgba = self._flat_z, self._flat_rgba
+        zbuf, rgba, owner, part = self._flat_z, self._flat_rgba, self._flat_owner, self.part_index
         pixel = int.from_bytes((col[0], col[1], col[2], 255), sys.byteorder)
         drawn = []
         for row in range(miny, maxy + 1):
@@ -995,11 +1044,15 @@ class Renderer:
                     inside = True
                     invz = ((r0 - c0) * w0 + (r1 - c1) * w1 + (r2 - c2) * w2) * scale
                     before = zbuf[i]
-                    if invz > before:
+                    if invz > before * 0.9999998:
                         zbuf[i] = invz
-                        if zbuf[i] > before:
+                        now = zbuf[i]
+                        if now > before or now == before and owner[i] > part:
                             rgba[i] = pixel
+                            owner[i] = part
                             drawn.append(i)
+                        else:
+                            zbuf[i] = before
                 elif inside:
                     break
         if drawn and (emissive or self.emissive is not None):
@@ -1021,11 +1074,26 @@ class Renderer:
             return
         invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
-        vis = mask & (invz > subz)
+        vis = self._nearer(mask, invz, subz, self.owner[miny:maxy + 1, minx:maxx + 1])
         if vis.any():
             subz[vis] = invz[vis]
+            self.owner[miny:maxy + 1, minx:maxx + 1][vis] = self.part_index
             self.rgba[miny:maxy + 1, minx:maxx + 1][vis] = (col[0], col[1], col[2], 255)
             self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive)
+
+    def _covered(self, x0, x1, y0, y1, nearest):
+        nearest = nearest * 1.001 + 1e-8
+        x0, x1, y0, y1 = max(0, x0), min(self.width, x1), max(0, y0), min(self.height, y1)
+        if self._flat_z[(y0 + y1 >> 1) * self.width + (x0 + x1 >> 1)] <= nearest:
+            return False
+        return np.minimum.reduce(self.zbuf[y0:y1, x0:x1], axis=None) > nearest
+
+    def _nearer(self, mask, invz, subz, owner):
+        vis = mask & (invz > subz)
+        tie = mask & (invz == subz)
+        if tie.any():
+            vis |= tie & (owner > self.part_index)
+        return vis
 
     def _edge_pixels_visible(self, va, vb, slope):
         seg = self._clip_line_2d(va[0], va[1], va[2], vb[0], vb[1], vb[2])
@@ -1172,7 +1240,8 @@ class Renderer:
         dz_norm = np.sqrt(np.maximum(0.0, 1.0 - r2 / max(r * r, 1e-6)))
         invz = (1.0 / np.maximum(NEAR, depth - radius * dz_norm)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
-        vis = inside & (invz > subz)
+        owner = self.owner[miny:maxy + 1, minx:maxx + 1]
+        vis = self._nearer(inside, invz, subz, owner) if is_opaque else inside & (invz > subz)
         if not vis.any():
             return
         sr = r * 0.5
@@ -1180,6 +1249,7 @@ class Renderer:
         rmask = vis & (r2 >= max(0.0, r - 1.0) ** 2) if outline is not None and r >= 2.2 else None
         if is_opaque:
             subz[vis] = invz[vis]
+            owner[vis] = self.part_index
             sub = self.rgba[miny:maxy + 1, minx:maxx + 1]
             sub[vis] = (col[0], col[1], col[2], 255)
             if smask.any():
