@@ -20,6 +20,7 @@
 ]]
 
 local D = require("../core/Datatypes")
+local Types = require("../core/Types")
 local Vector2 = D.Vector2
 
 local DEFAULT_VIEWPORT = Vector2.new(1280, 720)
@@ -33,14 +34,30 @@ GuiLayout.__index = GuiLayout
 -- Duck-typing helpers
 ---------------------------------------------------------------------------
 
+local function isInstance(inst: any): boolean
+	return type(inst) == "table" and rawget(inst, "__rbxType") == "Instance"
+end
+
+local function index(inst: any, key: string): any
+	return inst[key]
+end
+
 local function get(inst: any, key: string, default: any?): any
-	local ok, v = pcall(function()
-		return inst[key]
-	end)
+	if isInstance(inst) then
+		local v = inst.__props[key]
+		if v ~= nil then
+			return v
+		end
+	end
+	local ok, v = pcall(index, inst, key)
 	if ok and v ~= nil then
 		return v
 	end
 	return default
+end
+
+local function parentOf(inst: any): any
+	return if isInstance(inst) then rawget(inst, "__parent") else get(inst, "Parent")
 end
 
 local SUPER = {
@@ -69,6 +86,9 @@ local SUPER = {
 }
 
 local function isA(inst: any, className: string): boolean
+	if isInstance(inst) then
+		return Types.isA(inst.__className, className)
+	end
 	local ok, res = pcall(function()
 		return inst:IsA(className)
 	end)
@@ -88,6 +108,9 @@ local function isA(inst: any, className: string): boolean
 end
 
 local function children(inst: any): { any }
+	if isInstance(inst) then
+		return inst.__children
+	end
 	local ok, res = pcall(function()
 		return inst:GetChildren()
 	end)
@@ -97,12 +120,22 @@ local function children(inst: any): { any }
 	return {}
 end
 
+local enumNames = setmetatable({}, { __mode = "k" })
+
 local function enumName(v: any, default: string): string
 	if v == nil then
 		return default
 	end
+	local name = enumNames[v]
+	if name then
+		return name
+	end
 	if D.typeof(v) == "EnumItem" then
-		return v.Name
+		name = v.Name
+		if type(v) == "userdata" then
+			enumNames[v] = name
+		end
+		return name
 	end
 	if type(v) == "string" then
 		return v
@@ -218,7 +251,7 @@ function GuiLayout:invalidate(inst: any?, propKey: string?)
 			self:_dirtyScreen(node)
 			break
 		end
-		node = get(node, "Parent")
+		node = parentOf(node)
 	end
 end
 
@@ -932,7 +965,7 @@ end
 local function onScreen(inst: any, playerGui: any): boolean
 	local node = inst
 	while node do
-		local parent = get(node, "Parent")
+		local parent = parentOf(node)
 		if parent == playerGui then
 			return isA(node, "ScreenGui")
 		end
@@ -1328,12 +1361,12 @@ end
 local BACKDROP_SHARE = 0.85 -- elements this large are backdrops, not content
 
 local function isAncestor(a: any, b: any): boolean
-	local node = get(b, "Parent")
+	local node = parentOf(b)
 	while node ~= nil do
 		if node == a then
 			return true
 		end
-		node = get(node, "Parent")
+		node = parentOf(node)
 	end
 	return false
 end
