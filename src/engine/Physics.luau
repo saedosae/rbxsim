@@ -598,6 +598,8 @@ local function candidates(index,lo,hi,anchoredOnly)
 	end
 	if anchoredOnly then index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visit)
 	else index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visit) end
+	local only = next(seen)
+	if only and next(seen,only) == nil then return {only} end
 	-- Restore workspace traversal order before applying MaxParts.
 	return ranked(index,seen)
 end
