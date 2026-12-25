@@ -537,8 +537,8 @@ function shapeLocalFaces(shape, size) {
     return faces;
   }
   if (s === "cornerwedge" || s === "corner_wedge") {
-    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [-hx, hy, -hz], [-hx, -hy, hz]];
-    return [[v[0], v[1], v[2]], [v[0], v[3], v[1]], [v[0], v[2], v[3]], [v[1], v[3], v[2]]];
+    const v = [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz], [hx, hy, -hz]];
+    return [[v[0], v[1], v[2], v[3]], [v[0], v[4], v[1]], [v[1], v[4], v[2]], [v[2], v[4], v[3]], [v[3], v[4], v[0]]];
   }
   return null; // ball/sphere
 }
@@ -1120,9 +1120,11 @@ function render(canvas, snap, cam, w, h) {
       continue;
     }
 
+    const points = localFaces.flat();
+    const inside = localToWorld(pos, right, up, look, [0, 1, 2].map((axis) => points.reduce((sum, point) => sum + point[axis], 0) / points.length));
     for (const lf of localFaces) {
       const world = lf.map((lp) => localToWorld(pos, right, up, look, lp));
-      const n = faceNormal(world, pos);
+      const n = faceNormal(world, inside);
       if (!n) continue;
       const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
       if (n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;

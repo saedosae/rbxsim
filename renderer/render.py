@@ -371,14 +371,16 @@ def cornerwedge_faces(hx, hy, hz):
     v = [
         (-hx, -hy, -hz),
         (hx, -hy, -hz),
-        (-hx, hy, -hz),
+        (hx, -hy, hz),
         (-hx, -hy, hz),
+        (hx, hy, -hz),
     ]
     return [
-        [v[0], v[1], v[2]],  # back (z-)
-        [v[0], v[3], v[1]],  # bottom (y-)
-        [v[0], v[2], v[3]],  # left (x-)
-        [v[1], v[3], v[2]],  # slope
+        [v[0], v[1], v[2], v[3]],
+        [v[0], v[4], v[1]],
+        [v[1], v[4], v[2]],
+        [v[2], v[4], v[3]],
+        [v[3], v[4], v[0]],
     ]
 
 
@@ -415,7 +417,8 @@ def shape_local_faces(shape, size):
 def shape_mesh(shape, size):
     ids = {}
     faces = [[ids.setdefault(point, len(ids)) for point in face] for face in shape_local_faces(shape, size) or ()]
-    return list(ids), faces
+    points = list(ids)
+    return points, faces, tuple([sum(axis) / len(points) for axis in zip(*points)])
 
 
 MESH_SHAPES = {"Sphere": "MeshSphere", "Head": "MeshHead", "Cylinder": "MeshCylinder",
@@ -860,7 +863,7 @@ class Renderer:
 
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
-            points, local_faces = shape_mesh(shape, size)
+            points, local_faces, inside = shape_mesh(shape, size)
         if not local_faces:
             self.add_ball(pos, size, color, alpha, material, nearby, silhouette)
             return
@@ -868,13 +871,14 @@ class Renderer:
         decals = _as_list(part.get("decals"))
         smooth = shape in ("MeshSphere", "MeshHead")
         corners = [self.local_to_world(pos, right, up, look, point) for point in points]
+        inside = self.local_to_world(pos, right, up, look, inside)
         cam_corners = [self.camspace(point) for point in corners]
         in_front = all([c[2] >= NEAR for c in cam_corners])
         if in_front:
             screen = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in cam_corners]
         for number, lf in enumerate(local_faces):
             world = [corners[i] for i in lf]
-            n = self._face_normal(world, pos)
+            n = self._face_normal(world, inside)
             if n is None:
                 continue
             # backface cull (n is outward normal; front faces have n·v < 0)

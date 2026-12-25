@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import PACKED, PACKED_SHAPES, Renderer, load_snapshots, main, make_sheet  # noqa: E402
+from render import PACKED, PACKED_SHAPES, Renderer, load_snapshots, main, make_sheet, shape_local_faces  # noqa: E402
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -365,6 +365,28 @@ def test_specialmesh_sphere_and_cylinder_silhouettes():
         _, img = shot([dict(block, mesh={"kind": kind, "scale": [1, 1, 1]})], camera=TOP_CAMERA)
         assert not np.array_equal(img[mid], sky[mid]), f"{kind} mesh did not draw"
         assert np.array_equal(img[corner], sky[corner]), f"{kind} mesh drew a box corner"
+
+
+def test_no_solid_has_a_hole():
+    rng = np.random.default_rng(3)
+    camera = np.array(BASE_CAMERA["pos"])
+    for i in range(80):
+        shape, size = PACKED_SHAPES[i % 5], rng.uniform(1, 4, 3)
+        if shape == "Ball":
+            continue
+        spin = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        spin[2] = np.cross(spin[0], spin[1])
+        middle = camera + np.array(BASE_CAMERA["look"]) * 9 + rng.uniform(-1, 1, 3)
+        r, _ = render([dict(part(middle, size, WALL_C), shape=shape, right=spin[0], up=spin[1], look=-spin[2])])
+        corners = np.array([corner for face in shape_local_faces(shape, size) for corner in face])
+        inner = 0.2 * corners.mean(axis=0) + 0.8 * rng.dirichlet(np.ones(len(corners)), 30) @ corners
+        for point in middle + inner @ spin:
+            assert z(r, point) * ((point - camera) @ BASE_CAMERA["look"]) > 1, f"a {shape} is open"
+
+
+def test_a_corner_wedge_has_its_tip_over_one_corner_of_a_full_base():
+    corners = {corner for face in shape_local_faces("CornerWedge", (2, 4, 6)) for corner in face}
+    assert corners == {(-1, -2, -3), (1, -2, -3), (1, -2, 3), (-1, -2, 3), (1, 2, -3)}
 
 
 def test_batched_edges_match_one_by_one():
