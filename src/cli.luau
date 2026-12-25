@@ -65,7 +65,8 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
 	pcall(task.cancel, reaperTimer)
-	if reaper then pcall(function() reaper:kill() end) end
+	-- After a timeout it stays: it ends what the killed child had started once this process is gone.
+	if reaper and not timedOut then pcall(function() reaper:kill() end) end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
@@ -1608,6 +1609,7 @@ local function dedupDiagnostics(diags: { any }): ({ any }, number, number, numbe
 end
 
 -- In touched scope, diagnostics on other mapped files are baseline.
+-- opts.launched(child) is called once luau-lsp runs; nothing but its output is needed after that.
 local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: any): any
 	local scope = opts.scope or (if #overlays > 0 then "touched" else "all")
 	local allowMissing = opts.allowMissingAnalyzer == true
@@ -1650,14 +1652,15 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 
 	local tempStage = nil
 	local tmp = toAbsolute(tempDir())
-	local tmpMap = tmp .. string.format("/rbxsim_sourcemap_%d_%d.json", os.time(), math.random(1000, 9999))
+	local unique = opts.run or string.format("%d_%d", os.time(), math.random(1000, 9999))
+	local tmpMap = tmp .. "/rbxsim_sourcemap_" .. unique .. ".json"
 	local okExec, res = pcall(function()
 		local projectJson = fs.readFile(manifest)
 		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, root)
 		local workDir = root
 		local candidates
 		if #overlays > 0 then
-			tempStage = tmp .. string.format("/rbxsim_stage_%d_%d", os.time(), math.random(1000, 9999))
+			tempStage = tmp .. "/rbxsim_stage_" .. unique
 			fs.writeDir(tempStage)
 			-- Stage baseline project roots first, then overlay winners on top (authoritative
 			-- logicalPath from resolveOverlays handles src/ precedence and mapped $path roots).
@@ -1772,7 +1775,18 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		for _, t in targets do
 			table.insert(args, t)
 		end
-		local an = process.exec(lsp, args, { cwd = workDir })
+		local child = process.create(lsp, args, { cwd = workDir })
+		local an, open = { stdout = "", stderr = "" }, 2
+		for _, name in { "stdout", "stderr" } do
+			task.spawn(function()
+				local ok, text = pcall(function() return child[name]:readToEnd() end)
+				an[name] = if ok then text else ""
+				open -= 1
+			end)
+		end
+		if opts.launched then opts.launched(child) end
+		an.ok = child:status().ok
+		while open > 0 do task.wait(0.01) end
 		local combined = an.stdout .. "\n" .. an.stderr
 		local parsed = parseDiagnostics(combined)
 		local prefix = pathKey(workDir:gsub("/+$", "")) .. "/"
@@ -2041,6 +2055,31 @@ local function findSyntaxErrors(sim: any): { any }
 	return out
 end
 
+local unfinishedAnalysis = nil
+-- Starts the analyzer and returns a function that waits for its report. luau-lsp only reads files, so it can
+-- run beside the simulation, which keeps Lune's scheduler busy: rojo must be done before that.
+local function startLuauAnalyze(projectPath: string, overlays: { string }, opts: any): () -> any
+	local state: any = {}
+	opts.launched = function(child) state.child = child end
+	unfinishedAnalysis = state
+	task.spawn(function()
+		state.ok, state.result = pcall(runLuauAnalyze, projectPath, overlays, opts)
+		state.done = true
+	end)
+	while not (state.child or state.done) do task.wait(0.01) end
+	if state.done and not state.ok then
+		unfinishedAnalysis = nil
+		error(state.result, 0)
+	end
+	task.wait(0.05)
+	return function()
+		while not state.done do task.wait(0.01) end
+		unfinishedAnalysis = nil
+		if not state.ok then error(state.result, 0) end
+		return state.result
+	end
+end
+
 local function countStartedScripts(sim: any): number
 	local count = 0
 	for _ in sim.server.started do count += 1 end
@@ -2241,11 +2280,17 @@ function commands.gate(parsed): number
 
 	local runAnalyze = parsed.opts.analyze == true or parsed.opts["strict-analyze"] == true
 	local analyzeResult = { ran = false, ok = true, status = "no_targets", scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = Json.array(), errors = Json.array(), output = "" }
+	local waitForAnalyze = nil
 	if runAnalyze then
-		analyzeResult = runLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
+		waitForAnalyze = startLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
 			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
-			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true,
+			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true, run = parsed.opts._run,
 		})
+		-- Step times are a verdict here, so nothing may run beside the simulation.
+		if strictPerf or parsed.opts["max-avg-step-ms"] then
+			analyzeResult = waitForAnalyze()
+			waitForAnalyze = nil
+		end
 	end
 
 	local started = os.clock()
@@ -2509,6 +2554,7 @@ function commands.gate(parsed): number
 		})
 	end
 
+	if waitForAnalyze then analyzeResult = waitForAnalyze() end
 	local gaps = Json.array(sim:getSimGaps())
 	local failReasons = Json.array()
 	for _, capture in captures do
@@ -3290,7 +3336,13 @@ local function main(): number
 	if parsed.opts["_isolated-worker"] == true and diagDir and diagDir ~= "" then
 		pcall(fs.writeFile, diagDir .. "/done.marker", if success then "ok" else "error")
 	end
-	if not success then reportError(code) end
+	if not success then
+		if unfinishedAnalysis then
+			pcall(function() unfinishedAnalysis.child:kill() end)
+			while not unfinishedAnalysis.done do task.wait(0.01) end
+		end
+		reportError(code)
+	end
 	if bootedWorld and not parsed.opts.json and not (success and code <= 0) then
 		print(string.format("replay with the same clock: --epoch %d", runEpoch))
 	end

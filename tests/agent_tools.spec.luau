@@ -606,6 +606,32 @@ end)
 		end)
 	end)
 
+	t.slow("gate --analyze reports the same beside a busy simulation, and a failed gate leaves nothing behind", function()
+		local warnings = table.create(3000, "do local TypeError = 1 end")
+		withProject({ ["src/shared/Warning.luau"] = table.concat(warnings, "\n") .. "\nreturn true" }, function(root)
+			writeFiles(root .. "/staged", { ["src/shared/Extra.luau"] = "return 1" })
+			writeFiles(root, { ["busy.luau"] = "local t = os.clock() while os.clock() - t < 6 do end" })
+			local args = { "gate", ".", "--analyze", "--analyze-max", "5000", "--scenario", "busy.luau", "--seconds", "0.1", "--json" }
+			local beside = runJson(args, 0, root).analyze
+			table.insert(args, "--max-avg-step-ms")
+			table.insert(args, "100000")
+			t.eq(beside.warningCount, 3000)
+			t.ok(serde.encode("json", beside) == serde.encode("json", runJson(args, 0, root).analyze), "same report as a serial run")
+			local temp = process.env.TEMP or process.env.TMP or "."
+			local function leftovers()
+				local found = {}
+				for _, name in fs.readDir(temp) do
+					if string.find(name, "^rbxsim_stage_rbxsim%-run") or string.find(name, "^rbxsim_sourcemap_rbxsim%-run") then found[name] = true end
+				end
+				return found
+			end
+			local before = leftovers()
+			local failed = run({ "gate", ".", "--analyze", "--overlay", "staged", "--seconds", "0.1", "--write-baseline", "src" }, 1, root)
+			t.ok(not string.find(failed.stdout, "GATE:", 1, true), "the gate stopped before its verdict")
+			for name in leftovers() do t.ok(before[name], "left behind: " .. name) end
+		end)
+	end)
+
 	t.slow("--act DSL drives clicks, eval, and assertions in inspect and gate", function()
 		withProject(SHOP, function(root)
 			run({
