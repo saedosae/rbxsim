@@ -65,14 +65,25 @@ local function notifyTag(ctx,obj,tag,added)
 	local sig=ctx.tagEvents[if added then "Added" else "Removed"][tag]
 	if sig then sig:Fire(obj) end
 end
+local function within(node,root)
+	while node do
+		if node==root then return true end
+		node=rawget(node,"__parent")
+	end
+	return false
+end
+local function treeSize(obj)
+	local n=1
+	for _,child in obj.__children do n+=treeSize(child) end
+	return n
+end
 local function tagMutation(ctx,kind,obj,key,value)
 	if kind=="tag" and obj:IsDescendantOf(ctx.game) then notifyTag(ctx,obj,key,value)
 	elseif kind=="parent" then
-		local before=value and (value==ctx.game or value:IsDescendantOf(ctx.game)) or false
-		local after=key and (key==ctx.game or key:IsDescendantOf(ctx.game)) or false
+		local before,after=within(value,ctx.game),within(key,ctx.game)
 		if before~=after then
 			local stats=ctx.vm.services and ctx.vm.services.Stats
-			if stats then stats:_rawSet("InstanceCount",stats.InstanceCount+(if after then 1 else -1)*(#obj:_rawDescendants()+1),true) end
+			if stats then stats.__props.InstanceCount+=(if after then 1 else -1)*treeSize(obj) end
 		end
 	end
 end
@@ -159,7 +170,7 @@ local function newVM(world,role,id)
 	end
 	ctx.onMutate=function(kind,obj,key,value,old)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
-		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
+		if kind~="prop" and ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
 		if kind=="create" and effectClass[obj.__className] then
 			ctx.hasEffects=true
 			ctx.effects[obj]=true
@@ -990,7 +1001,9 @@ local function promptInReach(vm,prompt,here)
 	-- Runs for every prompt in the game, every frame: read raw and leave the ancestor walk for last.
 	local props=prompt.__props
 	local at=props.Enabled and promptPosition(prompt)
-	if at and (at-here).Magnitude<=props.MaxActivationDistance and prompt:IsDescendantOf(vm.workspace) then return at end
+	if not at then return nil end
+	local gap=vector.create(at.X-here.X,at.Y-here.Y,at.Z-here.Z)
+	if math.sqrt(gap.x*gap.x+gap.y*gap.y+gap.z*gap.z)<=props.MaxActivationDistance and within(prompt,vm.workspace) then return at end
 	return nil
 end
 local function promptInSight(client,prompt,at,here)

@@ -32,8 +32,8 @@ local function visible(client,obj)
 end
 
 -- Clients never receive server code; a Script with RunContext.Client is client code.
-local function hiddenSource(key,obj)
-	return key=="Source" and obj.ClassName=="Script" and obj.RunContext~=D.Enum.RunContext.Client
+local function serverCode(obj)
+	return obj.ClassName=="Script" and obj.RunContext~=D.Enum.RunContext.Client
 end
 
 -- Marks the write as the server's, so it does not count as a local change. Listeners run inside it.
@@ -119,11 +119,13 @@ local function build(client,item)
 		pair(client,src,dest)
 	end
 	dest.__logicalFile,dest.__sourceFile=src.__logicalFile,src.__sourceFile
+	local props=dest.__props
 	for k,v in item.props do
-		if type(v)~="function" and not hiddenSource(k,src) then
+		local valueType=type(v)
+		if valueType~="function" and not (k=="Source" and serverCode(src)) then
 			-- Plain and frozen values cross unchanged; only references and tables need work.
-			if type(v)~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then dest.__props[k]=v
-			else dest.__props[k]=property(client,dest,k,v) end
+			if valueType~="table" or (table.isfrozen(v) and rawget(v,"__rbxType")==nil) then props[k]=v
+			else props[k]=property(client,dest,k,v) end
 		end
 	end
 	if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
@@ -176,7 +178,7 @@ local function unlist(client,obj,inside)
 end
 
 function Replication:mutate(kind,obj,key,value)
-	if type(value)=="function" or hiddenSource(key,obj) then return end
+	if type(value)=="function" or key=="Source" and serverCode(obj) then return end
 	for _,client in self.world.clients do
 		local sent=client.sent[obj]
 		local change
