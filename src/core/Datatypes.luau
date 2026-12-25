@@ -7,6 +7,7 @@ local D = {}
 -- same table key. Interning on Luau's native vector gives both; weak values keep it bounded.
 local vectors = setmetatable({}, {__mode="v"})
 local nativeVector = vector.create
+local fresh
 -- Lune's locked userdata metamethods reject a scalar left operand. Keep
 -- vector arithmetic in Luau and cross into native math only at the boundary.
 local function vectorClass(dim)
@@ -14,14 +15,15 @@ local function vectorClass(dim)
 	local class = {__type = "Vector"..dim}
 	local new
 	if three then
+		function fresh(key: vector)
+			-- "+ 0" folds -0 into 0: both hash alike, so results must not depend on which came first.
+			local made = table.freeze(setmetatable({X=key.x+0, Y=key.y+0, Z=key.z+0}, class))
+			if key == key then vectors[key] = made end -- NaN cannot be a key
+			return made
+		end
 		function new(x, y, z)
 			local key: vector = nativeVector(x or 0, y or 0, z or 0)
-			local hit = vectors[key]
-			if hit then return hit end
-			-- "+ 0" folds -0 into 0: both hash alike, so results must not depend on which came first.
-			hit = table.freeze(setmetatable({X=key.x+0, Y=key.y+0, Z=key.z+0}, class))
-			if key == key then vectors[key] = hit end -- NaN cannot be a key
-			return hit
+			return vectors[key] or fresh(key)
 		end
 	else
 		function new(x, y)
@@ -32,26 +34,58 @@ local function vectorClass(dim)
 	class.zero, class.one = new(), new(1,1,1)
 	class.xAxis, class.yAxis = new(1), new(0,1)
 	if three then class.zAxis = new(0,0,1) end
+	local function size(a)
+		local x,y = a.X,a.Y
+		if not three then return math.sqrt(x*x+y*y) end
+		local z = a.Z
+		return math.sqrt(x*x+y*y+z*z)
+	end
 	function class.__index(a, k)
 		if k == "x" then return a.X end
 		if k == "y" then return a.Y end
 		if k == "z" and three then return a.Z end
-		if k == "Magnitude" or k == "magnitude" then return math.sqrt(a:Dot(a)) end
-		if k == "Unit" or k == "unit" then return a / a.Magnitude end
+		if k == "Magnitude" or k == "magnitude" then return size(a) end
+		if k == "Unit" or k == "unit" then
+			local length = size(a)
+			return new(a.X/length,a.Y/length,three and a.Z/length)
+		end
 		return class[k]
 	end
-	function class.__add(a,b) return new(a.X+b.X,a.Y+b.Y,three and a.Z+b.Z) end
-	function class.__sub(a,b) return new(a.X-b.X,a.Y-b.Y,three and a.Z-b.Z) end
+	if three then
+		function class.__add(a,b)
+			local key: vector = nativeVector(a.X+b.X,a.Y+b.Y,a.Z+b.Z)
+			return vectors[key] or fresh(key)
+		end
+		function class.__sub(a,b)
+			local key: vector = nativeVector(a.X-b.X,a.Y-b.Y,a.Z-b.Z)
+			return vectors[key] or fresh(key)
+		end
+	else
+		function class.__add(a,b) return new(a.X+b.X,a.Y+b.Y) end
+		function class.__sub(a,b) return new(a.X-b.X,a.Y-b.Y) end
+	end
 	function class.__unm(a) return new(-a.X,-a.Y,three and -a.Z) end
-	local function binary(op)
+	local function binary(op,direct)
 		return function(a,b)
+			if direct == "mul" then
+				if type(b) == "number" and getmetatable(a) == class then
+					local key: vector = nativeVector(a.X*b,a.Y*b,a.Z*b)
+					return vectors[key] or fresh(key)
+				elseif type(a) == "number" and getmetatable(b) == class then
+					local key: vector = nativeVector(a*b.X,a*b.Y,a*b.Z)
+					return vectors[key] or fresh(key)
+				end
+			elseif direct == "div" and type(b) == "number" and getmetatable(a) == class then
+				local key: vector = nativeVector(a.X/b,a.Y/b,a.Z/b)
+				return vectors[key] or fresh(key)
+			end
 			if type(a) == "number" then return new(op(a,b.X),op(a,b.Y),three and op(a,b.Z)) end
 			if type(b) == "number" then return new(op(a.X,b),op(a.Y,b),three and op(a.Z,b)) end
 			return new(op(a.X,b.X),op(a.Y,b.Y),three and op(a.Z,b.Z))
 		end
 	end
-	class.__mul = binary(function(x,y) return x*y end)
-	class.__div = binary(function(x,y) return x/y end)
+	class.__mul = binary(function(x,y) return x*y end,three and "mul")
+	class.__div = binary(function(x,y) return x/y end,three and "div")
 	class.__idiv = binary(function(x,y) return x//y end)
 	function class.__eq(a,b) return a.X == b.X and a.Y == b.Y and (not three or a.Z == b.Z) end
 	function class.__tostring(a) return a.X..", "..a.Y..(if three then ", "..a.Z else "") end
@@ -291,14 +325,14 @@ CFrame.Inverse = function(a,...)
 	return D.fromRoblox(a.__raw.Inverse(a.__raw,args(...)))
 end
 -- Hot paths read the columns instead of converting a native Vector3 per call.
-local function vectorFrom(key: vector) return vectors[key] or V.new(key.x,key.y,key.z) end
+local function vectorFrom(key: vector) return vectors[key] or fresh(key) end
 local members = {
 	Position=function(self) return vectorFrom(self.__p) end,
 	RightVector=function(self) return vectorFrom(self.__x) end,
 	UpVector=function(self) return vectorFrom(self.__y) end,
 	LookVector=function(self)
 		local z: vector = self.__z
-		return V.new(-z.x,-z.y,-z.z)
+		return vectorFrom(-z)
 	end,
 	ZVector=function(self) return vectorFrom(self.__z) end,
 	X=function(self) return self.__p.x end,
@@ -315,7 +349,7 @@ members.x, members.y, members.z = members.X, members.Y, members.Z
 function CFrame.__index(self,key)
 	if key == "Position" then
 		local p: vector = self.__p
-		return vectors[p] or V.new(p.x,p.y,p.z)
+		return vectors[p] or fresh(p)
 	end
 	local member = CFrame[key]
 	if member then return member end
@@ -473,7 +507,6 @@ function CFrame.fromEulerAngles(x,y,z,order)
 	for axis in order.Name:gmatch(".") do result = if angles[axis] then result*angles[axis] else native.identity*angles[axis] end
 	return result
 end
--- The steps of the general case below: maths in 64 bits, each vector rounded to 32 bits without -0.
 local function length(v: vector) return math.sqrt(v.x*v.x+v.y*v.y+v.z*v.z) end
 local function unit(v: vector)
 	local size = length(v)
