@@ -134,6 +134,7 @@ return function(t: any)
 						for _, side in { "Left", "Right", "Top", "Bottom" } do p["Padding" .. side] = UDim.new(0, c.pad) end
 						p.Parent = l
 					end
+					if c.maxW then local k = Instance.new("UISizeConstraint") k.MaxSize = Vector2.new(c.maxW, 1000) k.Parent = l end
 					if c.scale then local s = Instance.new("UIScale") s.Scale = c.scale s.Parent = l end
 					l.Parent = gui
 					local out = { l.TextBounds.X, l.TextBounds.Y, l.TextFits, l.AbsoluteSize.X, l.AbsoluteSize.Y }

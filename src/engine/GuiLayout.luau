@@ -336,11 +336,46 @@ local function textArea(obj: any, w: number, h: number, childScale: number): (nu
 end
 
 local RICH_ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
+-- What RichText shows. Like Studio, markup with a mistake in it is shown as it was written.
+local function richToPlain(text: string): string
+	local out, open, at = {}, {}, 1
+	while true do
+		local mark = string.find(text, "[<&]", at)
+		table.insert(out, string.sub(text, at, (mark or 0) - 1))
+		if not mark then break end
+		if string.byte(text, mark) == 38 then
+			local name = string.match(text, "^&(#?%w+);", mark)
+			local code = name and (tonumber(string.match(name, "^#(%d+)$")) or tonumber(string.match(name, "^#[xX](%x+)$") or "", 16))
+			local char = if code and code <= 0x10FFFF then utf8.char(code) else name and RICH_ENTITIES[name]
+			if name and not char then return text end
+			table.insert(out, char or "&")
+			at = mark + if name then #name + 2 else 1
+		else
+			local _, comment = string.find(text, "^<!%-%-.-%-%->", mark)
+			local closing, name, rest = string.match(text, "^<(/?)(%a%w*)([^<>]*)>", mark)
+			if comment then
+				at = comment + 1
+			elseif not name then
+				return text
+			else
+				if closing == "/" then
+					if table.remove(open) ~= name then return text end
+				elseif string.sub(rest, -1) ~= "/" then
+					table.insert(open, name)
+				elseif name == "br" then
+					table.insert(out, "\n")
+				end
+				at = mark + 2 + #closing + #name + #rest
+			end
+		end
+	end
+	return if #open > 0 then text else table.concat(out)
+end
+
 local function plainText(obj: any): string
 	local text = tostring(get(obj, "Text", ""))
 	if get(obj, "RichText", false) == true then
-		text = string.gsub((string.gsub(text, "<br%s*/?>", "\n")), "<[^>]*>", "")
-		text = string.gsub(text, "&(%a+);", RICH_ENTITIES)
+		return richToPlain(text)
 	end
 	return text
 end
@@ -349,6 +384,9 @@ end
 local function layoutText(obj: any, text: string, w: number, h: number, childScale: number): any
 	local face = TextMetrics.face(get(obj, "FontFace"))
 	local lineHeight = get(obj, "LineHeight", 1)
+	lineHeight = if lineHeight == lineHeight then math.clamp(lineHeight, 0, 3) else 1
+	local textSize = get(obj, "TextSize", 14)
+	textSize = if textSize == textSize then math.clamp(textSize, 1, 100) else 14
 	if get(obj, "TextScaled", false) == true and h < math.huge then
 		local low, high = 1, 100
 		local limit = findChildOfClass(obj, "UITextSizeConstraint")
@@ -360,7 +398,7 @@ local function layoutText(obj: any, text: string, w: number, h: number, childSca
 		return TextMetrics.layout(face, text, size, w, h, lineHeight)
 	end
 	local wrapped = get(obj, "TextWrapped", false) == true and w > 0
-	return TextMetrics.layout(face, text, get(obj, "TextSize", 14) * childScale, if wrapped then w else nil, h, lineHeight)
+	return TextMetrics.layout(face, text, textSize * childScale, if wrapped then w else nil, h, lineHeight)
 end
 
 -- Splits a UIListLayout with Wraps=true into lines. `room` is the main-axis space.
@@ -392,7 +430,10 @@ local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: nu
 		-- The caller multiplies the box by the object's own UIScale, but text does not grow in proportion.
 		local own = if parts.UIScale then get(parts.UIScale, "Scale", 1) else 1
 		if type(own) ~= "number" or not (own > 0) then own = 1 end
-		local laid = layoutText(obj, text, if auto == "Y" then math.max(1, w - padW) * own else math.huge, math.huge, childScale * own)
+		local room = if auto == "Y" then w else math.huge
+		local limit = parts.UISizeConstraint and get(parts.UISizeConstraint, "MaxSize")
+		if limit then room = math.min(room, limit.X) end
+		local laid = layoutText(obj, text, math.max(1, room - padW) * own, math.huge, childScale * own)
 		local tw, th = laid.width / own + padW, laid.height / own + padH
 		if auto == "X" or auto == "XY" then
 			w = math.max(w, tw)

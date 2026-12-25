@@ -1,6 +1,7 @@
 --!nonstrict
 -- Text layout as Roblox does it, from the widths of its own fonts (measured in Studio, tests/studio/text.json).
--- A line is TextSize high and its letters are (TextSize + 1) / (the font's line height) pixels per em.
+-- A line is TextSize (with UIScale, rounded down) high and its letters are (that height + 1) / (the font's line height) pixels per em.
+-- Widths are rounded to the nearest pixel, also to decide whether a line still fits.
 local Fonts = require("../core/Fonts")
 local FontWidths = require("./FontWidths")
 
@@ -97,7 +98,7 @@ local function emWidth(face: any, text: string): number
 end
 
 local function lineSize(face: any, size: number): number
-	return if face.scale == 1 then size else math.floor(size * face.scale + 1e-6)
+	return math.max(1, math.floor(size * face.scale + 1e-4))
 end
 
 local function emSize(face: any, tall: number): number
@@ -150,7 +151,7 @@ function TextMetrics.layout(face: any, text: string, size: number, w: number?, h
 	local step = tall * (lineHeight or 1)
 	local lines = {}
 	for _, row in string.split(text, "\n") do
-		if w then wrapLine(face, row, math.max(w, 1) / em + 1e-6, false, lines) else table.insert(lines, row) end
+		if w then wrapLine(face, row, (math.max(w, 1) + 0.5) / em, false, lines) else table.insert(lines, row) end
 	end
 	local total, widest, widths = #lines, 0, table.create(#lines)
 	for at, line in lines do
@@ -161,8 +162,8 @@ function TextMetrics.layout(face: any, text: string, size: number, w: number?, h
 		local shown = math.max(1, math.floor((h - tall) / step + 1e-6) + 1)
 		for at = total, shown + 1, -1 do lines[at], widths[at] = nil, nil end
 	end
-	return { lines = lines, widths = widths, width = math.ceil(widest - 1e-6), height = math.ceil((#lines - 1) * step + tall - 1e-6),
-		needed = (total - 1) * step + tall, em = em, size = size, font = face.file, step = step, fits = #lines == total }
+	return { lines = lines, widths = widths, width = math.floor(widest + 0.5), height = math.ceil((#lines - 1) * step + tall - 1e-6),
+		needed = (total - 1) * step + tall, em = em, size = tall / face.scale, font = face.file, step = step, fits = #lines == total }
 end
 
 -- Largest TextScaled size: every line fits and no word is cut.
@@ -173,7 +174,7 @@ function TextMetrics.scaledSize(face: any, text: string, w: number, h: number, l
 	while lo <= hi do
 		local tall = (lo + hi) // 2
 		local em, lines, ok = emSize(face, tall), {}, true
-		for _, row in rows do ok = ok and wrapLine(face, row, w / em, true, lines) end
+		for _, row in rows do ok = ok and wrapLine(face, row, (w + 0.5) / em, true, lines) end
 		if ok and (#lines - 1) * tall * (lineHeight or 1) + tall <= h then
 			best, lo = tall, tall + 1
 		else

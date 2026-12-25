@@ -2618,6 +2618,14 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			t.eq(get(client, "T.Label").Font.Name, "FredokaOne")
 			client:eval("game.Players.LocalPlayer.PlayerGui.T.Label.FontFace = Font.new('rbxassetid://1')")
 			t.eq(get(client, "T.Label").Font.Name, "Unknown")
+			client:eval([[
+				local label = game.Players.LocalPlayer.PlayerGui.T.Label
+				local other = Instance.new("TextLabel")
+				other.Name, other.Font, other.Parent = "Other", Enum.Font.GothamBold, label.Parent
+				other.Font = label.Font
+			]])
+			t.eq(get(client, "T.Other").Font.Name, "GothamBold")
+			t.contains(client:eval("return game.Players.LocalPlayer.PlayerGui.T.Other.FontFace.Family"), "GothamSSm")
 		end)
 	end)
 
