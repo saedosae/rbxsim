@@ -55,16 +55,16 @@ local function fire(dict, key, ...)
 	if dict[key] then dict[key]:Fire(...) end
 end
 
-local function mutate(self, kind, ...)
+local function mutate(self, kind, key, value, old)
 	local callback = self.__ctx.onMutate
-	if callback then callback(kind, self, ...) end
+	if callback then callback(kind, self, key, value, old) end
 end
 
 -- Queues a server change for the clients. Called before the listeners of that change run, so what they
 -- change in turn arrives after it.
-local function replicate(self, ...)
+local function replicate(self, kind, key, value, old)
 	local callback = self.__ctx.onReplicate
-	if callback then callback(self, ...) end
+	if callback then callback(self, kind, key, value, old) end
 end
 
 function Instance.new(className, context)
@@ -275,12 +275,14 @@ local function die(humanoid)
 end
 
 local function changed(self, key, value, old)
-	if Types.isA(self.__className, "ValueBase") then
-		if key == "Value" then fire(self.__signals, "Changed", value) end
-	else
-		fire(self.__signals, "Changed", key)
+	if self.__signals.Changed then
+		if not Types.isA(self.__className, "ValueBase") then
+			fire(self.__signals, "Changed", key)
+		elseif key == "Value" then
+			fire(self.__signals, "Changed", value)
+		end
 	end
-	fire(self.__propSignals, key)
+	if self.__propSignals[key] then fire(self.__propSignals, key) end
 	if key == "Name" and self.Parent then fire(self.Parent.__signals, "__ChildRenamed", self) end
 	if key == "Health" and Types.isA(self.__className, "Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
@@ -843,13 +845,23 @@ local function nearestBrick(color)
 	return best
 end
 
+local function writes(names)
+	local kind = {}
+	for name in ("WorldPivot Health CameraMinZoomDistance CameraMaxZoomDistance CameraType CameraSubject Character CFrame Grip " .. names):gmatch("%S+") do
+		kind[name] = true
+	end
+	return kind
+end
+local spatialKind = writes("Position Orientation Rotation Size Color BrickColor Velocity RotVelocity AssemblyLinearVelocity AssemblyAngularVelocity")
+local soundKind, scriptKind, guiKind, plainKind = writes("Playing IsPlaying"), writes("Enabled Disabled RunContext"), writes(""), writes("")
 local setKinds = {}
 local function setKind(className)
 	local kind = setKinds[className]
 	if kind == nil then
-		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then "Spatial"
-			elseif Types.isA(className, "Sound") then "Sound"
-			elseif Types.isA(className, "BaseScript") then "Script" else ""
+		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then spatialKind
+			elseif Types.isA(className, "Sound") then soundKind
+			elseif Types.isA(className, "BaseScript") then scriptKind
+			elseif isGui(className) then guiKind else plainKind
 		setKinds[className] = kind
 	end
 	return kind
@@ -871,12 +883,48 @@ end
 
 local partMoved = {"AssemblyCenterOfMass", "Orientation", "Rotation"}
 local attachmentMoved = {"Orientation", "Rotation"}
+local function announceMove(self)
+	if not self.__signals.Changed and next(self.__propSignals) == nil then return end
+	changed(self, "CFrame")
+	changed(self, "Position")
+	for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
+		if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
+	end
+end
+local function place(props, cf)
+	local old = props.CFrame
+	if rawequal(old, cf) and old == cf then return false end
+	local position = cf.Position
+	if not rawequal(props.Position, position) then props.Position = position
+	elseif old == cf then return false end
+	props.CFrame = cf
+	return true
+end
 function Methods:_rawSet(key, value, silent)
-	value = D.fromRoblox(value)
+	if type(value) == "userdata" then value = D.fromRoblox(value) end
 	if key == "Parent" then return setParent(self, value, silent) end
 	local props = self.__props
 	local kind = setKind(self.__className)
-	local old = if kind == "Spatial" then readProp(props, key) else props[key]
+	if not kind[key] then
+		local old = props[key]
+		if old == value then return end
+		props[key] = value
+		if kind == guiKind then invalidate(self, key) end
+		if silent then return end
+		replicate(self, "prop", key, value, old)
+		changed(self, key, value, old)
+		mutate(self, "prop", key, value, old)
+		return
+	end
+	if key == "CFrame" and value and kind == spatialKind then
+		local old = props.CFrame
+		if not place(props, value) or silent then return end
+		replicate(self, "prop", key, value, old)
+		announceMove(self)
+		mutate(self, "prop", key, value, old)
+		return
+	end
+	local old = if kind == spatialKind then readProp(props, key) else props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
 	local ctx = self.__ctx
 	local limited = not (ctx.receiving == self and ctx.receivingKey == key and ctx.receivingValue == value)
@@ -891,62 +939,53 @@ function Methods:_rawSet(key, value, silent)
 	end
 	if old == value then return end
 	if key == "Character" and self.__className == "Player" and not silent then return Instance.setCharacter(self, value) end
-	local updates, moved = {}, false
-	local function sync(k, v)
-		if k ~= key and props[k] ~= v then
-			table.insert(updates, {k, v, props[k]})
-			props[k] = v
-		end
-	end
-	if kind == "Spatial" then
+	local moved, twin, twinValue, twinOld = false, nil, nil, nil
+	if kind == spatialKind then
 		local cf
-		if key == "CFrame" then cf = value
-		elseif key == "Position" then cf = props.CFrame.Rotation + value
+		if key == "Position" then cf = props.CFrame.Rotation + value
 		elseif key == "Orientation" or key == "Rotation" then
 			local angles = if key == "Orientation" then CF.fromOrientation else CF.Angles
 			cf = angles(math.rad(value.X), math.rad(value.Y), math.rad(value.Z)) + props.Position
-		elseif key == "Color" and not silent then sync("BrickColor", nearestBrick(value))
-		elseif key == "BrickColor" then sync("Color", value.Color)
-		elseif key == "Velocity" then sync("AssemblyLinearVelocity", value)
-		elseif key == "AssemblyLinearVelocity" then sync("Velocity", value)
-		elseif key == "RotVelocity" then sync("AssemblyAngularVelocity", value)
-		elseif key == "AssemblyAngularVelocity" then sync("RotVelocity", value)
+		elseif key == "Color" and not silent then twin, twinValue = "BrickColor", nearestBrick(value)
+		elseif key == "BrickColor" then twin, twinValue = "Color", value.Color
+		elseif key == "Velocity" then twin, twinValue = "AssemblyLinearVelocity", value
+		elseif key == "AssemblyLinearVelocity" then twin, twinValue = "Velocity", value
+		elseif key == "RotVelocity" then twin, twinValue = "AssemblyAngularVelocity", value
+		elseif key == "AssemblyAngularVelocity" then twin, twinValue = "RotVelocity", value
 		end
 		if cf then
-			sync("CFrame", cf)
-			sync("Position", cf.Position)
+			place(props, cf)
 			moved = true
 		end
-	elseif kind == "Sound" and (key == "Playing" or key == "IsPlaying") then
-		sync("Playing", value)
-		sync("IsPlaying", value)
-	elseif kind == "Script" and (key == "Enabled" or key == "Disabled") then
-		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
+	elseif kind == soundKind and (key == "Playing" or key == "IsPlaying") then
+		twin, twinValue = if key == "Playing" then "IsPlaying" else "Playing", value
+	elseif kind == scriptKind and (key == "Enabled" or key == "Disabled") then
+		twin, twinValue = if key == "Enabled" then "Disabled" else "Enabled", not value
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
 		rawset(self, "__userCFrame", true)
 	end
-	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end
-	if isGui(self.__className) then invalidate(self, key) end
+	if twin then
+		twinOld = props[twin]
+		if twinOld == twinValue then twin = nil else props[twin] = twinValue end
+	end
+	if not (kind == spatialKind and angleKeys[key]) then props[key] = value end
+	if kind == guiKind then invalidate(self, key) end
 	if not silent then
 		replicate(self, "prop", key, value, old)
 		if moved then
-			changed(self, "CFrame")
-			changed(self, "Position")
-			for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
-				if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
-			end
+			announceMove(self)
 		else
 			changed(self, key, value, old)
-			for _, update in updates do changed(self, table.unpack(update)) end
+			if twin then changed(self, twin, twinValue, twinOld) end
 			if key == "Grip" and rawget(self, "__grip") then rawget(self, "__grip").C1 = value end
-			if key == "Size" and kind == "Spatial" then
+			if key == "Size" and kind == spatialKind then
 				changed(self, "AssemblyMass")
 				changed(self, "Mass")
 			end
 		end
 		mutate(self, "prop", key, value, old)
 	end
-	if kind == "Script" and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
+	if kind == scriptKind and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
 		self.__ctx.onScriptToggled(self)
 	end
 end
@@ -956,7 +995,7 @@ function Instance:__newindex(key, value)
 	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
 	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
 	if key ~= "Parent" then
-		value = D.fromRoblox(value)
+		if type(value) == "userdata" then value = D.fromRoblox(value) end
 		local ok, result = Types.coerce(self.__className, key, value)
 		if ok then
 			value = result
@@ -1673,14 +1712,10 @@ for _, method in {"Raycast","GetPartBoundsInBox","GetPartBoundsInRadius","GetPar
 end
 function Methods:GetServerTimeNow() return self.__ctx.scheduler:unixNow() end
 local function moveQuietly(part, cf)
-	cf = D.fromRoblox(cf)
+	if type(cf) == "userdata" then cf = D.fromRoblox(cf) end
 	local props = part.__props
 	local old = props.CFrame
-	if old == cf then return end
-	local position = cf.Position
-	if props.Position ~= position then props.Position = position end
-	props.CFrame = cf
-	replicate(part, "prop", "CFrame", cf, old)
+	if place(props, cf) then replicate(part, "prop", "CFrame", cf, old) end
 end
 function Methods:BulkMoveTo(partList, cframeList, eventMode)
 	if type(partList) ~= "table" or type(cframeList) ~= "table" then return end
@@ -1690,7 +1725,7 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 		local part, cf = partList[i], cframeList[i]
 		if part and cf then
 			-- Quiet for listeners only: clients still get the move.
-			if quiet and part.__props and setKind(part.__className) == "Spatial" then moveQuietly(part, cf) continue end
+			if quiet and part.__props and setKind(part.__className) == spatialKind then moveQuietly(part, cf) continue end
 			local old = part.__props.CFrame
 			Methods._rawSet(part, "CFrame", cf, quiet)
 			local now = part.__props.CFrame
