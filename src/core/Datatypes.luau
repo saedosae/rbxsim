@@ -308,18 +308,30 @@ local function enumProxy(name)
 	end
 	-- Items Roblox added after Lune's reflection database.
 	for key, id in (Api.enums[name] or ""):gmatch("(%w+):(%-?%d+)") do rawset(proxy, key, item(key, tonumber(id))) end
-	function proxy:GetEnumItems()
-		local items = {}
-		for _, item in if real then real:GetEnumItems() else {} do table.insert(items, self[item.Name]) end
-		for _, item in extras do table.insert(items, item) end
-		return items
+	-- By value: Lune lists them in another order in every process.
+	local listed, extrasListed = {}, -1
+	local function list()
+		if extrasListed == #extras then return listed end
+		listed, extrasListed = {}, #extras
+		local rank = {}
+		for _, item in if real then real:GetEnumItems() else {} do table.insert(listed, proxy[item.Name]) end
+		for i, item in extras do
+			table.insert(listed, item)
+			rank[item] = i
+		end
+		table.sort(listed, function(a, b)
+			if a.Value ~= b.Value then return a.Value < b.Value end
+			return (rank[a] or 0) < (rank[b] or 0)
+		end)
+		return listed
 	end
+	function proxy:GetEnumItems() return table.clone(list()) end
 	function proxy:FromName(key)
-		for _, item in self:GetEnumItems() do if item.Name == key then return item end end
+		for _, item in list() do if item.Name == key then return item end end
 		return nil
 	end
 	function proxy:FromValue(key)
-		for _, item in self:GetEnumItems() do if item.Value == key then return item end end
+		for _, item in list() do if item.Value == key then return item end end
 		return nil
 	end
 	return setmetatable(proxy, {
@@ -345,7 +357,11 @@ end
 
 -- Enum userdata throws on missing items, so intercept both levels of indexing.
 local Enum = setmetatable({
-	GetEnums = function() return roblox.Enum:GetEnums() end,
+	GetEnums = function()
+		local enums = roblox.Enum:GetEnums()
+		table.sort(enums, function(a, b) return tostring(a) < tostring(b) end)
+		return enums
+	end,
 }, {__type = "Enums", __sim = true, __index = function(self, name)
 	local proxy = enumProxy(name)
 	rawset(self, name, proxy)

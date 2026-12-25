@@ -166,6 +166,22 @@ return function(t)
 		t.eq(Datatypes.typeof(info), "TweenInfo")
 	end)
 
+	t.test("Enum lists have one order in every process", function()
+		local names = {}
+		for i, item in Enum.NormalId:GetEnumItems() do names[i] = item.Name end
+		t.eq(names, { "Right", "Top", "Back", "Left", "Bottom", "Front" })
+		local keys = Enum.KeyCode:GetEnumItems()
+		t.ok(#keys > 200)
+		for i = 2, #keys do t.ok(keys[i - 1].Value <= keys[i].Value, keys[i].Name) end
+		table.clear(keys)
+		t.eq(Enum.KeyCode:FromValue(0).Name, "Unknown")
+		t.eq(Enum.KeyCode:FromName("A"), Enum.KeyCode.A)
+		t.eq(Enum.KeyCode:FromName("NoSuchKey"), nil)
+		local enums = Enum:GetEnums()
+		t.ok(#enums > 400)
+		for i = 2, #enums do t.ok(tostring(enums[i - 1]) < tostring(enums[i]), tostring(enums[i])) end
+	end)
+
 	t.test("RaycastParams / OverlapParams", function()
 		local rp = Datatypes.RaycastParams.new()
 		t.eq(rp.FilterType.Name, "Exclude")
