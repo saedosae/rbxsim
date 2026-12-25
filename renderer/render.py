@@ -195,6 +195,7 @@ FONT_CANDIDATES = [
     r"C:\Windows\Fonts\consola.ttf",
 ]
 
+LARGEST_FONT = 1500.0  # larger letters take seconds to draw
 SYMBOL_FONT = r"C:\Windows\Fonts\seguisym.ttf"
 
 _font_cache = threading.local()
@@ -238,7 +239,7 @@ def load_layout_font(layout):
     """Font for a laid-out text, sized so that its widest line is as wide as in Roblox."""
     lines, widths = _as_list(layout["lines"]), _as_list(layout["widths"])
     at = max(range(len(widths)), key=widths.__getitem__)
-    size = max(1.0, float(layout["em"]))
+    size = min(LARGEST_FONT, max(1.0, float(layout["em"])))
     # Roblox's fonts have no symbols or emoji; the system font has some of them.
     own = ROBLOX_FONTS and all(ord(ch) < 0x250 for line in lines for ch in line)
     path = os.path.join(ROBLOX_FONTS, layout["font"]) if own else None
@@ -261,7 +262,7 @@ def load_layout_font(layout):
         drawn = text_width(font, lines[at])
         if drawn <= 0 or widths[at] <= 0 or abs(drawn - widths[at]) <= 1:
             break
-        size = max(1.0, size * min(1.25, max(0.5, widths[at] / drawn)))
+        size = min(LARGEST_FONT, max(1.0, size * min(1.25, max(0.5, widths[at] / drawn))))
         font = face(size)
     return font
 
@@ -1910,6 +1911,7 @@ class Renderer:
         if text and t_a > 0:
             layout, drop = g.get("textLayout"), 0
             if layout:
+                text = layout["text"]
                 font, lines, lh = load_layout_font(layout), _as_list(layout["lines"]), float(layout["step"])
                 total_h = float(layout["height"])
                 drop = (total_h - (len(lines) - 1) * lh - line_height(font)) / 2.0
@@ -1939,7 +1941,7 @@ class Renderer:
                 ty += drop
                 if limit is not None:
                     # Laid out from the full text above; only the glyphs past the limit are left out.
-                    start = text.find(ln, end)  # wrapped lines are consecutive slices of the text
+                    start = max(end, text.find(ln, end))  # wrapped lines are consecutive slices of the text
                     end = start + len(ln)
                     ln = "".join(graphemes(ln)[:max(0, limit - len(graphemes(text[:start])))])
                     if not ln:

@@ -150,7 +150,7 @@ function TextMetrics.layout(face: any, text: string, size: number, w: number?, h
 	local step = tall * (lineHeight or 1)
 	local lines = {}
 	for _, row in string.split(text, "\n") do
-		if w then wrapLine(face, row, math.max(w, 1) / em, false, lines) else table.insert(lines, row) end
+		if w then wrapLine(face, row, math.max(w, 1) / em + 1e-6, false, lines) else table.insert(lines, row) end
 	end
 	local total, widest, widths = #lines, 0, table.create(#lines)
 	for at, line in lines do

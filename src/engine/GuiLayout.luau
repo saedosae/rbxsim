@@ -389,8 +389,11 @@ local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: nu
 			padW = udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
 			padH = udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
 		end
-		local laid = layoutText(obj, text, if auto == "Y" then math.max(1, w - padW) else math.huge, math.huge, childScale)
-		local tw, th = laid.width + padW, laid.height + padH
+		-- The caller multiplies the box by the object's own UIScale, but text does not grow in proportion.
+		local own = if parts.UIScale then get(parts.UIScale, "Scale", 1) else 1
+		if type(own) ~= "number" or not (own > 0) then own = 1 end
+		local laid = layoutText(obj, text, if auto == "Y" then math.max(1, w - padW) * own else math.huge, math.huge, childScale * own)
+		local tw, th = laid.width / own + padW, laid.height / own + padH
 		if auto == "X" or auto == "XY" then
 			w = math.max(w, tw)
 		end
@@ -1509,7 +1512,7 @@ local function recordToDrawItem(rec: any): any
 		if plain ~= "" then
 			local tw, th, left, top = textArea(inst, w, h, sc)
 			local laid = layoutText(inst, plain, tw, th, sc)
-			textLayout = { lines = laid.lines, widths = laid.widths, em = laid.em, step = laid.step, height = laid.height,
+			textLayout = { text = plain, lines = laid.lines, widths = laid.widths, em = laid.em, step = laid.step, height = laid.height,
 				font = laid.font, area = { left, top, tw, th } }
 		end
 	end

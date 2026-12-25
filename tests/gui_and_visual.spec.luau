@@ -2579,6 +2579,32 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		end)
 	end)
 
+	t.test("a label that sizes itself to its text always fits it, whatever its UIScale", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local wrong = sim.clients[1]:eval([[
+				local gui = Instance.new("ScreenGui") gui.Parent = game.Players.LocalPlayer.PlayerGui
+				local wrong = {}
+				for _, font in { "GothamBold", "FredokaOne", "Legacy" } do for _, auto in { "XY", "Y" } do for _, wrapped in { true, false } do
+					if auto == "Y" and not wrapped then continue end -- a fixed width can be too narrow
+					for _, own in { 0.5, 0.8, 0.9, 1, 1.1, 1.5 } do for _, outer in { 1, 0.7 } do for _, pad in { 0, 7 } do
+						local frame = Instance.new("Frame") frame.Size = UDim2.fromOffset(600, 400) frame.Parent = gui
+						Instance.new("UIScale", frame).Scale = outer
+						local l = Instance.new("TextLabel") l.Font = Enum.Font[font] l.TextSize = 20 l.Text = "Buy 3 more coins now" l.TextWrapped = wrapped
+						l.Size = UDim2.fromOffset(if auto == "Y" then 260 else 0, 0) l.AutomaticSize = Enum.AutomaticSize[auto]
+						Instance.new("UIScale", l).Scale = own
+						local p = Instance.new("UIPadding", l) p.PaddingLeft = UDim.new(0, pad) p.PaddingTop = UDim.new(0, pad)
+						l.Parent = frame
+						if not l.TextFits then table.insert(wrong, table.concat({ font, auto, tostring(wrapped), own, outer, pad }, " ")) end
+						frame:Destroy()
+					end end end
+				end end end
+				return table.concat(wrong, "; ")
+			]])
+			t.eq(wrong, "")
+		end)
+	end)
+
 	t.test("Font and FontFace follow each other", function()
 		local sim, cleanup = boot()
 		guard(cleanup, function()

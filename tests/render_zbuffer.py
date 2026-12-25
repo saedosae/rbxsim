@@ -244,7 +244,7 @@ def test_laid_out_text_is_drawn_as_wide_as_in_roblox():
             "gui": [{"rect": [0, 0, W, H], "clip": [0, 0, W, H], "zIndex": 1, "displayOrder": 0, "bgColor": [1, 1, 1],
                      "bgTransparency": 0, "text": "OWNED", "textColor": [0, 0, 0], "textTransparency": 0, "textSize": 26,
                      "textXAlign": "Left", "textYAlign": "Top",
-                     "textLayout": {"lines": ["OWNED"], "widths": [width], "em": em, "step": 26, "height": 26,
+                     "textLayout": {"text": "OWNED", "lines": ["OWNED"], "widths": [width], "em": em, "step": 26, "height": 26,
                                     "font": font, "area": [10, 5, 100, 30]}}],
         }
         dark = np.nonzero(np.array(Renderer(snap, no_telemetry=True).render())[:, :, 0] < 128)
