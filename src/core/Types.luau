@@ -4,7 +4,18 @@ local r = require("@lune/roblox")
 local db = r.getReflectionDatabase()
 local V, V2, CF, E = D.Vector3, D.Vector2, D.CFrame, D.Enum
 local Types = {}
-local parents, templates, members = {}, {}, {}
+local parents, templates, members, nested = {}, {}, {}, {}
+
+local classProperties = {}
+local function propertiesOf(name)
+	local found = classProperties[name]
+	if found == nil then
+		local class = db:GetClass(name)
+		found = if class then class.Properties else false
+		classProperties[name] = found
+	end
+	return found
+end
 
 local function parent(name)
 	if name == "Instance" then return nil end
@@ -135,10 +146,7 @@ local function build(name)
 	local known = {}
 	local current = name
 	while current do
-		local descriptor = db:GetClass(current)
-		if descriptor then
-			for key in descriptor.Properties do known[key] = true end
-		end
+		for key in propertiesOf(current) or {} do known[key] = true end
 		for key, value in runtime[current] or {} do
 			if props[key] == nil then props[key] = value end
 			known[key] = true
@@ -156,15 +164,17 @@ local function build(name)
 	if typeof(props.CFrame) ~= "nil" and (Types.isA(name, "BasePart") or Types.isA(name, "Attachment")) then
 		props.Orientation, props.Rotation = nil, nil
 	end
-	templates[name], members[name] = props, known
+	local tables = {}
+	for key, value in props do
+		if type(value) == "table" and not getmetatable(value) then table.insert(tables, key) end
+	end
+	templates[name], members[name], nested[name] = props, known, tables
 end
 
 function Types.defaultsFor(className: string): {[string]: any}
 	if not templates[className] then build(className) end
 	local props = table.clone(templates[className])
-	for key, value in props do
-		if type(value) == "table" and not getmetatable(value) then props[key] = table.clone(value) end
-	end
+	for _, key in nested[className] do props[key] = table.clone(props[key]) end
 	return props
 end
 
@@ -232,8 +242,8 @@ function Types.coerce(className, key, value)
 		if kind then rule = if kind:sub(1, 5) == "Enum." then enumChecker(kind:sub(6)) else checkers[kind] or true end
 		local current = if kind then nil else className
 		while rule and current do
-			local descriptor = db:GetClass(current)
-			local property = descriptor and descriptor.Properties[key]
+			local properties = propertiesOf(current)
+			local property = properties and properties[key]
 			if property then
 				kind = property.Datatype
 				rule = if kind:sub(1, 5) == "Enum." then enumChecker(kind:sub(6)) else checkers[kind] or true
@@ -290,8 +300,8 @@ function Types.isReflectedMember(className: string, key: any): (boolean, string?
 	local kind = nil
 	local current = className
 	while current and not kind do
-		local descriptor = db:GetClass(current)
-		if descriptor and descriptor.Properties[key] then kind = "Property" end
+		local properties = propertiesOf(current)
+		if properties and properties[key] then kind = "Property" end
 		kind = kind or knownMember(current, key)
 		current = parent(current)
 	end
