@@ -21,6 +21,7 @@
 
 local D = require("../core/Datatypes")
 local Types = require("../core/Types")
+local TextMetrics = require("./TextMetrics")
 local Vector2 = D.Vector2
 
 local DEFAULT_VIEWPORT = Vector2.new(1280, 720)
@@ -322,67 +323,44 @@ end
 
 local computeSize
 
--- Text area of an object: its size minus any UIPadding.
-local function textArea(obj: any, w: number, h: number, childScale: number): (number, number)
+-- Text area of an object: its size minus any UIPadding, and where it starts.
+local function textArea(obj: any, w: number, h: number, childScale: number): (number, number, number, number)
+	local left, top = 0, 0
 	local pad = findChildOfClass(obj, "UIPadding")
 	if pad then
-		w -= udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
-		h -= udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
+		left, top = udimPx(get(pad, "PaddingLeft"), w, childScale), udimPx(get(pad, "PaddingTop"), h, childScale)
+		w -= left + udimPx(get(pad, "PaddingRight"), w, childScale)
+		h -= top + udimPx(get(pad, "PaddingBottom"), h, childScale)
 	end
-	return math.max(0, w), math.max(0, h)
+	return math.max(0, w), math.max(0, h), left, top
 end
 
+local RICH_ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
 local function plainText(obj: any): string
 	local text = tostring(get(obj, "Text", ""))
 	if get(obj, "RichText", false) == true then
-		text = (string.gsub((string.gsub(text, "<br%s*/?>", "\n")), "<[^>]*>", ""))
+		text = string.gsub((string.gsub(text, "<br%s*/?>", "\n")), "<[^>]*>", "")
+		text = string.gsub(text, "&(%a+);", RICH_ENTITIES)
 	end
 	return text
 end
 
--- Width/height of plain text at font size ts (0.56em average glyph, 1.15 line height).
-local function measureText(text: string, ts: number, wrapped: boolean, maxW: number): (number, number)
-	local lines, widest = 0, 0
-	for _, line in string.split(text, "\n") do
-		local lw = (utf8.len(line) or #line) * ts * 0.56
-		widest = math.max(widest, lw)
-		lines += if wrapped and maxW > 4 then math.max(1, math.ceil(lw / maxW)) else 1
-	end
-	if wrapped and maxW > 4 then
-		widest = math.min(widest, math.max(0, maxW - 2))
-	end
-	return math.ceil(widest) + 2, math.ceil(lines * ts * 1.15)
-end
-
--- Largest TextScaled font size that fits w x h (Roblox caps at 100 unless UITextSizeConstraint says otherwise).
-local function scaledTextSize(obj: any, text: string, w: number, h: number, childScale: number): number
-	local lo, hi = 1, 100 * childScale
-	local limit = findChildOfClass(obj, "UITextSizeConstraint")
-	if limit then
-		lo = (get(limit, "MinTextSize", 1) or 1) * childScale
-		hi = math.max(lo, (get(limit, "MaxTextSize", 100) or 100) * childScale)
-	end
-	local wrapped = get(obj, "TextWrapped", false) == true
-	local best = lo
-	for _ = 1, 12 do
-		local mid = (lo + hi) / 2
-		local tw, th = measureText(text, mid, wrapped, w)
-		if tw <= w + 1 and th <= h + 1 then
-			best, lo = mid, mid
-		else
-			hi = mid
+-- Lays the text of an object out in a w x h area (math.huge: no limit yet, for AutomaticSize).
+local function layoutText(obj: any, text: string, w: number, h: number, childScale: number): any
+	local face = TextMetrics.face(get(obj, "FontFace"))
+	local lineHeight = get(obj, "LineHeight", 1)
+	if get(obj, "TextScaled", false) == true and h < math.huge then
+		local low, high = 1, 100
+		local limit = findChildOfClass(obj, "UITextSizeConstraint")
+		if limit then
+			low = get(limit, "MinTextSize", 1)
+			high = math.max(low, math.min(100, get(limit, "MaxTextSize", 100)))
 		end
+		local size = TextMetrics.scaledSize(face, text, w, h, low * childScale, high * childScale, lineHeight)
+		return TextMetrics.layout(face, text, size, w, h, lineHeight)
 	end
-	return best
-end
-
-local function estimateTextSize(obj: any, maxW: number, childScale: number): (number, number)
-	local text = plainText(obj)
-	if text == "" then
-		return 0, 0
-	end
-	local ts = (get(obj, "TextSize", 14) or 14) * childScale
-	return measureText(text, ts, get(obj, "TextWrapped", false) == true, maxW)
+	local wrapped = get(obj, "TextWrapped", false) == true and w > 0
+	return TextMetrics.layout(face, text, get(obj, "TextSize", 14) * childScale, if wrapped then w else nil, h, lineHeight)
 end
 
 -- Splits a UIListLayout with Wraps=true into lines. `room` is the main-axis space.
@@ -404,8 +382,15 @@ end
 -- Forward declaration helper for automatic sizing on list/grid containers.
 local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: number, baseH: number, childScale: number, depth: number): (number, number)
 	local w, h = baseW, baseH
-	if hasText(obj) then
-		local tw, th = estimateTextSize(obj, w, childScale)
+	local text = if hasText(obj) then plainText(obj) else ""
+	if text ~= "" then
+		local pad, padW, padH = parts.UIPadding, 0, 0
+		if pad then
+			padW = udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
+			padH = udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
+		end
+		local laid = layoutText(obj, text, if auto == "Y" then math.max(1, w - padW) else math.huge, math.huge, childScale)
+		local tw, th = laid.width + padW, laid.height + padH
 		if auto == "X" or auto == "XY" then
 			w = math.max(w, tw)
 		end
@@ -1322,7 +1307,7 @@ function GuiLayout:getAbsoluteContentSize(layoutInst: any, playerGui: any, viewp
 	return res.contentSizes[layoutInst] or ZERO2
 end
 
--- Estimated rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
+-- Rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
 function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiInset: any?): (number, number, boolean)
 	local text = plainText(obj)
 	if text == "" then
@@ -1330,19 +1315,13 @@ function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiIns
 	end
 	local rec = self:_record(obj, playerGui, viewport, guiInset)
 	if not rec then
-		local tw, th = estimateTextSize(obj, 0, 1)
-		return tw, th, true
+		local laid = layoutText(obj, text, 0, math.huge, 1)
+		return laid.width, laid.height, true
 	end
 	local sc = rec.childScale or 1
 	local w, h = textArea(obj, rec.absSize.X, rec.absSize.Y, sc)
-	local tw, th
-	if get(obj, "TextScaled", false) == true then
-		local ts = scaledTextSize(obj, text, w, h, sc)
-		tw, th = measureText(text, ts, get(obj, "TextWrapped", false) == true, w)
-	else
-		tw, th = estimateTextSize(obj, w, sc)
-	end
-	return tw, th, tw <= w + 1 and th <= h + 1
+	local laid = layoutText(obj, text, w, h, sc)
+	return laid.width, laid.height, laid.fits and laid.width <= w + 1
 end
 
 function GuiLayout:getTextBounds(obj: any, playerGui: any, viewport: any?, guiInset: any?)
@@ -1515,6 +1494,7 @@ local function recordToDrawItem(rec: any): any
 	end
 	local text, textColor, textTransparency, textSize = "", { 0, 0, 0 }, 1, 0
 	local textScaled, textWrapped, richText, xAlign, yAlign = false, false, false, "Center", "Center"
+	local textLayout = nil
 	if hasText(inst) then
 		text = tostring(get(inst, "Text", ""))
 		textColor = color3Array(get(inst, "TextColor3"), { 0, 0, 0 })
@@ -1525,6 +1505,13 @@ local function recordToDrawItem(rec: any): any
 		richText = get(inst, "RichText", false) == true
 		xAlign = enumName(get(inst, "TextXAlignment"), "Center")
 		yAlign = enumName(get(inst, "TextYAlignment"), "Center")
+		local plain = plainText(inst)
+		if plain ~= "" then
+			local tw, th, left, top = textArea(inst, w, h, sc)
+			local laid = layoutText(inst, plain, tw, th, sc)
+			textLayout = { lines = laid.lines, widths = laid.widths, em = laid.em, step = laid.step, height = laid.height,
+				font = laid.font, area = { left, top, tw, th } }
+		end
 	end
 	local clip = rec.clipRect
 	local shown = visibleRect(rec)
@@ -1555,6 +1542,7 @@ local function recordToDrawItem(rec: any): any
 		richText = richText,
 		textXAlign = xAlign,
 		textYAlign = yAlign,
+		textLayout = textLayout,
 		interactive = shown.w > 0 and shown.h > 0 and isInteractive(inst),
 		internal = isInternal(rec.screenGui) or nil,
 		groupAlpha = rec.groupAlpha or 1,
@@ -1616,27 +1604,16 @@ function GuiLayout:buildSurfaceDrawList(surfaceGui: any, canvasSizeOverride: any
 	return out
 end
 
--- shortcut: 0.54em average glyph width, not real font metrics; use measured advances if it misfires.
-local function textOverflows(rec: any, text: string): boolean
+-- Text that sticks out of its box, or wrapped lines that Roblox leaves out.
+local function textOverflows(rec: any): boolean
+	local text = plainText(rec.inst)
 	if (utf8.len(text) or #text) <= 2 then
 		return false -- icon glyphs
 	end
-	if get(rec.inst, "RichText", false) == true then
-		text = (string.gsub(text, "<[^>]*>", ""))
-	end
-	local w, h = rec.absSize.X, rec.absSize.Y
-	local textSize = get(rec.inst, "TextSize", 14) * (rec.childScale or 1)
-	local wrapped = get(rec.inst, "TextWrapped", false) == true
-	local lines, widest = 0, 0
-	for _, line in string.split(text, "\n") do
-		local width = (utf8.len(line) or #line) * textSize * 0.54
-		widest = math.max(widest, width)
-		lines += if wrapped then math.max(1, math.ceil(width / math.max(1, w))) else 1
-	end
-	if not wrapped and widest > w * 1.15 + 6 then
-		return true
-	end
-	return lines * textSize * 1.1 > h * 1.25 + 6
+	local sc = rec.childScale or 1
+	local w, h = textArea(rec.inst, rec.absSize.X, rec.absSize.Y, sc)
+	local laid = layoutText(rec.inst, text, w, h, sc)
+	return not laid.fits or laid.width > w * 1.03 + 2 or laid.needed > h * 1.25 + 6
 end
 
 local BACKDROP_SHARE = 0.85 -- elements this large are backdrops, not content
@@ -1742,7 +1719,7 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 				indexOf[rec] = index
 				table.insert(list, rec)
 			end
-			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec, textStr) then
+			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec) then
 				push("warning", "text_overflow", rec, string.format("text does not fit in %.0fx%.0f", w, h))
 			end
 		end
@@ -1945,14 +1922,8 @@ function GuiLayout:_auditDevice(res: any, opts: any, push: any)
 				local text = plainText(inst)
 				local chars = utf8.len(text) or #text
 				if chars > 2 then
-					local size = get(inst, "TextSize", 14) * (rec.childScale or 1)
-					if get(inst, "TextScaled", false) == true then
-						if get(inst, "TextWrapped", false) == true then
-							size = scaledTextSize(inst, text, rec.absSize.X, rec.absSize.Y, rec.childScale or 1)
-						else
-							size = math.min(rec.absSize.Y * 0.8, rec.absSize.X / math.max(1, chars * 0.52))
-						end
-					end
+					local w, h = textArea(inst, rec.absSize.X, rec.absSize.Y, rec.childScale or 1)
+					local size = layoutText(inst, text, w, h, rec.childScale or 1).size
 					if size < minText then
 						push("warning", "console_small_text", rec, string.format("text renders at %.0fpx, under %dpx on a 10ft TV", size, minText))
 					end

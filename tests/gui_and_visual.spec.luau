@@ -2579,6 +2579,22 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		end)
 	end)
 
+	t.test("Font and FontFace follow each other", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local label = new("TextLabel", { Name = "Label", Text = "OWNED", TextSize = 26, Font = Enum.Font.GothamBold, Size = UDim2.fromOffset(200, 40) })
+				_G.family = label.FontFace.Family
+				label.FontFace = Font.fromEnum(Enum.Font.FredokaOne)
+			]])
+			t.contains(client:eval("return _G.family"), "GothamSSm")
+			t.eq(get(client, "T.Label").Font.Name, "FredokaOne")
+			client:eval("game.Players.LocalPlayer.PlayerGui.T.Label.FontFace = Font.new('rbxassetid://1')")
+			t.eq(get(client, "T.Label").Font.Name, "Unknown")
+		end)
+	end)
+
 	t.test("PlayerGui:GetGuiObjectsAtPosition returns paint order, non-Active included, clipped excluded", function()
 		local sim, cleanup = boot()
 		guard(cleanup, function()

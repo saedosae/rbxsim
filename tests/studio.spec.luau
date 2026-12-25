@@ -1,6 +1,7 @@
 --!nonstrict
 local fs = require("@lune/fs")
 local process = require("@lune/process")
+local serde = require("@lune/serde")
 local SimWorld = require("../src/engine/SimWorld")
 
 local HERE = string.match(string.gsub(debug.info(1, "s"), "\\", "/"), "^(.*)/[^/]*$") .. "/studio/"
@@ -96,4 +97,78 @@ return function(t: any)
 			if not ok then error(err, 0) end
 		end)
 	end
+
+	t.test("text is as wide and high as measured in Roblox Studio, and wraps, scales and fits the same", function()
+		local recorded = serde.decode("json", fs.readFile(HERE .. "text.json"))
+		local root = string.gsub(process.env.TEMP or process.env.TMP or "/tmp", "\\", "/") .. "/rbxsim_text_" .. math.random(1, 1e9)
+		fs.writeDir(root)
+		fs.writeFile(root .. "/default.project.json", [[{"name": "Text", "tree": {"$className": "DataModel"}}]])
+		local ok, err = pcall(function()
+			local sim = SimWorld.boot(root, { players = 1, seed = 1, epoch = 1700000000 })
+			local wrong, checks = {}, 0
+			local function near(what, got, want, slack)
+				checks += 1
+				if math.abs(got - want) > slack then table.insert(wrong, string.format("%s: %g, Studio %g", what, got, want)) end
+			end
+			sim.clients[1]:eval([[
+				_G.size = function(text, size, font)
+					local v = game:GetService("TextService"):GetTextSize(text, size, Enum.Font[font], Vector2.new(1e6, 1e6))
+					return { v.X, v.Y }
+				end
+				local gui = Instance.new("ScreenGui") gui.Parent = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+				_G.label = function(c)
+					local l = Instance.new(c.class or "TextLabel")
+					l.Text, l.TextSize, l.LineHeight = c.text, c.ts or 14, c.lineHeight or 1
+					if c.font then l.Font = Enum.Font[c.font] end
+					if c.family then
+						l.FontFace = Font.new("rbxasset://fonts/families/" .. c.family .. ".json", Enum.FontWeight[c.weight], Enum.FontStyle[c.style or "Normal"])
+					end
+					l.Size = UDim2.fromOffset(c.w or 0, c.h or 0)
+					l.TextWrapped, l.TextScaled, l.RichText = c.wrap == true, c.scaled == true, c.rich == true
+					if c.auto then l.AutomaticSize = Enum.AutomaticSize[c.auto] end
+					if c.max then
+						local k = Instance.new("UITextSizeConstraint") k.MaxTextSize = c.max k.MinTextSize = c.min or 1 k.Parent = l
+					end
+					if c.pad then
+						local p = Instance.new("UIPadding")
+						for _, side in { "Left", "Right", "Top", "Bottom" } do p["Padding" .. side] = UDim.new(0, c.pad) end
+						p.Parent = l
+					end
+					if c.scale then local s = Instance.new("UIScale") s.Scale = c.scale s.Parent = l end
+					l.Parent = gui
+					local out = { l.TextBounds.X, l.TextBounds.Y, l.TextFits, l.AbsoluteSize.X, l.AbsoluteSize.Y }
+					l:Destroy()
+					return out
+				end
+			]])
+			local shared = sim.clients[1]:eval("return _G")
+			for _, font in recorded.fonts do
+				for size, row in font.sizes do
+					for i, want in row do
+						local text = recorded.samples[i]
+						if font.font == "Garamond" and text == "iiiii" then continue end -- Studio joins these letters
+						local got = shared.size(text, tonumber(size), font.font)
+						local what = string.format("%s %s %q", font.font, size, text)
+						near(what .. " width", got[1], want[1], math.max(1, want[1] * 0.03))
+						near(what .. " height", got[2], want[2], 0)
+					end
+				end
+			end
+			for _, case in recorded.labels do
+				if case.trunc then continue end
+				local got, want = shared.label(case), case.r
+				local what = serde.encode("json", case)
+				near(what .. " width", got[1], want[1], if string.find(case.text, "[\128-\255]") then 5 else math.max(1, want[1] * if case.scaled then 0.09 else 0.05))
+				near(what .. " height", got[2], want[2], if case.scaled then 3 else 1)
+				near(what .. " object width", got[4], want[4], 1)
+				near(what .. " object height", got[5], want[5], 1)
+				near(what .. " fits", if got[3] then 1 else 0, if want[3] then 1 else 0, 0)
+			end
+			sim:destroy()
+			t.ok(checks > 3500, "too few checks: " .. checks)
+			t.eq(table.concat(wrong, "\n"), "")
+		end)
+		pcall(fs.removeDir, root)
+		if not ok then error(err, 0) end
+	end)
 end

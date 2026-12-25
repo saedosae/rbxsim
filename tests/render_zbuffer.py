@@ -237,6 +237,25 @@ def test_richtext_tags_stripped_in_gui_render():
     assert np.all(left_strip == 255), "literal RichText XML tag leaked into rendered GUI"
 
 
+def test_laid_out_text_is_drawn_as_wide_as_in_roblox():
+    def ink(font, width, em):
+        snap = {
+            "meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "parts": [],
+            "gui": [{"rect": [0, 0, W, H], "clip": [0, 0, W, H], "zIndex": 1, "displayOrder": 0, "bgColor": [1, 1, 1],
+                     "bgTransparency": 0, "text": "OWNED", "textColor": [0, 0, 0], "textTransparency": 0, "textSize": 26,
+                     "textXAlign": "Left", "textYAlign": "Top",
+                     "textLayout": {"lines": ["OWNED"], "widths": [width], "em": em, "step": 26, "height": 26,
+                                    "font": font, "area": [10, 5, 100, 30]}}],
+        }
+        dark = np.nonzero(np.array(Renderer(snap, no_telemetry=True).render())[:, :, 0] < 128)
+        return dark[1].min(), dark[1].max(), dark[0].min(), dark[0].max()
+
+    for font, width, em in (("Montserrat-Bold.ttf", 94.6, 22.1), ("no such font.ttf", 94.6, 22.1)):
+        left, right, top, bottom = ink(font, width, em)
+        assert 9 <= left <= 14 and 99 <= right <= 106, (font, left, right)
+        assert 5 <= top and bottom <= 31, (font, top, bottom)
+
+
 BASE_CAMERA = {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70}
 TOP_CAMERA = {"pos": [0, 10, 0], "right": [1, 0, 0], "up": [0, 0, -1], "look": [0, -1, 0], "fov": 70}
 
