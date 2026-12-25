@@ -524,6 +524,7 @@ local gui = Instance.new("ScreenGui")
 gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
 local button = Instance.new("TextButton")
 button.Name = "TouchOnly"
+button.Text = ""
 button.Size = UDim2.fromOffset(24, 24)
 button.Visible = input.TouchEnabled
 button.Parent = gui
