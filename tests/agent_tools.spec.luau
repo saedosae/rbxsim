@@ -1725,6 +1725,25 @@ end)
 		end)
 	end)
 
+	t.slow("a scenario that ends the process itself, or a capture script that returns false, is not a pass", function()
+		withProject({
+			["exit64.luau"] = "require('@lune/process').exit(64)",
+			["exit65.luau"] = "require('@lune/process').exit(65)",
+			["exit0.luau"] = "require('@lune/process').exit(0)",
+			["no.luau"] = "return false",
+			["yes.luau"] = "return true",
+		}, function(root)
+			t.contains(run({ "test", ".", "exit64.luau" }, 1, root).stdout, "process.exit(64)")
+			t.contains(runJson({ "gate", ".", "--scenario", "exit65.luau", "--json" }, 1, root).error, "process.exit(65)")
+			local jobs = runJson({ "test", ".", "exit64.luau", "exit0.luau", "yes.luau", "--jobs", "2", "--json" }, 1, root)
+			t.eq({ jobs.scenarios[1].ok, jobs.scenarios[2].ok, jobs.scenarios[3].ok }, { false, false, true })
+			local capture = { "capture", ".", "--script", "no.luau", "--seconds", "0.1", "--png", "shot.png" }
+			t.contains(run(capture, 1, root).stdout, "returned false")
+			capture[4] = "yes.luau"
+			run(capture, 0, root)
+		end)
+	end)
+
 	t.slow("test --jobs runs each scenario as a run of its own and fails when one fails, hangs or never resumes", function()
 		withProject({
 			["src/server/Main.server.luau"] = "workspace:SetAttribute('Runs', (workspace:GetAttribute('Runs') or 0) + 1)",
