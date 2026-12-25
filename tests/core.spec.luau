@@ -150,6 +150,73 @@ return function(t)
 		t.vec(CFrame.lookAlong(Vector3.zero, Vector3.new(0, 0, 1)).LookVector, 0, 0, 1)
 	end)
 
+	t.test("CFrame maths equals Lune's native CFrame bit for bit", function()
+		local Native = roblox.CFrame
+		local random = Datatypes.Random.new(7)
+		local special = { 0, -0, 1, -1, 0.5, 1 / 3, 1e-20, -1e-40, 3e38, -3e38, math.huge, 0 / 0 }
+		local function number()
+			if random:NextNumber() < 0.15 then return special[random:NextInteger(1, #special)] end
+			return random:NextNumber(-20, 20)
+		end
+		local function make()
+			local n = {}
+			for i = 1, 12 do n[i] = number() end
+			local kind = random:NextInteger(1, 4)
+			if kind == 1 then return CFrame.new(table.unpack(n)), Native.new(table.unpack(n)) end
+			if kind == 2 then return CFrame.new(n[1], n[2], n[3]), Native.new(n[1], n[2], n[3]) end
+			local v = Vector3.new(n[1], n[2], n[3])
+			local x, y, z = random:NextNumber(-4, 4), random:NextNumber(-4, 4), random:NextNumber(-4, 4)
+			return CFrame.Angles(x, y, z) + v, Native.Angles(x, y, z) + Datatypes.toRoblox(v)
+		end
+		local function check(what, value, native)
+			local a, b, small = { value:GetComponents() }, { native:GetComponents() }, true
+			for i = 1, 12 do
+				local x, y = a[i], b[i]
+				if not ((x == y and (x ~= 0 or 1 / x == 1 / y)) or (x ~= x and y ~= y)) then
+					error(string.format("%s, component %d: expected %.9g, got %.9g", what, i, y, x), 2)
+				end
+				small = small and math.abs(x) < 1e6
+			end
+			return small
+		end
+		local values, natives = {}, {}
+		for i = 1, 8 do values[i], natives[i] = make() end
+		for step = 1, 12000 do
+			local i, j, k = random:NextInteger(1, 8), random:NextInteger(1, 8), random:NextInteger(1, 8)
+			local a, b, x, y = values[i], values[j], natives[i], natives[j]
+			local v, alpha = Vector3.new(number(), number(), number()), random:NextNumber()
+			local what, value, native = "a * b", a * b, x * y
+			local op = step % 10
+			if op == 1 or op == 2 then what, value, native = "Inverse", a:Inverse(), x:Inverse()
+			elseif op == 3 then what, value, native = "ToObjectSpace", a:ToObjectSpace(b), x:ToObjectSpace(y)
+			elseif op == 4 then what, value, native = "ToWorldSpace", a:ToWorldSpace(b), x:ToWorldSpace(y)
+			elseif op == 5 then what, value, native = "a + v", a + v, x + Datatypes.toRoblox(v)
+			elseif op == 6 then what, value, native = "a - v", a - v, x - Datatypes.toRoblox(v)
+			elseif op == 7 then what, value, native = "Lerp", a:Lerp(b, alpha), x:Lerp(y, alpha)
+			elseif op == 8 then what, value, native = "Rotation", a.Rotation, x.Rotation end
+			local small = check(what, value, native)
+			t.eq(value == CFrame.new(value:GetComponents()), native == Native.new(native:GetComponents()), what .. " ==")
+			if small and value.X == value.X then
+				t.eq(value.Position, Datatypes.fromRoblox(native.Position), what .. " Position")
+				t.eq(value.LookVector, Datatypes.fromRoblox(native.LookVector), what .. " LookVector")
+			end
+			if not small or step % 50 == 0 then value, native = make() end
+			values[k], natives[k] = value, native
+			t.ok(table.isfrozen(value))
+			for key, item in value do t.eq(key .. typeof(item), "__rawCFrame") end
+		end
+		for _ = 1, 500 do
+			local at = Vector3.new(random:NextNumber(-9, 9), random:NextNumber(-9, 9), random:NextNumber(-9, 9))
+			local look = random:NextUnitVector()
+			local target = at + look * random:NextNumber(1, 50)
+			look = (target - at).Unit
+			if math.abs(look.Y) < 0.999 then
+				local right = look:Cross(Vector3.yAxis).Unit
+				t.eq(CFrame.lookAt(at, target), CFrame.fromMatrix(at, right, right:Cross(look).Unit, -look))
+			end
+		end
+	end)
+
 	t.test("TweenInfo defaults and explicit values", function()
 		local d = Datatypes.TweenInfo.new(2)
 		t.eq(d.Time, 2)
