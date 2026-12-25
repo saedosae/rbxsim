@@ -9,6 +9,14 @@ Use `rbxsim` (`C:\Users\pwen\.local\bin\rbxsim.cmd`, or `lune run C:\Users\pwen\
 
 Project and overlay paths resolve from your working directory, including `.` and `..`. From a game directory, run `rbxsim gate . --overlay ../staged --analyze`.
 
+## Waiting for a run
+
+- Every run ends with one line, `RESULT: PASS|FAIL` or `GATE: PASS|FAIL`, and an exit code. Run it in the foreground, or start it as a background job and let the notice that it ended bring you back. Do not `sleep` and look again: the run is often over long before the sleep is.
+- Send the full output to a file the first time (`rbxsim gate . > gate.log 2>&1; echo "exit $?"`), then read or search that file. To see other lines of the same run, search the file again; rerun only after something changed. The file says nothing about code edited after it was written.
+- Time grows with simulated seconds x `--fps` x (players + 1), plus every picture. Ask for the seconds, players and pictures the check needs.
+- Need both a gate and a scenario? `rbxsim gate <project> --scenario x.luau` does both in one boot. The gate has two players and `test` has one, so give `test` `--players 2` when the scenario must run in both.
+- Several scenarios: `rbxsim test <project> a.luau b.luau c.luau --jobs 2`. Scenarios that run together must not write the same files.
+
 ## Daily Fast Loop
 
 1. **Prototype a fresh idea in 1 second (`rbxsim proto` + `rbxsim serve`):**
@@ -60,7 +68,7 @@ Project and overlay paths resolve from your working directory, including `.` and
 - `rbxsim diff <project> --overlay DIR... | --against-flag "<opt> [val]"... [--seconds S] [--act STR]... [--resolutions WxH,...] [--capture-dir DIR] [--json]` — Baseline vs patched (or single-flag) comparison.
 - `rbxsim fuzz <project> [--seed N] [--steps N] [--exploit-remotes] [--no-churn] [--act STR]... [--allow-remote PAT]... [--deny-remote PAT]... [--remote-types all|event|function] [--latency MS] [--no-studio|--prod] [--json]` — Seeded UI/remote/player-churn fuzzer.
 - `rbxsim boot <project> [flags]` — Boot Server + N Clients (`--players N`), advance `--seconds S` at `--fps N`, and fail on runtime errors (`--json`, `--overlay`, `--profile`, `--fail-assets`, `--audit-resolutions 1280x720,844x390`). Unknown options exit 2 (`unknown option --x`); a bad `WxH` exits 1.
-- `rbxsim test <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]... [--profile] [--allow-errors] [--json]` — Run a deterministic scenario script (`--allow-errors` keeps runtime script errors from failing the run). Scenarios receive `ctx = { SimWorld, projectPath, rbxsimRoot, args, sim, boot, capture, render }`.
+- `rbxsim test <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]... [--profile] [--allow-errors] [--json]` — Run a deterministic scenario script (`--allow-errors` keeps runtime script errors from failing the run). `--jobs N` takes several scenario files and runs N at a time (at most 4), each in its own process and world with the same options and its own `--timeout`; it exits 1 if any fails, and `--json` gives `scenarios[]` with each run's `report`. Scenarios receive `ctx = { SimWorld, projectPath, rbxsimRoot, args, sim, boot, capture, captureLater, render }`.
 - `rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution WxH] [--overlay DIR]... [--script scenario.luau] [--overview] [--png out.png | --out out.png] [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--no-hud] [--act STR]... [--map-sheet out.png|--anim-sheet out.png|--vfx-sheet out.png] [--frames N] [--step S]` — Render PNG, contact sheet, or H.264 MP4 via `renderer/render.py` + `ffmpeg`. `--view` picks `server` or `client:N`, `--resolution` sets the viewport, `--script` runs a scenario before capturing, `--overview` frames the whole 3D scene, `--debug-ui` draws GUI bounding boxes, `--no-telemetry` drops the status pill, `--no-hud` hides screen GUI in client captures. `--map-sheet` defaults to `--view server` (pure 3D map views) and labels its tiles `Overview`, `Top-Down`, `North`, `East`, `South`, `West`.
 - `rbxsim serve <project> [--port 0] [--players N] [--overlay DIR]... [--no-watch]` — Launch live browser Inspector & Luau console with automatic file-change hot-reload. Listens on 127.0.0.1 only and answers 403 to requests from other sites.
 - `rbxsim eval <project> [--dm server|client] (--code "..." | -f file.luau | --file file.luau) [--seconds S]` — Boot, advance `S` seconds, evaluate Luau inside the selected VM, and print the result.
@@ -79,6 +87,7 @@ Inside `scenario.luau` (`local ctx = ...; local sim = ctx.sim`):
 - `client:pressKey(keyCode, holdSec?)`, `client:keyDown("W")` + `sim:advance(...)` (drives avatar walking under `Custom` camera), `client:fireRemote(remote, ...)`, `client:eval(code, ...)`, `sim:evalServer(code, ...)` (`...` reaches the code as `...`; a failure returns `nil, message`)
 - ProximityPrompts answer `client:pressKey("E")` / `client:pressGamepad("ButtonX")` when the character is in reach and sees them; give a `HoldDuration` prompt that long a press. As in Roblox, a prompt in reach takes its key from ContextActionService actions, and UserInputService gets it with `gameProcessed` true. `client:triggerPrompt(name)` fires one from anywhere, also one the client made.
 - Camera: under `Custom` it follows the player from its current direction (`CameraMin/MaxZoomDistance` apply), and a game script's `CFrame` lasts one frame, as in Roblox. A camera set through `client:eval` stays until `CameraType` or `CameraSubject` is set. After a cutscene it returns to the player, so games with distance-based detail do more work per frame than on builds before 2026-12-23: take new performance baselines.
+- `ctx.capture(sim, "a.png", { view = "client:1" })` waits for the picture. `ctx.captureLater(...)` takes the same arguments, freezes the scene now and draws it while the scenario goes on: use it for several pictures. It returns nothing, the files are ready when the run ends, and a picture that cannot be drawn fails the run.
 - `sim:setCamera(pos, lookAt, fov?)` / `sim:clearCameraOverride()` — inspect any 3D angle cleanly across multi-angle contact sheets
 - `sim:setViewport(width, height)` and `sim:auditUI(clientIdx?, { viewport = Vector2.new(667, 375) })` update responsive layout listeners. Audits check safe areas, `small_touch_target`, `text_overflow`, `overlapping_text`, and `occluded_interactive`.
 - `sim:auditAnimation(rigModel, { frames = 30 })`, `sim:auditMap()`, `sim:auditVfx()`, `sim:getParticleStats()`, `sim:getSimGaps()`
@@ -95,8 +104,8 @@ When a game calls a Roblox property, signal, or service method that `rbxsim` doe
    - Missing Instance signal -> `events` table in `src/core/Instance.luau`
    - Missing Instance method -> `Methods:<Name>` in `src/core/Instance.luau`
    - Missing Service method/property -> `src/engine/Services.luau`
-2. Iterate fast with `RBXSIM_TIER=fast lune run tests/run_all.luau` (~10s), then run the full suite in parallel (`lune run tests/run_parallel.luau 6`, about a minute; `rbxsim selftest` runs the same tests one by one) and your game scenario.
-3. Commit cleanly to `rbxsim`, run `powershell -ExecutionPolicy Bypass -File sync-stable.ps1` (promotes to `~/.local/rbxsim-stable` + stamps `BUILD.json`), and if `SKILL.md` changed, copy `rbxsim\SKILL.md` to `~/.agents/skills/rbxsim/SKILL.md` so all harnesses stay in sync.
+2. Iterate fast with `RBXSIM_TIER=fast lune run tests/run_all.luau` (~10s), then your game scenario. When you do not promote, finish with the full suite in parallel (`lune run tests/run_parallel.luau 6`, about a minute; `rbxsim selftest` runs the same tests one by one).
+3. To promote, commit cleanly to `rbxsim` and let the promotion run the full suite, not you as well: it runs every test on that commit and changes nothing if one fails. Run `powershell -ExecutionPolicy Bypass -File sync-stable.ps1` (promotes to `~/.local/rbxsim-stable` + stamps `BUILD.json`), and if `SKILL.md` changed, copy `rbxsim\SKILL.md` to `~/.agents/skills/rbxsim/SKILL.md` so all harnesses stay in sync.
 
 ## Case-by-Case: When to Use `rbxsim` vs Studio / Blender
 
