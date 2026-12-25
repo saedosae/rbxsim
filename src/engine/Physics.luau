@@ -18,6 +18,7 @@ local Vector3 = D.Vector3
 local CFrame = D.CFrame
 local Enum = D.Enum
 local nativeVector = vector.create
+local componentsOf = CFrame.GetComponents
 
 local INF = math.huge
 local EPS = 1e-9
@@ -484,21 +485,22 @@ function Physics:_near(part, lo, hi)
 	local cf, size = props.CFrame, props.Size
 	if not cf or not size then return false end
 	local bounds = self:_partBounds(part,cf,size)
+	local a,b = bounds.min,bounds.max
 	local pad = 1e-5 * (1 + size.X + size.Y + size.Z + hi.X-lo.X + hi.Y-lo.Y + hi.Z-lo.Z)
-	return bounds.x1+pad>=lo.X and bounds.x0-pad<=hi.X and bounds.y1+pad>=lo.Y and bounds.y0-pad<=hi.Y
-		and bounds.z1+pad>=lo.Z and bounds.z0-pad<=hi.Z
+	return b.x+pad>=lo.X and a.x-pad<=hi.X and b.y+pad>=lo.Y and a.y-pad<=hi.Y and b.z+pad>=lo.Z and a.z-pad<=hi.Z
 end
 
 local function measure(bounds,cf,size)
-	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents()
+	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz
+	if getmetatable(cf) == CFrame then x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = componentsOf(cf)
+	else x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents() end
 	local sx,sy,sz = size.X,size.Y,size.Z
 	local a,b,c = sx/2,sy/2,sz/2
 	local ex = math.abs(xx)*a + math.abs(xy)*b + math.abs(xz)*c
 	local ey = math.abs(yx)*a + math.abs(yy)*b + math.abs(yz)*c
 	local ez = math.abs(zx)*a + math.abs(zy)*b + math.abs(zz)*c
-	local lo,hi = nativeVector(x-ex,y-ey,z-ez),nativeVector(x+ex,y+ey,z+ez)
+	bounds.min,bounds.max = nativeVector(x-ex,y-ey,z-ez),nativeVector(x+ex,y+ey,z+ez)
 	bounds.cf,bounds.size,bounds.pad = cf,size,1e-5*(sx+sy+sz)
-	bounds.x0,bounds.y0,bounds.z0,bounds.x1,bounds.y1,bounds.z1 = lo.x,lo.y,lo.z,hi.x,hi.y,hi.z
 	return bounds
 end
 
@@ -518,9 +520,8 @@ function Physics:_filterNear(list, known, lo, hi, visit)
 		elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
 			measure(bounds,cf,size)
 		end
-		local pad = span + bounds.pad
-		if bounds.x1+pad >= lx and bounds.x0-pad <= hx and bounds.y1+pad >= ly and bounds.y0-pad <= hy
-			and bounds.z1+pad >= lz and bounds.z0-pad <= hz then visit(part) end
+		local a, b, pad = bounds.min, bounds.max, span + bounds.pad
+		if b.x+pad >= lx and a.x-pad <= hx and b.y+pad >= ly and a.y-pad <= hy and b.z+pad >= lz and a.z-pad <= hz then visit(part) end
 	end
 end
 
@@ -567,17 +568,12 @@ local function cellKey(x,y,z)
 	if math.max(math.abs(x),math.abs(y),math.abs(z)) < 65536 then return (x*131072+y)*131072+z end
 	return x .. ":" .. y .. ":" .. z
 end
-local function cells(x0,y0,z0,x1,y1,z1,pad,limit,visit)
+local function cells(x0,y0,z0,x1,y1,z1,pad,limit)
 	local x,y,z = cell(x0-pad),cell(y0-pad),cell(z0-pad)
 	local a,b,c = cell(x1+pad),cell(y1+pad),cell(z1+pad)
 	local count = (a-x+1)*(b-y+1)*(c-z+1)
-	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return false end
-	for i=x,a do
-		for j=y,b do
-			for k=z,c do visit(cellKey(i,j,k)) end
-		end
-	end
-	return true
+	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return nil end
+	return x,y,z,a,b,c
 end
 
 -- Every part in traversal order, for the rare query too large for the grid.
@@ -602,10 +598,17 @@ local function candidates(index,lo,hi,anchoredOnly)
 		end
 	end
 	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
-	if not cells(lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z,pad,4096,function(key)
-		local list = index.grid[key]
-		if list then for _,p in list do visit(p) end end
-	end) then return allParts(index) end
+	local x,y,z,a,b,c = cells(lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z,pad,4096)
+	if not x then return allParts(index) end
+	local grid = index.grid
+	for i=x,a do
+		for j=y,b do
+			for k=z,c do
+				local list = grid[cellKey(i,j,k)]
+				if list then for _,p in list do visit(p) end end
+			end
+		end
+	end
 	if anchoredOnly then index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visit)
 	else index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visit) end
 	-- Restore workspace traversal order before applying MaxParts.
@@ -1217,13 +1220,22 @@ end
 function Physics:_settle(index,part)
 	index.shifted[part] = nil
 	if index.anchored[part] and not index.jointed[part] then
-		local size, keys = get(part,"Size"), {}
+		local size = get(part,"Size")
 		local bounds = self:_partBounds(part,get(part,"CFrame"),size)
-		if cells(bounds.x0,bounds.y0,bounds.z0,bounds.x1,bounds.y1,bounds.z1,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
-			local list = index.grid[key]
-			if list then table.insert(list,part) else index.grid[key] = {part} end
-			table.insert(keys,key)
-		end) then
+		local lo,hi = bounds.min,bounds.max
+		local x,y,z,a,b,c = cells(lo.x,lo.y,lo.z,hi.x,hi.y,hi.z,1e-5*(1+size.X+size.Y+size.Z),128)
+		if x then
+			local grid, keys = index.grid, {}
+			for i=x,a do
+				for j=y,b do
+					for k=z,c do
+						local key = cellKey(i,j,k)
+						local list = grid[key]
+						if list then table.insert(list,part) else grid[key] = {part} end
+						table.insert(keys,key)
+					end
+				end
+			end
 			index.static[part], index.movingSet[part] = keys, nil
 			return
 		end
