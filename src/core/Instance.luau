@@ -130,7 +130,7 @@ local function find(self, key, recursive, test)
 end
 
 local function ancestor(self, key, test)
-	local node = rawget(self, "__parent")
+	local node = self.Parent
 	while node do
 		if test(node, key) then return node end
 		node = rawget(node, "__parent")
@@ -154,7 +154,7 @@ function Methods:FindFirstAncestorOfClass(class) return ancestor(self, class, ex
 function Methods:FindFirstAncestorWhichIsA(class) return ancestor(self, class, Methods.IsA) end
 function Methods:GetActor() return self:FindFirstAncestorOfClass("Actor") end
 function Methods:IsDescendantOf(other)
-	local node = rawget(self, "__parent")
+	local node = self.Parent
 	while node do
 		if node == other then return true end
 		node = rawget(node, "__parent")
@@ -163,14 +163,14 @@ function Methods:IsDescendantOf(other)
 end
 function Methods:IsAncestorOf(other) return other:IsDescendantOf(self) end
 function Methods:GetFullName()
-	local depth, node = 1, rawget(self, "__parent")
+	local name, depth, node = self.Name, 1, self.Parent
 	while node and node.__className ~= "DataModel" do
 		depth += 1
 		node = rawget(node, "__parent")
 	end
 	local names = table.create(depth)
-	node = self
-	for i = depth, 1, -1 do
+	names[depth], node = name, self.Parent
+	for i = depth - 1, 1, -1 do
 		names[i] = node.__props.Name
 		node = rawget(node, "__parent")
 	end
@@ -613,7 +613,7 @@ local function destroy(self, doomed)
 			if not doomed or doomed[child] then destroy(child, doomed) end
 		end
 	end
-	if not stays and next(self.__tags) then
+	if not stays and next(self.__tags) ~= nil then
 		for _, tag in self:GetTags() do self:RemoveTag(tag) end
 	end
 	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
@@ -904,11 +904,9 @@ local function announceMove(self)
 	end
 end
 local function place(props, cf)
-	local old = props.CFrame
-	if rawequal(old, cf) and old == cf then return false end
+	if props.CFrame == cf then return false end
 	local position = cf.Position
-	if not rawequal(props.Position, position) then props.Position = position
-	elseif old == cf then return false end
+	if not rawequal(props.Position, position) then props.Position = position end
 	props.CFrame = cf
 	return true
 end
