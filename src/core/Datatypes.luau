@@ -1,3 +1,4 @@
+--!native
 local roblox = require("@lune/roblox")
 local datetime = require("@lune/datetime")
 local Api = require("./ApiSnapshot")
@@ -14,7 +15,7 @@ local function vectorClass(dim)
 	local new
 	if three then
 		function new(x, y, z)
-			local key = nativeVector(x or 0, y or 0, z or 0)
+			local key: vector = nativeVector(x or 0, y or 0, z or 0)
 			local hit = vectors[key]
 			if hit then return hit end
 			-- "+ 0" folds -0 into 0: both hash alike, so results must not depend on which came first.
@@ -101,9 +102,61 @@ end
 local native = roblox.CFrame
 local CFrame, Ray, Region3, Rect = {__type="CFrame"}, {__type="Ray"}, {__type="Region3"}, {__type="Rect"}
 D.CFrame, D.Ray, D.Region3, D.Rect = CFrame, Ray, Region3, Rect
-local wrappers = {CFrame=CFrame,Ray=Ray,Region3=Region3,Rect=Rect}
+local wrappers = {Ray=Ray,Region3=Region3,Rect=Rect}
 local function wrapped(class,raw)
 	return table.freeze(setmetatable({__raw=raw},class))
+end
+local zero: vector, one: vector = vector.zero, vector.one
+local infinite: vector, odd: vector, even: vector = one/0, nativeVector(-1,1,-1), nativeVector(1,-1,1)
+local xAxis: vector, yAxis: vector, zAxis: vector = nativeVector(1,0,0), nativeVector(0,1,0), nativeVector(0,0,1)
+local function affine(x: vector,y: vector,z: vector,p: vector)
+	local sum: vector = x+y+z+p
+	local total = sum.x+sum.y+sum.z
+	if total-total == 0 then return table.freeze(setmetatable({__x=x,__y=y,__z=z,__p=p},CFrame)) end
+	return table.freeze(setmetatable({__x=x,__y=y,__z=z,__p=p,__w=zero,__k=1},CFrame))
+end
+local function matrix(x: vector,y: vector,z: vector,p: vector,w: vector,k: number)
+	if k == 1 and w == zero and one/w == infinite then return affine(x,y,z,p) end
+	return table.freeze(setmetatable({__x=x,__y=y,__z=z,__p=p,__w=w,__k=k},CFrame))
+end
+local function product(ax: vector,ay: vector,az: vector,ap: vector,aw: vector,ak: number,bx: vector,by: vector,bz: vector,bp: vector,bw: vector,bk: number)
+	local k: vector = nativeVector(bk,0,0)*ak+(nativeVector(bp.z,0,0)*aw.z+(nativeVector(bp.y,0,0)*aw.y+nativeVector(bp.x,0,0)*aw.x))
+	return matrix(
+		bw.x*ap+(bx.z*az+(bx.y*ay+bx.x*ax)),
+		bw.y*ap+(by.z*az+(by.y*ay+by.x*ax)),
+		bw.z*ap+(bz.z*az+(bz.y*ay+bz.x*ax)),
+		bk*ap+(bp.z*az+(bp.y*ay+bp.x*ax)),
+		bw*ak+(nativeVector(bx.z,by.z,bz.z)*aw.z+(nativeVector(bx.y,by.y,bz.y)*aw.y+nativeVector(bx.x,by.x,bz.x)*aw.x)),
+		k.x)
+end
+local function minors(a: vector,b: vector)
+	return nativeVector(a.y,b.z,a.x)*nativeVector(b.z,a.x,b.y)-nativeVector(b.y,a.z,b.x)*nativeVector(a.z,b.x,a.y)
+end
+local function inverse(x: vector,y: vector,z: vector,p: vector,w: vector,k: number)
+	local a: vector, b: vector, c: vector = k*z-w.z*p, k*y-w.y*p, w.z*y-w.y*z
+	local d: vector, e: vector, f: vector = minors(z,p), minors(y,p), minors(y,z)
+	local xs: vector, xt: vector = nativeVector(x.y,x.x,x.x), nativeVector(x.z,x.z,x.y)
+	local at: vector, as: vector = nativeVector(a.z,a.z,a.y), nativeVector(a.y,a.x,a.x)
+	local r: vector = even*(w.y*d+(at*nativeVector(y.y,y.x,y.x)-as*nativeVector(y.z,y.z,y.y)))
+	local s: vector = odd*(w.x*d+(at*xs-as*xt))
+	local t: vector = even*(w.x*e+(nativeVector(b.z,b.z,b.y)*xs-nativeVector(b.y,b.x,b.x)*xt))
+	local u: vector = odd*(w.x*f+(nativeVector(c.z,c.z,c.y)*xs-nativeVector(c.y,c.x,c.x)*xt))
+	local q: vector = odd*(nativeVector(d.z,d.z,e.z)*nativeVector(y.z,x.z,x.z)+(nativeVector(d.x,d.x,e.x)*nativeVector(y.x,x.x,x.x)-nativeVector(d.y,d.y,e.y)*nativeVector(y.y,x.y,x.y)))
+	local n: vector = nativeVector(f.z,0,0)*x.z+(nativeVector(f.x,0,0)*x.x-nativeVector(f.y,0,0)*x.y)
+	local m: vector, l: vector = r*x, nativeVector(q.x,0,0)*w.x
+	local halves: vector = nativeVector(m.z+m.x,l.x+m.y,0)
+	local determinant: vector = nativeVector(halves.x+halves.y,0,0)
+	local scale: vector = nativeVector(1/determinant.x,0,0)
+	local corner: vector = scale.x*n
+	return nativeVector(r.x,s.x,t.x)*scale.x, nativeVector(r.y,s.y,t.y)*scale.x, nativeVector(r.z,s.z,t.z)*scale.x, scale.x*q, u*scale.x, corner.x
+end
+local function fromNative(source)
+	local x,y,z,a,b,c,d,e,f,g,h,i = source:GetComponents()
+	return affine(nativeVector(a,d,g),nativeVector(b,e,h),nativeVector(c,f,i),nativeVector(x,y,z))
+end
+local function toNative(cf)
+	local x: vector, y: vector, z: vector, p: vector = cf.__x,cf.__y,cf.__z,cf.__p
+	return native.new(p.x,p.y,p.z,x.x,y.x,z.x,x.y,y.y,z.y,x.z,y.z,z.z)
 end
 local enumItems = {}
 function D.fromRoblox(value)
@@ -111,6 +164,7 @@ function D.fromRoblox(value)
 	local kind = typeof(value)
 	if kind == "Vector3" then return V.new(value.X,value.Y,value.Z) end
 	if kind == "Vector2" then return V2.new(value.X,value.Y) end
+	if kind == "CFrame" then return fromNative(value) end
 	local class = wrappers[kind]
 	if class then return wrapped(class,value) end
 	-- Lune returns a fresh userdata per lookup; one identity makes EnumItems usable as table keys.
@@ -131,7 +185,8 @@ function D.toRoblox(value)
 	local mt = getmetatable(value)
 	if mt == V then return roblox.Vector3.new(value.X,value.Y,value.Z) end
 	if mt == V2 then return roblox.Vector2.new(value.X,value.Y) end
-	if mt == CFrame or mt == Ray or mt == Region3 or mt == Rect then return value.__raw end
+	if mt == CFrame then return toNative(value) end
+	if mt == Ray or mt == Region3 or mt == Rect then return value.__raw end
 	return value
 end
 local raw = D.toRoblox
@@ -152,28 +207,64 @@ for name,class in wrappers do
 end
 for class,methods in {
 	[Ray]={"ClosestPoint","Distance"}, [Region3]={"ExpandToGrid"},
-	[CFrame]={"Inverse","Lerp","Orthonormalize"},
+	[CFrame]={"Lerp","Orthonormalize"},
 } do
 	for _,key in methods do
-		class[key] = function(a,...) return D.fromRoblox(a.__raw[key](a.__raw,args(...))) end
+		class[key] = function(a,...)
+			local source = a.__raw
+			return D.fromRoblox(source[key](source,args(...)))
+		end
 	end
 end
--- Hot paths read the matrix once instead of converting a native Vector3 per call.
-local vectorOf = {
-	Position=function(x,y,z) return V.new(x,y,z) end,
-	RightVector=function(_,_,_,a,_,_,d,_,_,g) return V.new(a,d,g) end,
-	UpVector=function(_,_,_,_,b,_,_,e,_,_,h) return V.new(b,e,h) end,
-	LookVector=function(_,_,_,_,_,c,_,_,f,_,_,i) return V.new(-c,-f,-i) end,
-	ZVector=function(_,_,_,_,_,c,_,_,f,_,_,i) return V.new(c,f,i) end,
-}
-vectorOf.p, vectorOf.XVector, vectorOf.YVector = vectorOf.Position, vectorOf.RightVector, vectorOf.UpVector
-function CFrame.__index(self,key)
-	if CFrame[key] then return CFrame[key] end
-	local read = vectorOf[key]
-	local source = self.__raw
-	if read then return read(source:GetComponents()) end
-	return D.fromRoblox(source[aliases[key] or key])
+function CFrame.__eq(a,b)
+	local p,q
+	if type(a) == "table" and type(b) == "table" then p,q = a.__p,b.__p end
+	if not p or not q then return a.__raw == b.__raw end
+	if p ~= q or a.__x ~= b.__x or a.__y ~= b.__y or a.__z ~= b.__z then return false end
+	local v,w = rawget(a,"__w"),rawget(b,"__w")
+	if not v and not w then return true end
+	return (v or zero) == (w or zero) and (rawget(a,"__k") or 1) == (rawget(b,"__k") or 1)
 end
+function CFrame.__tostring(a) return tostring(a.__raw) end
+function CFrame.Inverse(a,...)
+	if getmetatable(a) == CFrame then return matrix(inverse(a.__x,a.__y,a.__z,a.__p,rawget(a,"__w") or zero,rawget(a,"__k") or 1)) end
+	return D.fromRoblox(a.__raw.Inverse(a.__raw,args(...)))
+end
+-- Hot paths read the columns instead of converting a native Vector3 per call.
+local function vectorFrom(key: vector) return vectors[key] or V.new(key.x,key.y,key.z) end
+local members = {
+	Position=function(self) return vectorFrom(self.__p) end,
+	RightVector=function(self) return vectorFrom(self.__x) end,
+	UpVector=function(self) return vectorFrom(self.__y) end,
+	LookVector=function(self)
+		local z: vector = self.__z
+		return V.new(-z.x,-z.y,-z.z)
+	end,
+	ZVector=function(self) return vectorFrom(self.__z) end,
+	X=function(self) return self.__p.x end,
+	Y=function(self) return self.__p.y end,
+	Z=function(self) return self.__p.z end,
+	Rotation=function(self)
+		local w = rawget(self,"__w")
+		return if w then matrix(self.__x,self.__y,self.__z,zero,w,1) else affine(self.__x,self.__y,self.__z,zero)
+	end,
+	__raw=toNative,
+}
+members.p, members.XVector, members.YVector = members.Position, members.RightVector, members.UpVector
+members.x, members.y, members.z = members.X, members.Y, members.Z
+function CFrame.__index(self,key)
+	local member = CFrame[key]
+	if member then return member end
+	local read = members[key]
+	if read then return read(self) end
+	return D.fromRoblox(toNative(self)[key])
+end
+function CFrame.GetComponents(a)
+	if getmetatable(a) ~= CFrame then return a.__raw.GetComponents(a.__raw) end
+	local x: vector, y: vector, z: vector, p: vector = a.__x,a.__y,a.__z,a.__p
+	return p.x,p.y,p.z,x.x,y.x,z.x,x.y,y.y,z.y,x.z,y.z,z.z
+end
+local components = CFrame.GetComponents
 local transforms = {
 	PointToWorldSpace=function(v,x,y,z,a,b,c,d,e,f,g,h,i)
 		local p,q,r = v.X,v.Y,v.Z
@@ -194,7 +285,8 @@ local transforms = {
 }
 for key,transform in transforms do
 	CFrame[key] = function(self,first,...)
-		local value = transform(D.fromRoblox(first),self.__raw:GetComponents())
+		first = D.fromRoblox(first)
+		local value = if getmetatable(self) == CFrame then transform(first,components(self)) else transform(first,self.__raw:GetComponents())
 		if select("#",...) == 0 then return value end
 		return value,CFrame[key](self,...)
 	end
@@ -202,12 +294,25 @@ end
 for _,key in {"ToWorldSpace","ToObjectSpace"} do
 	CFrame[key] = function(a,...)
 		local values = table.pack(...)
-		for i=1,values.n do values[i] = D.fromRoblox(a.__raw[key](a.__raw,raw(values[i]))) end
+		for i=1,values.n do
+			local b = D.fromRoblox(values[i])
+			if getmetatable(a) == CFrame and getmetatable(b) == CFrame then
+				local x,y,z,p,w,k = a.__x,a.__y,a.__z,a.__p,rawget(a,"__w") or zero,rawget(a,"__k") or 1
+				if key == "ToObjectSpace" then x,y,z,p,w,k = inverse(x,y,z,p,w,k) end
+				values[i] = product(x,y,z,p,w,k,b.__x,b.__y,b.__z,b.__p,rawget(b,"__w") or zero,rawget(b,"__k") or 1)
+			else
+				local source = a.__raw
+				values[i] = D.fromRoblox(source[key](source,raw(values[i])))
+			end
+		end
 		return table.unpack(values,1,values.n)
 	end
 end
-for _,key in {"ToEulerAnglesXYZ","ToEulerAnglesYXZ","ToOrientation","GetComponents"} do
-	CFrame[key] = function(a) return a.__raw[key](a.__raw) end
+for _,key in {"ToEulerAnglesXYZ","ToEulerAnglesYXZ","ToOrientation"} do
+	CFrame[key] = function(a)
+		local source = a.__raw
+		return source[key](source)
+	end
 end
 function CFrame:ToEulerAngles(order)
 	local name = if order then order.Name else "XYZ"
@@ -230,24 +335,57 @@ function CFrame:ToAxisAngle()
 	local axis,angle = self.__raw:ToAxisAngle()
 	return D.fromRoblox(axis),angle
 end
-function CFrame.__add(a,b) return wrapped(CFrame,a.__raw+raw(b)) end
-function CFrame.__sub(a,b) return wrapped(CFrame,a.__raw-raw(b)) end
+function CFrame.__add(a,b)
+	if getmetatable(a) == CFrame and (getmetatable(b) == V or typeof(b) == "Vector3") then
+		local p: vector, w = a.__p,rawget(a,"__w")
+		p = nativeVector(b.X,b.Y,b.Z)+p
+		return if w then matrix(a.__x,a.__y,a.__z,p,w,a.__k+0) else affine(a.__x,a.__y,a.__z,p)
+	end
+	return fromNative(a.__raw+raw(b))
+end
+function CFrame.__sub(a,b)
+	if getmetatable(a) == CFrame and (getmetatable(b) == V or typeof(b) == "Vector3") then
+		local p: vector, w = a.__p,rawget(a,"__w")
+		p -= nativeVector(b.X,b.Y,b.Z)
+		return if w then matrix(a.__x,a.__y,a.__z,p,w,a.__k) else affine(a.__x,a.__y,a.__z,p)
+	end
+	return fromNative(a.__raw-raw(b))
+end
 function CFrame.__mul(a,b)
-	b = D.fromRoblox(b)
 	local mt = getmetatable(b)
-	if mt == CFrame then return wrapped(CFrame,a.__raw*b.__raw) end
+	if getmetatable(a) == CFrame then
+		local ax: vector, ay: vector, az: vector, ap: vector = a.__x,a.__y,a.__z,a.__p
+		if mt == CFrame then
+			local bx: vector, by: vector, bz: vector, bp: vector = b.__x,b.__y,b.__z,b.__p
+			local aw,bw = rawget(a,"__w"),rawget(b,"__w")
+			if aw or bw then
+				return product(ax,ay,az,ap,aw or zero,rawget(a,"__k") or 1,bx,by,bz,bp,bw or zero,rawget(b,"__k") or 1)
+			end
+			local w: vector = ap*0
+			return affine(ax*bx.x+ay*bx.y+az*bx.z+w, ax*by.x+ay*by.y+az*by.z+w, ax*bz.x+ay*bz.y+az*bz.z+w, ax*bp.x+ay*bp.y+az*bp.z+ap)
+		elseif mt == V then
+			local p,q,r = b.X,b.Y,b.Z
+			return V.new(ap.x+ax.x*p+ay.x*q+az.x*r, ap.y+ax.y*p+ay.y*q+az.y*r, ap.z+ax.z*p+ay.z*q+az.z*r)
+		end
+	end
+	if type(b) == "userdata" then
+		b = D.fromRoblox(b)
+		mt = getmetatable(b)
+		if getmetatable(a) == CFrame and (mt == CFrame or mt == V) then return a*b end
+	end
+	if mt == CFrame then return fromNative(a.__raw*b.__raw) end
 	if mt == V then return transforms.PointToWorldSpace(b,a.__raw:GetComponents()) end
 	error("invalid argument #2 (Vector3 expected, got "..typeof(b)..")",2)
 end
-CFrame.identity = wrapped(CFrame,native.identity)
+CFrame.identity = affine(xAxis,yAxis,zAxis,zero)
 for _,key in {"Angles","fromOrientation","fromEulerAnglesXYZ","fromEulerAnglesYXZ","fromAxisAngle","fromMatrix"} do
 	local make = native[key]
 	CFrame[key] = function(...)
 		if select("#",...) == 3 then
 			local a,b,c = ...
-			if type(a) == "number" and type(b) == "number" and type(c) == "number" then return wrapped(CFrame,make(a,b,c)) end
+			if type(a) == "number" and type(b) == "number" and type(c) == "number" then return fromNative(make(a,b,c)) end
 		end
-		return wrapped(CFrame,make(args(...)))
+		return fromNative(make(args(...)))
 	end
 end
 function CFrame.fromRotationBetweenVectors(from,to)
@@ -261,10 +399,10 @@ function CFrame.fromRotationBetweenVectors(from,to)
 end
 function CFrame.fromEulerAngles(x,y,z,order)
 	if not order or order.Name=="XYZ" then return CFrame.Angles(x,y,z) end
-	local angles = {X=native.Angles(x,0,0),Y=native.Angles(0,y,0),Z=native.Angles(0,0,z)}
-	local result = native.identity
-	for axis in order.Name:gmatch(".") do result *= angles[axis] end
-	return wrapped(CFrame,result)
+	local angles = {X=fromNative(native.Angles(x,0,0)),Y=fromNative(native.Angles(0,y,0)),Z=fromNative(native.Angles(0,0,z))}
+	local result = CFrame.identity
+	for axis in order.Name:gmatch(".") do result = if angles[axis] then result*angles[axis] else native.identity*angles[axis] end
+	return result
 end
 function CFrame.lookAt(at,target,up)
 	at,target,up = D.fromRoblox(at),D.fromRoblox(target),D.fromRoblox(up)
@@ -281,16 +419,16 @@ function CFrame.lookAlong(at,dir,up) return CFrame.lookAt(at,D.fromRoblox(at)+D.
 function CFrame.new(...)
 	if select("#",...) == 3 then
 		local x,y,z = ...
-		if type(x) == "number" and type(y) == "number" and type(z) == "number" then return wrapped(CFrame,native.new(x,y,z)) end
+		if type(x) == "number" and type(y) == "number" and type(z) == "number" then return affine(xAxis,yAxis,zAxis,nativeVector(x,y,z)) end
 	end
 	if select("#",...)==2 and D.typeof((...))=="Vector3" and D.typeof(select(2,...))=="Vector3" then
 		return CFrame.lookAt(...)
 	end
 	local first = ...
 	if select("#",...) == 1 and getmetatable(first) == V then
-		return wrapped(CFrame,native.new(first.X,first.Y,first.Z))
+		return affine(xAxis,yAxis,zAxis,nativeVector(first.X,first.Y,first.Z))
 	end
-	return wrapped(CFrame,native.new(args(...)))
+	return fromNative(native.new(args(...)))
 end
 
 local function lookup(obj, key) return obj[key] end
