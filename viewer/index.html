@@ -58,6 +58,7 @@
   #toolbar .sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
   #toolbar .stat { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   #toolbar .stat b { color: var(--text); font-weight: 600; }
+  #statGeom { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; }
   #errorBadge { background: var(--red); color: #fff; border-radius: 10px; padding: 0 7px; font-weight: 700; }
   #errorBadge.zero { background: #33403a; color: var(--green); }
 
@@ -220,6 +221,7 @@
     <button id="btnRemovePlayer" title="Remove player">− Player</button>
     <span class="sep"></span>
     <button id="btnUiDebug" title="Toggle UI debug overlays">UI Debug</button>
+    <button id="btnGeomHighlight" title="Highlight geometry issues (Alt+G)" aria-pressed="false">Geom</button>
     <button id="btnOrbit" title="FreeCam (drag look, wheel dolly, WASD/Q/E move)">FreeCam Orbit</button>
     <button id="btnOverview" title="Frame entire 3D scene in FreeCam (Alt+O)">Overview</button>
     <button id="btnResetCam" title="Reset camera to game view (Alt+R)">Reset Cam</button>
@@ -227,6 +229,7 @@
     <span class="sep"></span>
     <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
     <span class="stat" id="statFx" hidden></span>
+    <span class="stat" id="statGeom" hidden></span>
     <span class="stat">players=<b id="statPlayers">0</b></span>
     <span class="stat"><span id="errorBadge" class="zero">errs 0</span></span>
     <span class="stat"><span id="reloadBadge" style="display:none; padding:1px 7px; border-radius:10px; font-weight:600;"></span></span>
@@ -365,6 +368,8 @@ const App = {
   activeView: null,
   views: [],
   uiDebug: false,
+  geomHighlight: false,
+  geomBuffers: null,
   orbit: false,
   yaw: 0, pitch: 0,
   freeCam: null,
@@ -597,6 +602,13 @@ function render(canvas, snap, cam, w, h) {
   for (const h of arr(fx.highlights)) {
     if (h.fillTransparency < 1) for (const id of h.parts) highlightFill.set(id, h.fill);
   }
+  const geomOverlay = App.geomHighlight ? snap.geomOverlay : null;
+  const componentClips = geomOverlay ? arr(geomOverlay.componentClipParts) : null;
+  const turntableClips = geomOverlay ? arr(geomOverlay.turntableClipParts) : null;
+  if (geomOverlay) {
+    for (const id of componentClips) highlightFill.set(id, [1, 0.15, 0.18]);
+    for (const id of turntableClips) highlightFill.set(id, [0.1, 0.9, 1]);
+  }
   const lights = arr(snap.lights ?? fx.lights).slice(0, 64).map((source) => {
     const boost = ["PointLight", "SpotLight"].includes(source.kind ?? "PointLight") ? night : 0;
     return {
@@ -710,6 +722,19 @@ function render(canvas, snap, cam, w, h) {
   const zbuf = App.zbuf; zbuf.fill(0);
   const pickZ = App.pickZ; pickZ.fill(0);
   const pickBuf = App.pickBuf; pickBuf.fill(0);
+  let partIdBuf, nbuf, zfightMask;
+  if (App.geomHighlight) {
+    const pixels = w * h;
+    if (App.geomBuffers?.partIdBuf.length !== pixels) {
+      App.geomBuffers = {
+        partIdBuf: new Int32Array(pixels),
+        nbuf: new Float32Array(pixels * 3),
+        zfightMask: new Uint8Array(pixels)
+      };
+    }
+    ({ partIdBuf, nbuf, zfightMask } = App.geomBuffers);
+    zfightMask.fill(0);
+  }
   App.pickIds = [null];
   const img = ctx.getImageData(0, 0, w, h);
   const data = img.data;
@@ -771,7 +796,26 @@ function render(canvas, snap, cam, w, h) {
     ];
   }
 
-  function rasterTriOpaque(v0, v1, v2, rgb, pickIdx, emissive) {
+  function trackGeomDepth(idx, invz, subz, partId, nx, ny, nz) {
+    const offset = idx * 3;
+    let nearTie = false;
+    if (subz > 0 && partIdBuf[idx] !== partId &&
+        nx * nbuf[offset] + ny * nbuf[offset + 1] + nz * nbuf[offset + 2] > 0.999) {
+      const z = 1 / invz, zOld = 1 / subz;
+      const gapAtDepth = Math.max(0.015, 0.002 * Math.min(z, zOld));
+      nearTie = Math.abs(z - zOld) < gapAtDepth;
+    }
+    if (nearTie) zfightMask[idx] = 1;
+    if (invz > subz) {
+      partIdBuf[idx] = partId;
+      nbuf[offset] = nx;
+      nbuf[offset + 1] = ny;
+      nbuf[offset + 2] = nz;
+      if (!nearTie) zfightMask[idx] = 0;
+    }
+  }
+
+  function rasterTriOpaque(v0, v1, v2, rgb, pickIdx, emissive, partId, normal) {
     const x0 = v0[0], y0 = v0[1], w0 = v0[2];
     let x1 = v1[0], y1 = v1[1], w1 = v1[2];
     let x2 = v2[0], y2 = v2[1], w2 = v2[2];
@@ -804,7 +848,9 @@ function render(canvas, snap, cam, w, h) {
         if (e0 >= 0 && e1 >= 0 && e2 >= 0) {
           const invz = Math.fround((e0 * w0 + e1 * w1 + e2 * w2) * invA);
           const idx = rowBase + px;
-          if (invz > zbuf[idx]) {
+          const subz = zbuf[idx];
+          if (zfightMask) trackGeomDepth(idx, invz, subz, partId, normal[0], normal[1], normal[2]);
+          if (invz > subz) {
             zbuf[idx] = invz;
             const o = idx * 4;
             data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
@@ -946,7 +992,7 @@ function render(canvas, snap, cam, w, h) {
     }
   }
 
-  function rasterBall(px, py, rad, depth, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, isOpaque, emissive) {
+  function rasterBall(px, py, rad, depth, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, isOpaque, emissive, partId) {
     const minx = Math.max(0, Math.floor(px - rad - 1));
     const maxx = Math.min(w - 1, Math.ceil(px + rad + 1));
     const miny = Math.max(0, Math.floor(py - rad - 1));
@@ -968,7 +1014,9 @@ function render(canvas, snap, cam, w, h) {
         const dzNorm = Math.sqrt(Math.max(0, 1 - r2 * invRr));
         const invz = Math.fround(1 / Math.max(NEAR, depth - worldRad * dzNorm));
         const idx = rowBase + pxx;
-        if (invz <= zbuf[idx]) continue;
+        const subz = zbuf[idx];
+        if (zfightMask && isOpaque) trackGeomDepth(idx, invz, subz, partId, dx / rad, -dy / rad, -dzNorm);
+        if (invz <= subz) continue;
         let crgb = colRgb;
         if (r2 >= rimMin2) crgb = outRgb;
         else if ((dx - ox) * (dx - ox) + sdy2 <= sr2) crgb = specRgb;
@@ -1066,7 +1114,8 @@ function render(canvas, snap, cam, w, h) {
 
   const tanHalfH = tanHalfV * w / h;
   const secH = Math.hypot(1, tanHalfH), secV = Math.hypot(1, tanHalfV);
-  for (const part of parts) {
+  for (let partId = 0; partId < parts.length; partId++) {
+    const part = parts[partId];
     if (!part || !part.pos) continue;
     const pos = part.pos;
     const meshShape = part.mesh && MESH_SHAPES[part.mesh.kind];
@@ -1113,7 +1162,7 @@ function render(canvas, snap, cam, w, h) {
       let ox = 0, oy = 0;
       if (sl > 1e-6) { ox = sxl / sl * rad * 0.35; oy = -syl / sl * rad * 0.35; }
       if (isOpaque) {
-        rasterBall(pc.x, pc.y, rad, pc.depth, worldRad, colRgb, 1, outRgb, specRgb, ox, oy, pickIdx, true, emissive);
+        rasterBall(pc.x, pc.y, rad, pc.depth, worldRad, colRgb, 1, outRgb, specRgb, ox, oy, pickIdx, true, emissive, partId);
       } else {
         transFaces.push({ depth: pc.depth, kind: "ball", px: pc.x, py: pc.y, rad, worldRad, colRgb, alpha, outRgb, specRgb, ox, oy, pickIdx, emissive });
       }
@@ -1154,8 +1203,9 @@ function render(canvas, snap, cam, w, h) {
       const outRgb = smooth || (emissive && !hl) ? null : to255(hl || mul3(tlit, 0.35));
       const slope = faceSlope(verts);
       if (isOpaque) {
+        const normal = zfightMask ? [dot3(n, cam.right), dot3(n, cam.up), dot3(n, cam.look)] : null;
         for (let i = 1; i < verts.length - 1; i++) {
-          rasterTriOpaque(verts[0], verts[i], verts[i + 1], rgb, pickIdx, emissive);
+          rasterTriOpaque(verts[0], verts[i], verts[i + 1], rgb, pickIdx, emissive, partId, normal);
         }
         if (outRgb) {
           for (let k = 0; k < verts.length; k++) {
@@ -1256,6 +1306,26 @@ function render(canvas, snap, cam, w, h) {
     else if (f.kind === "beam") rasterBeam(f.p1, f.p2, f.width, f.rgb, f.core, f.alpha);
     else if (f.kind === "particles") rasterParticles(f.dots, f.depth, f.rgb, f.alpha);
     else if (f.kind === "sprite") rasterSprite(f.pr, f.radius, f.rgb, f.alpha, f.shape, f.angle, f.additive);
+  }
+  if (zfightMask) {
+    let fights = 0;
+    for (let idx = 0; idx < zfightMask.length; idx++) {
+      if (!zfightMask[idx]) continue;
+      const checker = (((idx % w) >> 2) + (Math.floor(idx / w) >> 2)) & 1;
+      const offset = idx * 4;
+      data[offset] = checker ? 40 : 255;
+      data[offset + 1] = 0;
+      data[offset + 2] = checker ? 40 : 210;
+      data[offset + 3] = 255;
+      fights++;
+    }
+    const stat = $("statGeom");
+    const count = fights + " Z-fight px";
+    stat.textContent = geomOverlay
+      ? count + " · " + componentClips.length + " component · " + turntableClips.length + " turntable"
+      : count + " · Loading clip audit";
+    stat.title = typeof geomOverlay?.summary === "string" ? geomOverlay.summary
+      : "Magenta Z-fights, red component clips, cyan turntable clips. Clip counts are parts.";
   }
   ctx.putImageData(img, 0, 0);
   if (emission) {
@@ -1735,6 +1805,7 @@ function flashReloaded() {
 
 /* --------------------------- polling (serialized, no overlaps) --------------------------- */
 let stateInFlight = null, snapInFlight = false, logsInFlight = false;
+let snapRefreshQueued = false;
 function pollState() {
   stateInFlight ||= refreshState().finally(() => { stateInFlight = null; });
   return stateInFlight;
@@ -1815,12 +1886,16 @@ async function refreshState() {
 async function pollSnapshot(force) {
   if (!App.activeView) return;
   if (!force && typeof document !== "undefined" && document.hidden) return;
-  if (snapInFlight) return;
+  if (snapInFlight) {
+    if (force) snapRefreshQueued = true;
+    return;
+  }
   snapInFlight = true;
+  const targetView = App.activeView;
+  const geomHighlight = App.geomHighlight;
   try {
-    const targetView = App.activeView;
-    const snap = await api("/api/snapshot?view=" + encodeURIComponent(targetView));
-    if (App.activeView !== targetView) return;
+    const snap = await api("/api/snapshot?view=" + encodeURIComponent(targetView) + (geomHighlight ? "&geom=1" : ""));
+    if (App.activeView !== targetView || App.geomHighlight !== geomHighlight) return;
     const prev = App.snap && App.snap.meta;
     const nextM = snap && snap.meta;
     const changed = !prev || !nextM ||
@@ -1828,7 +1903,8 @@ async function pollSnapshot(force) {
       prev.view !== nextM.view || prev.instanceCount !== nextM.instanceCount ||
       prev.errorCount !== nextM.errorCount ||
       arr(App.snap && App.snap.parts).length !== arr(snap && snap.parts).length ||
-      arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length;
+      arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length ||
+      (geomHighlight && JSON.stringify(App.snap?.geomOverlay) !== JSON.stringify(snap.geomOverlay));
     App.snap = snap;
     const stats = snap.particleStats;
     const fx = $("statFx");
@@ -1840,8 +1916,15 @@ async function pollSnapshot(force) {
     if (changed || force) App.dirty = true;
   } catch (e) {
     if (!App.snap) { App.statusMsg = "Snapshot error: " + e.message; App.dirty = true; }
+    if (geomHighlight && App.geomHighlight && App.activeView === targetView && !App.snap?.geomOverlay) {
+      $("statGeom").textContent = "Clip audit unavailable";
+    }
   } finally {
     snapInFlight = false;
+    if (snapRefreshQueued) {
+      snapRefreshQueued = false;
+      await pollSnapshot(true);
+    }
   }
 }
 async function pollLogs() {
@@ -1908,6 +1991,17 @@ $("speedSel").onchange = (e) => post("/api/control", { action: "speed", speed: p
 $("btnAddPlayer").onclick = async () => { await post("/api/control", { action: "addPlayer" }); refreshNow(); loadTree(); };
 $("btnRemovePlayer").onclick = async () => { await post("/api/control", { action: "removePlayer" }); refreshNow(); loadTree(); };
 $("btnUiDebug").onclick = () => { App.uiDebug = !App.uiDebug; $("btnUiDebug").classList.toggle("active", App.uiDebug); App.dirty = true; };
+$("btnGeomHighlight").onclick = () => {
+  App.geomHighlight = !App.geomHighlight;
+  $("btnGeomHighlight").classList.toggle("active", App.geomHighlight);
+  $("btnGeomHighlight").setAttribute("aria-pressed", String(App.geomHighlight));
+  const stat = $("statGeom");
+  stat.hidden = !App.geomHighlight;
+  if (App.geomHighlight) stat.textContent = "Loading clip audit";
+  else App.geomBuffers = null;
+  App.dirty = true;
+  pollSnapshot(true);
+};
 $("btnOrbit").onclick = () => {
   App.orbit = !App.orbit;
   $("btnOrbit").classList.toggle("active", App.orbit);
@@ -1937,7 +2031,7 @@ $("btnSnap").onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }, "image/png");
   try {
-    const r = await post("/api/control", { action: "capture" });
+    const r = await post("/api/control" + (App.geomHighlight ? "?geom=1" : ""), { action: "capture" });
     const msg = r && r.ok && r.path ? "[snap] saved " + r.path : "[snap] server capture failed: " + ((r && r.error) || "unknown");
     console.log(msg);
     appendLog({ severity: r && r.ok ? "info" : "error", text: msg });
@@ -1948,7 +2042,7 @@ $("btnSnap").onclick = async () => {
 };
 
 /* Alt hotkeys: handled before keys are forwarded to the game, so they never clash with game bindings. */
-const ALT_HOTKEYS = { KeyP: "btnPlay", Period: "btnStep1", KeyO: "btnOverview", KeyR: "btnResetCam", KeyS: "btnSnap" };
+const ALT_HOTKEYS = { KeyP: "btnPlay", Period: "btnStep1", KeyO: "btnOverview", KeyR: "btnResetCam", KeyS: "btnSnap", KeyG: "btnGeomHighlight" };
 function handleHotkey(e) {
   if (!e.altKey || e.ctrlKey || e.metaKey) return false;
   const t = e.target;

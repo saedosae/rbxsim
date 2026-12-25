@@ -11,6 +11,7 @@ local Loader = require("../src/engine/ProjectLoader")
 local Scheduler = require("../src/core/Scheduler")
 local SimWorld = require("../src/engine/SimWorld")
 local TweenEngine = require("../src/engine/TweenEngine")
+local GeomAudit = require("../src/engine/GeomAudit")
 
 local Vector2, Vector3, Color3 = Datatypes.Vector2, Datatypes.Vector3, roblox.Color3
 local CFrame = Datatypes.CFrame
@@ -551,6 +552,56 @@ return function(t)
 			t.ok(window.avgStepMs >= 0 and window.maxStepMs >= window.p95StepMs)
 			sim:destroy()
 		end)
+	end)
+
+	t.test("Fingerprint.geom is deterministic, order independent and resolution aware", function()
+		local Fingerprint = require("../src/engine/Fingerprint")
+		local issue = { kind = "z_fight_coplanar", severity = "error", target = " Server.Workspace ",
+			nameA = "Workspace.Model.PartB", nameB = "Workspace.Model.PartA", detail = "area=1.000", idA = "7" }
+		local fp = Fingerprint.geom(issue)
+		t.eq(fp, "geom|Server.Workspace|z_fight_coplanar|Workspace.Model.PartA&Workspace.Model.PartB")
+		local swapped = table.clone(issue)
+		swapped.nameA, swapped.nameB, swapped.idA, swapped.detail = issue.nameB, issue.nameA, "99", "area=2.500"
+		t.eq(Fingerprint.geom(swapped), fp)
+
+		local wide, narrow = table.clone(issue), table.clone(issue)
+		wide.resolution, narrow.resolution = "1280x720", "667x375"
+		t.eq(Fingerprint.geom(wide), fp .. "|1280x720")
+		t.ok(Fingerprint.geom(wide) ~= Fingerprint.geom(narrow))
+
+		local warn = table.clone(issue)
+		warn.severity = "warning"
+		t.eq(Fingerprint.geom(warn), fp .. "|warning")
+
+		local span = { kind = "viewport_precision", severity = "error", scope = "viewport", detail = "span 0.300 < 0.40 studs" }
+		local drifted = table.clone(span)
+		drifted.detail = "span 0.310 < 0.40 studs"
+		t.eq(Fingerprint.geom(span), Fingerprint.geom(drifted))
+		t.eq(Fingerprint.geom({ part = "Model.Egg" }), "geom|Workspace|geom|Model.Egg")
+
+		local tagged = Fingerprint.tagGeomIssues({ table.clone(issue), table.clone(swapped) })
+		t.eq(tagged[1].fingerprint, fp)
+		t.eq(tagged[2].fingerprint, fp .. "#2")
+	end)
+
+	t.test("Fingerprint baselines round-trip geom and keep older files untracked", function()
+		local Fingerprint = require("../src/engine/Fingerprint")
+		local text = Fingerprint.serializeBaseline({}, {}, {}, { "geom|b", { fingerprint = "geom|a" }, "geom|b" })
+		local tracked = Fingerprint.parseBaseline(text)
+		t.eq(#tracked.geomEntries, 2)
+		t.eq(tracked.geomEntries[1].fingerprint, "geom|a")
+		t.ok(tracked.geom["geom|a"] ~= nil and tracked.geom["geom|b"] ~= nil)
+
+		local empty = Fingerprint.parseBaseline(Fingerprint.serializeBaseline({}, {}, {}, {}))
+		t.ok(empty.geom ~= nil and next(empty.geom) == nil)
+
+		t.ok(not Fingerprint.serializeBaseline({}, {}, {}):find('"geom"', 1, true))
+		local legacy = Fingerprint.parseBaseline('{"version":1,"ui":[],"waits":[]}')
+		t.eq(legacy.geom, nil)
+
+		local bad, err = Fingerprint.parseBaseline('{"version":1,"ui":[],"waits":[],"geom":{"a":"b"}}')
+		t.eq(bad, nil)
+		t.contains(err, "'geom' must be an array")
 	end)
 
 	t.test("Fingerprint rejects non-array baselines and avoids #n collisions", function()
@@ -3396,4 +3447,523 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.eq(failed.ok, false)
 		t.ok(kindSet(failed).highlight_cap and kindSet(failed).frame_instances)
 	end)
+
+	t.test("GeomAudit: coplanar z-fighting, glass rules, duplicates, occlusion, SAT/MTV, cylinder/ball, meshes and parked budget", function()
+		local fight = GeomAudit.audit({
+			{ name = "A", x = 0, y = 0, z = 0, w = 4, h = 4, d = 4, color = "#FF0000" },
+			{ name = "B", x = 1, y = 0, z = 0, w = 4, h = 2, d = 4, color = "#00FF00" },
+		}, { mode = "world", gap = 0.04, detectUntaggedClips = false })
+		t.eq(fight.ok, false)
+		t.eq(fight.counts.z_fight_coplanar, 1)
+
+		local sameLook = GeomAudit.audit({
+			{ name = "A", x = 0, y = 0, z = 0, w = 4, h = 4, d = 4, color = "#FF0000" },
+			{ name = "B", x = 1, y = 0, z = 0, w = 4, h = 2, d = 4, color = "#FF0000" },
+		}, { mode = "world", gap = 0.04, detectUntaggedClips = false })
+		t.eq(sameLook.ok, true)
+		t.eq(sameLook.warnings, 1)
+
+		local flush = GeomAudit.audit({
+			{ name = "L", x = 0, y = 0, z = 0, w = 2, h = 2, d = 2, color = "#FF0000" },
+			{ name = "R", x = 2, y = 0, z = 0, w = 2, h = 1.8, d = 1.8, color = "#00FF00" },
+		}, { mode = "world", gap = 0.04 })
+		t.eq(flush.ok, true)
+		t.eq(flush.counts.z_fight_coplanar, 0)
+
+		local glassOnFloor = GeomAudit.audit({
+			{ name = "Floor", x = 0, y = 0, z = 0, w = 10, h = 1, d = 10, color = "#444444" },
+			{ name = "Win", x = 0, y = 2.5, z = 0, w = 4, h = 4, d = 0.4, alpha = 0.5, material = "Glass", color = "#88EEFF" },
+		}, { mode = "world", gap = 0.04 })
+		t.eq(glassOnFloor.counts.z_fight_transparent, 0)
+
+		local glassPair = GeomAudit.audit({
+			{ name = "P1", component = "A", x = 0, y = 0, z = 0, w = 2, h = 2, d = 2, alpha = 0.5, material = "Glass", color = "#88EEFF" },
+			{ name = "P2", component = "B", x = 2, y = 0, z = 0, w = 2, h = 1.6, d = 1.6, alpha = 0.5, material = "Glass", color = "#88EEFF" },
+		}, { mode = "world", gap = 0.04 })
+		t.eq(glassPair.ok, false)
+		t.eq(glassPair.counts.z_fight_transparent, 1)
+
+		local wedges = GeomAudit.audit({
+			{ name = "W1", shape = "wedge", x = 0, y = 0, z = 0, w = 4, h = 4, d = 4, yaw = 0, color = "#AA4444" },
+			{ name = "W2", shape = "wedge", x = 0, y = 0, z = 0, w = 4, h = 4, d = 4, yaw = 180, roll = 180, color = "#44AA44" },
+		}, { mode = "world", detectUntaggedClips = false })
+		t.eq(wedges.counts.duplicate_part, 0)
+
+		local partialOcc = GeomAudit.audit({
+			{ name = "Floor", x = 0, y = 0, z = 0, w = 20, h = 2, d = 20, color = "#444444" },
+			{ name = "Inlay", x = 0, y = 0, z = 0, w = 8, h = 2, d = 8, color = "#DD2222" },
+			{ name = "Post", x = 0, y = 1.5, z = 0, w = 0.4, h = 1.1, d = 0.4, color = "#2222DD" },
+		}, { mode = "world", gap = 0.03, detectUntaggedClips = false })
+		t.eq(partialOcc.ok, false)
+		t.ok(partialOcc.counts.z_fight_coplanar >= 1)
+		t.eq(partialOcc.counts.buried_dead, 0)
+
+		local egg = { name = "Egg", component = "Egg", x = 0, y = 5, z = 0, w = 4, h = 6, d = 4, color = "#FFFFFF" }
+		local coin = { name = "Coin", component = "Coin", x = 1.5, y = 5, z = 0, w = 2, h = 4, d = 0.6, yaw = -14, color = "#FFC414" }
+		local clipRep = GeomAudit.audit({ egg, coin }, { mode = "viewport" })
+		t.eq(clipRep.counts.component_clip, 1)
+		local mtv = clipRep.findings[1].mtv
+		coin.x += mtv[1] * 1.02
+		coin.y += mtv[2] * 1.02
+		coin.z += mtv[3] * 1.02
+		t.eq(GeomAudit.audit({ egg, coin }, { mode = "viewport" }).counts.component_clip, 0)
+
+		local cylClean = GeomAudit.audit({
+			{ name = "Floor", component = "Floor", x = 0, y = -0.5, z = 0, w = 20, h = 1, d = 20, color = "#444444" },
+			{ name = "Barrel", component = "Barrel", shape = "cylinder", x = 0, y = 4.0, z = 0, w = 6, h = 8, d = 8, pitch = 22.5, color = "#885522" },
+		}, { mode = "world" })
+		t.eq(cylClean.counts.component_clip, 0)
+
+		local ballCyl = GeomAudit.audit({
+			{ name = "Cyl", component = "C", shape = "cylinder", x = 0, y = 0, z = 0, w = 4, h = 4, d = 4, color = "#AA4444" },
+			{ name = "Ball", component = "B", shape = "ball", x = 0, y = 3.0, z = 3.0, w = 4, h = 4, d = 4, color = "#44AA44" },
+		}, { mode = "world" })
+		t.eq(ballCyl.counts.component_clip, 0)
+
+		local camCf = CFrame.new(0, 0, 0)
+		local offFrustum = GeomAudit.audit({
+			{ name = "Off", x = 2.0, y = 0, z = -0.15, w = 0.2, h = 2, d = 0.1, color = "#FFFFFF" },
+		}, { mode = "viewport", cameraCf = camCf, nearPlaneZ = 0.1, cameraFov = 70 })
+		t.eq(offFrustum.counts.viewport_precision, 0)
+		local inView = GeomAudit.audit({
+			{ name = "Near", x = 0.08, y = 0, z = -0.15, w = 0.2, h = 2, d = 0.1, color = "#FFFFFF" },
+		}, { mode = "viewport", cameraCf = camCf, nearPlaneZ = 0.1, cameraFov = 70 })
+		t.eq(inView.ok, false)
+		t.ok(inView.counts.viewport_precision >= 1)
+
+		local barSweep = GeomAudit.auditTurntable(
+			{ { name = "ThinBar", x = 0, y = 2, z = 0, w = 8.0, h = 0.5, d = 0.2 } },
+			{ { name = "Post", x = 3.8, y = 2, z = 0.5, w = 0.25, h = 0.5, d = 0.25 } }
+		)
+		t.eq(barSweep.ok, false)
+		t.eq(barSweep.findings[1].kind, "turntable_clip")
+
+		local ctx, ws = makeEnv()
+		for k = 1, 5 do
+			local parked = Instance.new("Part", ctx)
+			parked.Name, parked.Size, parked.CFrame, parked.Parent = "Pool_" .. k, Vector3.new(2, 2, 2), CFrame.new(0, -2000, 0), ws
+		end
+		local smPart = Instance.new("Part", ctx)
+		smPart.Name, smPart.Size, smPart.CFrame, smPart.Parent = "SpecialCyl", Vector3.new(1, 2, 1), CFrame.new(10, 2, 0), ws
+		local sm = Instance.new("SpecialMesh", ctx)
+		sm.MeshType, sm.Scale, sm.Offset, sm.Parent = Enum.MeshType.Cylinder, Vector3.new(2, 3, 2), Vector3.new(0, 1, 0), smPart
+		local cmPart = Instance.new("Part", ctx)
+		cmPart.Name, cmPart.Size, cmPart.CFrame, cmPart.Parent = "UprightCyl", Vector3.new(1, 2, 1), CFrame.new(20, 2, 0), ws
+		local cm = Instance.new("CylinderMesh", ctx)
+		cm.Scale, cm.Offset, cm.Parent = Vector3.new(2, 3, 2), Vector3.new(0, 1, 0), cmPart
+		local extraA = Instance.new("Part", ctx)
+		extraA.Name, extraA.CFrame, extraA.Parent = "ExtraA", CFrame.new(30, 2, 0), ws
+		local extraB = Instance.new("Part", ctx)
+		extraB.Name, extraB.CFrame, extraB.Parent = "ExtraB", CFrame.new(40, 2, 0), ws
+
+		local solids, stats = GeomAudit.fromInstances(ws, { mode = "world", maxParts = 3 })
+		t.eq(stats.skippedParked, 5)
+		t.eq(#solids, 3)
+		t.eq(stats.skippedBudget, 1)
+		t.eq(stats.truncated, true)
+		t.eq(solids[1].shape, "cylinder")
+		t.near(solids[1].w, 2)
+		t.near(solids[1].h, 6)
+		t.near(solids[1].y, 3)
+		t.eq(solids[1].nonUniform, true)
+		t.eq(solids[2].shape, "cylinder")
+		t.near(solids[2].w, 6)
+		t.near(solids[2].h, 2)
+		t.near(solids[2].y, 3)
+		t.eq(stats.unsupported, 1)
+	end)
+
+	t.test("SceneAudits.hasBoxFaces rejects MeshPart/PartOperation/CylinderMesh and auditMap catches small inlays without false MeshPart hits", function()
+		local ctx, ws, physics = makeEnv()
+		local floor = part(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local _ = floor
+		local mp1 = Instance.new("MeshPart", ctx)
+		mp1.Anchored, mp1.Size, mp1.Position, mp1.Parent = true, Vector3.new(4, 4, 4), Vector3.new(0, 2, 0), ws
+		local mp2 = Instance.new("MeshPart", ctx)
+		mp2.Anchored, mp2.Size, mp2.Position, mp2.Parent = true, Vector3.new(4, 4, 4), Vector3.new(1, 2, 0), ws
+		local u1 = Instance.new("UnionOperation", ctx)
+		u1.Anchored, u1.Size, u1.Position, u1.Parent = true, Vector3.new(4, 4, 4), Vector3.new(15, 2, 0), ws
+		local u2 = Instance.new("UnionOperation", ctx)
+		u2.Anchored, u2.Size, u2.Position, u2.Parent = true, Vector3.new(4, 4, 4), Vector3.new(16, 2, 0), ws
+		local cylMeshPart = part(ctx, ws, "CylM", Vector3.new(30, 2, 0), Vector3.new(2, 4, 2))
+		Instance.new("CylinderMesh", ctx).Parent = cylMeshPart
+		local blockMeshPart = part(ctx, ws, "BlkM", Vector3.new(35, 2, 0), Vector3.new(2, 4, 2))
+		Instance.new("BlockMesh", ctx).Parent = blockMeshPart
+
+		t.eq(SceneAudits.hasBoxFaces(mp1), false)
+		t.eq(SceneAudits.hasBoxFaces(u1), false)
+		t.eq(SceneAudits.hasBoxFaces(cylMeshPart), false)
+		t.eq(SceneAudits.hasBoxFaces(blockMeshPart), true)
+
+		local clean = SceneAudits.auditMap(ws, physics)
+		t.eq(kindSet(clean).z_fighting, nil)
+		t.ok((clean.metrics.unsupportedGeometry or 0) >= 4)
+
+		local inlay = part(ctx, ws, "TrimStrip", Vector3.new(-20, -0.5, 0), Vector3.new(1, 1, 1))
+		inlay.Color = Color3.fromRGB(255, 40, 40)
+		local withInlay = SceneAudits.auditMap(ws, physics)
+		t.eq(kindSet(withInlay).z_fighting, 1)
+	end)
+
+	t.test("SimWorld:auditGeometry covers Server/Client/PlayerGui/Workspace ViewportFrames without truncation and runs responsively", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			run(sim, [[
+				local a = Instance.new("Part")
+				a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "FloorA", true, Vector3.new(8, 2, 8), CFrame.new(0, 1, 0), Color3.fromRGB(220, 40, 40)
+				a.Parent = workspace
+				local b = Instance.new("Part")
+				b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "InlayB", true, Vector3.new(2, 2, 2), CFrame.new(0, 1, 0), Color3.fromRGB(40, 220, 40)
+				b.Parent = workspace
+				local parked = Instance.new("Part")
+				parked.Name, parked.Anchored, parked.Size, parked.CFrame = "PoolPart", true, Vector3.new(2, 2, 2), CFrame.new(0, -1500, 0)
+				parked.Parent = workspace
+				local board = Instance.new("Part")
+				board.Name, board.Anchored, board.Size, board.CFrame = "Board", true, Vector3.new(6, 4, 1), CFrame.new(20, 3, 0)
+				board.Parent = workspace
+				local sg = Instance.new("SurfaceGui")
+				sg.Parent = board
+				local wvp = Instance.new("ViewportFrame")
+				wvp.Name = "WorldSurfaceVP"
+				wvp.Parent = sg
+				local wp = Instance.new("Part")
+				wp.Name, wp.Anchored, wp.Size, wp.CFrame = "SurfaceItem", true, Vector3.new(2, 2, 2), CFrame.new(0, 1, 0)
+				wp.Parent = wvp
+			]], 2)
+			run(sim, [[
+				local gui = Instance.new("ScreenGui")
+				gui.Name = "ShopGui"
+				gui.Parent = game.Players.LocalPlayer.PlayerGui
+				local bigVp = Instance.new("ViewportFrame")
+				bigVp.Name = "BigCatalogVP"
+				bigVp.Size = UDim2.fromOffset(300, 300)
+				local cam = Instance.new("Camera")
+				cam.FieldOfView = 60
+				cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 12), Vector3.new(0, 2, 0))
+				cam.Parent = bigVp
+				bigVp.CurrentCamera = cam
+				bigVp.Parent = gui
+				for i = 1, 270 do
+					local p = Instance.new("Part")
+					p.Name, p.Anchored, p.Size, p.CFrame = "Tile_" .. i, true, Vector3.new(0.4, 0.4, 0.4), CFrame.new((i % 20) * 1.2 - 10, 2 + math.floor(i / 20) * 1.2, 0)
+					p.Parent = bigVp
+				end
+				local z1 = Instance.new("Part")
+				z1.Name, z1.Anchored, z1.Size, z1.CFrame, z1.Color = "TailFightA", true, Vector3.new(2, 2, 2), CFrame.new(0, 2, 0), Color3.fromRGB(255, 0, 0)
+				z1.Parent = bigVp
+				local z2 = Instance.new("Part")
+				z2.Name, z2.Anchored, z2.Size, z2.CFrame, z2.Color = "TailFightB", true, Vector3.new(1, 2, 1), CFrame.new(0, 2, 0), Color3.fromRGB(0, 0, 255)
+				z2.Parent = bigVp
+
+				local respVp = Instance.new("ViewportFrame")
+				respVp.Name = "ResponsiveVP"
+				respVp.Size = UDim2.fromOffset(300, 300)
+				local rCam = Instance.new("Camera")
+				rCam.FieldOfView = 70
+				rCam.CFrame = CFrame.new(0, 0, 0)
+				rCam.Parent = respVp
+				respVp.CurrentCamera = rCam
+				respVp.Parent = gui
+				local rPart = Instance.new("Part")
+				rPart.Name, rPart.Anchored, rPart.Size, rPart.CFrame = "SidePanel", true, Vector3.new(0.2, 1, 0.1), CFrame.new(0.55, 0, -0.3)
+				rPart.Parent = respVp
+				local function syncSize()
+					if workspace.CurrentCamera.ViewportSize.X < 700 then
+						respVp.Size = UDim2.fromOffset(600, 120)
+					else
+						respVp.Size = UDim2.fromOffset(200, 300)
+					end
+				end
+				workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(syncSize)
+				syncSize()
+			]], 2, client)
+
+			local beforeDesc = sim:getProfile().getDescendants
+			local rep = sim:auditGeometry()
+			t.eq(sim:getProfile().getDescendants, beforeDesc, "auditGeometry must never increment profiler getDescendants")
+			t.eq(rep.ok, false)
+			t.eq(rep.viewportsPopulated, 3)
+			t.eq(rep.cameraUnavailable, 1)
+			t.ok(rep.skippedParked >= 2)
+			t.ok(rep.skippedViewport >= 2)
+			local bigTarget = nil
+			for _, tgt in rep.targets do
+				if string.find(tgt.title, "BigCatalogVP", 1, true) then
+					bigTarget = tgt
+				end
+			end
+			t.ok(bigTarget ~= nil)
+			t.eq(bigTarget.checked, 272, "must not truncate ViewportFrame at 256 parts")
+			t.ok(bigTarget.counts.z_fight_coplanar >= 1)
+
+			local _, desktopGeom = sim:auditUI(1, { viewport = Vector2.new(1280, 720), auditGeometry = true })
+			local _, phoneGeom = sim:auditUI(1, { viewport = Vector2.new(667, 375), auditGeometry = true })
+			local function hasNearPlane(g)
+				for _, f in g.issues do
+					if f.kind == "viewport_precision" and string.find(f.target or "", "ResponsiveVP", 1, true) then
+						return true
+					end
+				end
+				return false
+			end
+			t.eq(hasNearPlane(desktopGeom), false)
+			t.eq(hasNearPlane(phoneGeom), true, "wide aspect phone ViewportFrame must catch responsive near-plane clip before restore")
+			t.eq(client.viewport.X, 1280)
+
+			local _, devState, devGeom = sim:auditDevice(1, "phone_se", { auditGeometry = true })
+			t.eq(devState.viewport.X, 667)
+			t.eq(hasNearPlane(devGeom), true)
+			t.eq(client.viewport.X, 1280)
+		end)
+	end)
+
+	t.test("Studio GeomOverlay marks Workspace and ViewportFrame findings with Archivable=false, sanitizes stage clones, and clears cleanly", function()
+		sandbox({ players = 1 }, function(sim)
+			local client = sim:getClient(1)
+			run(sim, [[
+				local a = Instance.new("Part")
+				a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "BoxA", true, Vector3.new(4, 2, 4), CFrame.new(0, 1, 0), Color3.fromRGB(255, 0, 0)
+				a.Parent = workspace
+				local b = Instance.new("Part")
+				b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "BoxB", true, Vector3.new(2, 2, 2), CFrame.new(0, 1, 0), Color3.fromRGB(0, 255, 0)
+				b.Parent = workspace
+			]], 2)
+			run(sim, [[
+				local gui = Instance.new("ScreenGui")
+				gui.Parent = game.Players.LocalPlayer.PlayerGui
+				local vp = Instance.new("ViewportFrame")
+				vp.Name = "ShopPreview"
+				vp.Size = UDim2.fromOffset(240, 240)
+				local cam = Instance.new("Camera")
+				cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 8), Vector3.new(0, 1, 0))
+				cam.Parent = vp
+				vp.CurrentCamera = cam
+				vp.Parent = gui
+				local p1 = Instance.new("Part")
+				p1.Name, p1.Anchored, p1.CanCollide, p1.Size, p1.CFrame, p1.Color = "Base", false, true, Vector3.new(4, 2, 4), CFrame.new(0, 1, 0), Color3.fromRGB(255, 0, 0)
+				p1.Parent = vp
+				local s = Instance.new("Script")
+				s.Name = "ShouldStrip"
+				s.Parent = p1
+				local snd = Instance.new("Sound")
+				snd.Name = "StripSound"
+				snd.Parent = p1
+				local dec = Instance.new("Decal")
+				dec.Name = "KeepDecal"
+				dec.Parent = p1
+				local p2 = Instance.new("Part")
+				p2.Name, p2.Anchored, p2.Size, p2.CFrame, p2.Color = "Top", true, Vector3.new(2, 2, 2), CFrame.new(0, 1, 0), Color3.fromRGB(0, 0, 255)
+				p2.Parent = vp
+			]], 2, client)
+
+			local prevG = _G.__GeomAuditModule
+			_G.__GeomAuditModule = GeomAudit
+			local origEnv = {
+				workspace = client.workspace,
+				guiRoots = { client.services.StarterGui, client.playerGui, client.workspace },
+			}
+			local okRun, res = pcall(function()
+				local env = setmetatable({
+					Instance = { new = function(cls) return Instance.new(cls, client.ctx) end },
+					Vector3 = Vector3,
+					Vector2 = Vector2,
+					CFrame = CFrame,
+					Color3 = Color3,
+					UDim2 = roblox.UDim2,
+					Enum = Enum,
+					workspace = client.workspace,
+					game = client.game,
+				}, { __index = _G })
+				local overlayChunk = require("@lune/luau").load(fs.readFile("src/studio/GeomOverlay.luau"), {
+					debugName = "GeomOverlay.luau",
+					environment = env,
+				})()
+				local out = overlayChunk.runPlaySoloAudit(origEnv)
+				local folder = client.workspace:FindFirstChild("_GeomGuardOverlay")
+				t.ok(folder ~= nil and folder.Archivable == false)
+				local selBoxes, spherePins = 0, 0
+				for _, d in folder:_rawDescendants() do
+					t.eq(d.Archivable, false, "every overlay instance must be Archivable=false")
+					if d.ClassName == "SelectionBox" then selBoxes += 1 end
+					if d.ClassName == "SphereHandleAdornment" then
+						t.eq(d.AlwaysOnTop, true)
+						spherePins += 1
+					end
+				end
+				t.ok(selBoxes >= 2 and spherePins >= 1)
+				t.eq(#out.stages, 1)
+				t.eq(#out.stages[1].cameras, 4)
+				t.ok(out.stages[1].pivot ~= nil)
+				local stageModel = folder:FindFirstChild(out.stages[1].name)
+				t.ok(stageModel ~= nil)
+				local clonedBase = stageModel:FindFirstChild("Base")
+				t.ok(clonedBase ~= nil)
+				t.eq(clonedBase.Anchored, true)
+				t.eq(clonedBase.CanCollide, false)
+				t.eq(clonedBase.CanQuery, false)
+				t.eq(clonedBase.CanTouch, false)
+				t.eq(clonedBase:FindFirstChild("ShouldStrip"), nil)
+				t.eq(clonedBase:FindFirstChild("StripSound"), nil)
+				t.ok(clonedBase:FindFirstChild("KeepDecal") ~= nil)
+
+				local vp = client.playerGui:FindFirstChild("ShopPreview", true)
+				local neonMarkers, labels = 0, 0
+				for _, d in vp:_rawDescendants() do
+					if d.Name == "_GeomGuardMarker" then
+						t.eq(d.Archivable, false)
+						if d:IsA("BasePart") then neonMarkers += 1 end
+						if d:IsA("TextLabel") then labels += 1 end
+					end
+				end
+				t.ok(neonMarkers >= 1 and labels >= 1)
+
+				local origCf = client.workspace.CurrentCamera.CFrame
+				local cfA = overlayChunk.cameraNudgeFrame({ 0, 5, 10 }, { 0, 0, 0 }, 0, 50, origEnv)
+				local cfB = overlayChunk.cameraNudgeFrame({ 0, 5, 10 }, { 0, 0, 0 }, 0.005, 50, origEnv)
+				t.near((cfB.Position - cfA.Position).Magnitude, 0.005, 1e-4)
+				local rotCount = overlayChunk.rotateStageDeg(stageModel, out.stages[1].center, 0.5)
+				t.ok(rotCount >= 2)
+
+				overlayChunk.clearMarkers(origEnv)
+				t.eq(client.workspace:FindFirstChild("_GeomGuardOverlay"), nil)
+				t.eq(client.workspace.CurrentCamera.CFrame, origCf)
+				for _, root in origEnv.guiRoots do
+					for _, d in root:_rawDescendants() do
+						t.ok(d.Name ~= "_GeomGuardMarker", "clearMarkers must remove all _GeomGuardMarker instances")
+					end
+				end
+				return out
+			end)
+			_G.__GeomAuditModule = prevG
+			if not okRun then error(res, 0) end
+		end)
+	end)
+
+	t.test("GeomAudit review regressions: curved SAT, orbit envelope, SpawnLocation, Humanoid viewport, auditMap duplicates, dedup and budget", function()
+			local wb = GeomAudit.fromSolids({
+				{ name = "W", shape = "wedge", x = 0, y = 0, z = 0, w = 100, h = 2, d = 2 },
+				{ name = "B", shape = "ball", x = 0, y = 1.9, z = 1.48, w = 2, h = 2, d = 2 },
+			})
+			local gWB = GeomAudit.sat(wb[1], wb[2])
+			t.near(gWB, 0.02, 0.005)
+
+			local cb = GeomAudit.fromSolids({
+				{ name = "C", shape = "cylinder", x = 0, y = 0, z = 0, w = 4, h = 20, d = 20 },
+				{ name = "X", shape = "box", x = 0, y = 10.85, z = 5.96, w = 4, h = 2, d = 8 },
+			})
+			local gCB = GeomAudit.sat(cb[1], cb[2])
+			t.near(gCB, 0.0431, 0.005)
+
+			local bf = GeomAudit.fromSolids({
+				{ name = "B", shape = "ball", x = 0.207389582, y = 0, z = -0.42, w = 0.2, h = 0.2, d = 0.2 },
+			})
+			local rBF = GeomAudit.audit(bf, {
+				mode = "viewport",
+				cameraPos = { 0, 0, 0 },
+				cameraLook = { 0, 0, -1 },
+				cameraFov = 40,
+				cameraAspect = 1,
+				nearPlaneMin = 0.35,
+				nearPlaneZ = 0.1,
+			})
+			t.eq(rBF.errors, 0)
+
+			local rOrbit = GeomAudit.auditTurntable(
+				{
+					{ name = "Left", shape = "box", x = -5, y = 0, z = 0, w = 1, h = 1, d = 1 },
+					{ name = "Right", shape = "box", x = 5, y = 0, z = 0, w = 1, h = 1, d = 1 },
+				},
+				{
+					{ name = "OrbitMote", shape = "box", x = 1, y = 0, z = 0, w = 0.5, h = 0.5, d = 0.5, turntableStage = true, turntableOrbit = true },
+				}
+			)
+			t.eq(#rOrbit.findings, 0)
+
+			local ocStage, ocOrbit = GeomAudit.isStagePartName("OrbitalCannon")
+			t.eq(ocStage, false)
+			t.eq(ocOrbit, false)
+
+			local ctx, ws, physics = makeEnv()
+			local floor = part(ctx, ws, "Floor", Vector3.new(0, 0, 0), Vector3.new(30, 1, 30))
+			floor.Color = Color3.fromRGB(40, 40, 40)
+			local spawn = Instance.new("SpawnLocation", ctx)
+			spawn.Anchored, spawn.Size, spawn.CFrame, spawn.Color, spawn.Parent = true, Vector3.new(6, 1, 6), CFrame.new(0, 0, 0), Color3.fromRGB(220, 40, 40), ws
+			local dupA = part(ctx, ws, "DupA", Vector3.new(12, 4, 0), Vector3.new(4, 4, 4))
+			dupA.Color = Color3.fromRGB(255, 0, 0)
+			local dupB = part(ctx, ws, "DupB", Vector3.new(12, 4, 0), Vector3.new(4, 4, 4))
+			dupB.Color = Color3.fromRGB(0, 0, 255)
+			local mapRes = SceneAudits.auditMap(ws, physics)
+			local zfCount = 0
+			for _, iss in mapRes.issues do
+				if iss.kind == "z_fighting" then zfCount += 1 end
+			end
+			t.ok(zfCount >= 2, "auditMap must flag both flush SpawnLocation and duplicate box parts")
+
+			local sim, cleanup = bootEmpty({ players = 1 })
+			local okRun, errRun = pcall(function()
+				sim:evalServer([[
+					local a = Instance.new("Part")
+					a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "RepA", true, Vector3.new(4, 4, 1), CFrame.new(0, 5, 0), Color3.fromRGB(220, 40, 40)
+					a.Parent = workspace
+					local b = Instance.new("Part")
+					b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "RepB", true, Vector3.new(3, 3, 1), CFrame.new(0, 5, 0.005), Color3.fromRGB(40, 80, 220)
+					b.Parent = workspace
+				]])
+				sim:stepFrames(2)
+				local client = sim:getClient(1)
+				client:eval([[
+					local pg = game:GetService("Players").LocalPlayer.PlayerGui
+					local gui = Instance.new("ScreenGui")
+					gui.Name = "RigCardGui"
+					gui.Parent = pg
+					local vp = Instance.new("ViewportFrame")
+					vp.Name = "RigVP"
+					vp.Size = UDim2.fromOffset(200, 200)
+					vp.Parent = gui
+					local cam = Instance.new("Camera")
+					cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 8), Vector3.new(0, 1, 0))
+					cam.FieldOfView = 50
+					cam.Parent = vp
+					vp.CurrentCamera = cam
+					local wm = Instance.new("WorldModel")
+					wm.Parent = vp
+					local rig = Instance.new("Model")
+					rig.Name = "HeroRig"
+					rig.Parent = wm
+					Instance.new("Humanoid").Parent = rig
+					local torso = Instance.new("Part")
+					torso.Name, torso.Anchored, torso.Size, torso.CFrame, torso.Color = "Torso", true, Vector3.new(2, 2, 1), CFrame.new(0, 1, 0), Color3.fromRGB(200, 100, 30)
+					torso.Parent = rig
+					local arm = Instance.new("Part")
+					arm.Name, arm.Anchored, arm.Size, arm.CFrame, arm.Color = "RightArm", true, Vector3.new(1, 2, 1), CFrame.new(1.2, 1, 0), Color3.fromRGB(40, 160, 220)
+					arm.Parent = rig
+					local joint = Instance.new("Motor6D")
+					joint.Part0, joint.Part1, joint.Parent = torso, arm, torso
+					local stageNear = Instance.new("Part")
+					stageNear.Name, stageNear.Anchored, stageNear.Size, stageNear.CFrame = "StagePedestal", true, Vector3.new(2, 2, 2), CFrame.new(0, 2, 7.8)
+					stageNear.Parent = wm
+				]])
+				local rep = sim:auditGeometry()
+				t.eq(rep.viewportsPopulated, 1, "Humanoid rig inside ViewportFrame must be audited")
+				local repZfCount = 0
+				local hasStageNear = false
+				for _, iss in rep.issues do
+					if iss.kind == "z_fight_coplanar" and (iss.nameA == "Workspace.RepA" or iss.nameB == "Workspace.RepA") then
+						repZfCount += 1
+					end
+					if iss.kind == "viewport_precision" then
+						hasStageNear = true
+					end
+				end
+				t.eq(repZfCount, 1, "replicated Workspace defect must not be double-counted across Server and Client")
+				t.eq(hasStageNear, true, "single stage solid inside ViewportFrame must receive near-plane audit")
+
+				local truncRep = sim:auditGeometry({ maxParts = 1 })
+				t.eq(truncRep.truncated, true)
+				t.eq(truncRep.ok, false)
+				t.ok(truncRep.skippedBudget >= 1)
+			end)
+			cleanup()
+			if not okRun then error(errRun, 0) end
+		end)
 end
