@@ -1552,16 +1552,18 @@ function drawGui(ctx, g, w, h) {
       fs = Math.max(fs, Math.min(bh * 0.72, 96));
       fs = Math.max(8, Math.min(fs, bw / Math.max(1, text.length * 0.55), bh * 0.9));
     }
-    ctx.font = fs + "px Segoe UI, Arial, sans-serif";
+    const laid = g.textLayout;
+    ctx.font = (laid ? laid.em : fs) + "px Segoe UI, Arial, sans-serif";
     ctx.fillStyle = css01a(g.textColor || [0, 0, 0], tA);
     ctx.textBaseline = "middle";
-    const wrap = g.textWrapped ? wrapText(ctx, text, bw - 4) : [text];
-    const lh = fs * 1.2;
+    const wrap = laid ? laid.lines : g.textWrapped ? wrapText(ctx, text, bw - 4) : [text];
+    const lh = laid ? laid.step : fs * 1.2;
     const totalH = lh * wrap.length;
     let end = 0;
     wrap.forEach((full, i) => {
       let ln = full;
-      const tw = ctx.measureText(ln).width;
+      const width = laid && laid.widths[i] > 0 ? laid.widths[i] : undefined;
+      const tw = Math.min(ctx.measureText(ln).width, width ?? Infinity);
       if (g.maxGraphemes != null) {
         const split = (s) => Array.from(new Intl.Segmenter().segment(s), (part) => part.segment);
         const start = text.indexOf(full, end); // wrapped lines are consecutive slices of the text
@@ -1578,9 +1580,9 @@ function drawGui(ctx, g, w, h) {
       if (tsW > 0 && tsA > 0) {
         ctx.strokeStyle = css01a(g.textStrokeColor || [0, 0, 0], tsA);
         ctx.lineWidth = tsW * 2; ctx.lineJoin = "round";
-        ctx.strokeText(ln, tx, ty);
+        ctx.strokeText(ln, tx, ty, width);
       }
-      ctx.fillText(ln, tx, ty);
+      ctx.fillText(ln, tx, ty, width);
     });
     ctx.textBaseline = "alphabetic";
   }

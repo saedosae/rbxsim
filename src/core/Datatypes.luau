@@ -2,6 +2,7 @@
 local roblox = require("@lune/roblox")
 local datetime = require("@lune/datetime")
 local Api = require("./ApiSnapshot")
+local Fonts = require("./Fonts")
 local D = {}
 -- Roblox stores Vector3 as three 32-bit floats compared by value, so equal vectors are the
 -- same table key. Interning on Luau's native vector gives both; weak values keep it bounded.
@@ -890,6 +891,7 @@ function D.buildEnvDatatypes(scheduler, customTypes)
 		"TweenInfo","RaycastParams","OverlapParams","Random","DateTime","Content"} do
 		env[name] = D[name] or roblox[name]
 	end
+	env.Font = setmetatable({ fromEnum = Fonts.fromEnum }, { __index = roblox.Font })
 	-- Accept the sim Vector3, a Lune Vector3 and a native Luau vector alike.
 	local function xyz(v)
 		if type(v) == "number" then return v, v, v end

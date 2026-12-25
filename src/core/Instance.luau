@@ -1,6 +1,7 @@
 local D = require("./Datatypes")
 local r = require("@lune/roblox")
 local Types = require("./Types")
+local Fonts = require("./Fonts")
 local Signal = require("./Signal")
 local V, CF, E = D.Vector3, D.CFrame, D.Enum
 local Instance = {__type="Instance"}
@@ -859,6 +860,7 @@ local function writes(names)
 end
 local spatialKind = writes("Position Orientation Rotation Size Color BrickColor Velocity RotVelocity AssemblyLinearVelocity AssemblyAngularVelocity")
 local soundKind, scriptKind, guiKind, plainKind = writes("Playing IsPlaying"), writes("Enabled Disabled RunContext"), writes(""), writes("")
+local textKind = writes("Font FontFace")
 local setKinds = {}
 local function setKind(className)
 	local kind = setKinds[className]
@@ -866,6 +868,7 @@ local function setKind(className)
 		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then spatialKind
 			elseif Types.isA(className, "Sound") then soundKind
 			elseif Types.isA(className, "BaseScript") then scriptKind
+			elseif className == "TextLabel" or className == "TextButton" or className == "TextBox" then textKind
 			elseif isGui(className) then guiKind else plainKind
 		setKinds[className] = kind
 	end
@@ -923,7 +926,7 @@ function Methods:_rawSet(key, value, silent)
 		local old = props[key]
 		if item and rawequal(old, value) or old == value then return end
 		props[key] = value
-		if kind == guiKind then invalidate(self, key) end
+		if kind == guiKind or kind == textKind then invalidate(self, key) end
 		if silent then return end
 		replicate(self, "prop", key, value, old)
 		changed(self, key, value, old)
@@ -975,6 +978,8 @@ function Methods:_rawSet(key, value, silent)
 		twin, twinValue = if key == "Playing" then "IsPlaying" else "Playing", value
 	elseif kind == scriptKind and (key == "Enabled" or key == "Disabled") then
 		twin, twinValue = if key == "Enabled" then "Disabled" else "Enabled", not value
+	elseif kind == textKind and value ~= nil and (key == "Font" or key == "FontFace") then
+		twin, twinValue = if key == "Font" then "FontFace" else "Font", if key == "Font" then Fonts.fromEnum(value) else Fonts.toEnum(value)
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
 		rawset(self, "__userCFrame", true)
 	end
@@ -983,7 +988,7 @@ function Methods:_rawSet(key, value, silent)
 		if twinOld == twinValue then twin = nil else props[twin] = twinValue end
 	end
 	if not (kind == spatialKind and angleKeys[key]) then props[key] = value end
-	if kind == guiKind then invalidate(self, key) end
+	if kind == guiKind or kind == textKind then invalidate(self, key) end
 	if not silent then
 		replicate(self, "prop", key, value, old)
 		if moved then

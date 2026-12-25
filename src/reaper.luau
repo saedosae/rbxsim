@@ -17,3 +17,4 @@ end
 local fs = require("@lune/fs")
 local temp = process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp")
 pcall(fs.removeDir, temp .. "/rbxsim-runs/" .. tag)
+pcall(fs.removeFile, temp .. "/rbxsim-runs/" .. tag .. ".done")

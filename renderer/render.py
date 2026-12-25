@@ -195,6 +195,8 @@ FONT_CANDIDATES = [
     r"C:\Windows\Fonts\consola.ttf",
 ]
 
+SYMBOL_FONT = r"C:\Windows\Fonts\seguisym.ttf"
+
 _font_cache = threading.local()
 
 
@@ -217,6 +219,51 @@ def load_font(size):
     f = ImageFont.load_default()
     cache[size] = f
     return f
+
+
+def roblox_font_dir():
+    """Fonts of an installed Roblox, or None: other fonts are then stretched to the same widths."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "Versions")
+    try:
+        dirs = [os.path.join(base, name, "content", "fonts") for name in os.listdir(base)]
+        return max((d for d in dirs if os.path.isdir(os.path.join(d, "families"))), key=os.path.getmtime, default=None)
+    except OSError:
+        return None
+
+
+ROBLOX_FONTS = roblox_font_dir()
+
+
+def load_layout_font(layout):
+    """Font for a laid-out text, sized so that its widest line is as wide as in Roblox."""
+    lines, widths = _as_list(layout["lines"]), _as_list(layout["widths"])
+    at = max(range(len(widths)), key=widths.__getitem__)
+    size = max(1.0, float(layout["em"]))
+    # Roblox's fonts have no symbols or emoji; the system font has some of them.
+    own = ROBLOX_FONTS and all(ord(ch) < 0x250 for line in lines for ch in line)
+    path = os.path.join(ROBLOX_FONTS, layout["font"]) if own else None
+    if not path or not os.path.exists(path):
+        path = next((p for p in ([] if own else [SYMBOL_FONT]) + FONT_CANDIDATES if os.path.exists(p)), None)
+    if not path:
+        return load_font(size)
+    cache = getattr(_font_cache, "layouts", None)
+    if cache is None:
+        cache = _font_cache.layouts = {}
+
+    def face(px):
+        px = round(px, 1)
+        if (path, px) not in cache:
+            cache[path, px] = ImageFont.truetype(path, px)
+        return cache[path, px]
+
+    font = face(size)
+    for _ in range(4):  # letters are placed on whole pixels, so the width does not follow the size exactly
+        drawn = text_width(font, lines[at])
+        if drawn <= 0 or widths[at] <= 0 or abs(drawn - widths[at]) <= 1:
+            break
+        size = max(1.0, size * min(1.25, max(0.5, widths[at] / drawn)))
+        font = face(size)
+    return font
 
 
 def text_width(font, text):
@@ -1949,11 +1996,16 @@ class Renderer:
             text = str(g["text"])
             if g.get("richText"):
                 text = strip_richtext(text)
-            font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
-            rows = text.split("\n")
-            text_w = max(text_width(font, row) for row in rows)
-            half_w = max(half_w, min(text_w, canvas.width))
-            half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") or g.get("textScaled") else 0)))
+            layout = g.get("textLayout")
+            if layout:
+                half_w = max(half_w, min(max(_as_list(layout["widths"])), canvas.width))
+                half_h = max(half_h, float(layout["height"]))
+            else:
+                font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
+                rows = text.split("\n")
+                text_w = max(text_width(font, row) for row in rows)
+                half_w = max(half_w, min(text_w, canvas.width))
+                half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") or g.get("textScaled") else 0)))
         reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
                           + float(g.get("textStrokeThickness", 0))) + 4
         reach = min(reach, 2048)  # bounds the tile's memory for absurdly large objects
@@ -2060,12 +2112,19 @@ class Renderer:
             self._rounded(d, [x0, y0, x1, y1], max(2, radius), outline=(170, 190, 215, round(36 * image_alpha)), width=1)
 
         if text and t_a > 0:
-            fs = self._gui_font_size(tsize, tscaled, text, w, h)
-            font = load_font(fs)
-            max_w = max(10.0, w - 4.0)
-            lines = wrap_text(text, font, max_w) if twrap else text.split("\n")
-            lh = line_height(font)
-            total_h = lh * len(lines)
+            layout, drop = g.get("textLayout"), 0
+            if layout:
+                font, lines, lh = load_layout_font(layout), _as_list(layout["lines"]), float(layout["step"])
+                total_h = float(layout["height"])
+                drop = (total_h - (len(lines) - 1) * lh - line_height(font)) / 2.0
+                left, top, w, h = [float(v) for v in layout["area"]]
+                x0, y0 = x0 + left, y0 + top
+                x1, y1 = x0 + w, y0 + h
+            else:
+                font = load_font(self._gui_font_size(tsize, tscaled, text, w, h))
+                lines = wrap_text(text, font, max(10.0, w - 4.0)) if twrap else text.split("\n")
+                lh = line_height(font)
+                total_h = lh * len(lines)
             limit, end = g.get("maxGraphemes"), 0
             for i, ln in enumerate(lines):
                 tw = text_width(font, ln)
@@ -2081,6 +2140,7 @@ class Renderer:
                     ty = y1 - total_h + i * lh
                 else:
                     ty = y0 + (h - total_h) / 2.0 + i * lh
+                ty += drop
                 if limit is not None:
                     # Laid out from the full text above; only the glyphs past the limit are left out.
                     start = text.find(ln, end)  # wrapped lines are consecutive slices of the text

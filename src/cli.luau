@@ -17,7 +17,8 @@ local task = require("@lune/task")
 
 -- A game script with `while true do end` never gives control back, and a scenario that yields
 -- forever makes Lune exit 0 with no output. Neither can be seen from inside the process, so
--- simulation commands run in a child that must finish through `process.exit(code + DONE)`.
+-- simulation commands run in a child that must finish through `process.exit(code + DONE)` after writing its done file.
+-- The file is what tells our own exit from a scenario that calls `process.exit(64)` itself.
 local DONE = 64
 local DEFAULT_TIMEOUT = 600
 local CAPTURE_TIMEOUT = 3600 -- rendering a long MP4 is slow, not stuck
@@ -25,6 +26,10 @@ local SUPERVISED = { gate = true, diff = true, fuzz = true, inspect = true, boot
 
 -- If this supervisor is killed (by an agent's own time limit, say), nobody is left to stop a child
 -- stuck in a loop. src/reaper.luau waits on a pipe that closes when we die, then ends that child.
+local function doneFile(tag: string): string
+	return (process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp")) .. "/rbxsim-runs/" .. tag .. ".done"
+end
+
 local REAPER_DELAY = 2 -- most runs are over by then and never pay for it
 local function startReaper(program: string, tag: string): any
 	local source = string.gsub(string.gsub(debug.info(1, "s"), "\\", "/"), "[^/]*$", "")
@@ -35,7 +40,7 @@ end
 
 -- Runs a CLI child process, killing it after `seconds` (0 = never). Launch failures raise.
 -- Unless `finished` says the child reached its verdict, the reaper ends what it had started and removes its files.
-local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, finished: (number) -> boolean, onChunk: ((string, boolean) -> ())?): any
+local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, finished: (number, string) -> boolean, onChunk: ((string, boolean) -> ())?): any
 	local tag = string.format("rbxsim-run-%d-%d-%d", os.time(), math.random(1, 1e9), math.floor(os.clock() * 1e6) % 1e9)
 	args = table.clone(args)
 	table.insert(args, "--_run")
@@ -66,7 +71,9 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
 	pcall(task.cancel, reaperTimer)
-	if not timedOut and finished(status.code) then
+	local done = not timedOut and finished(status.code, tag)
+	pcall(fs.removeFile, doneFile(tag))
+	if done then
 		if reaper then pcall(function() reaper:kill() end) end
 	else
 		if not reaper then
@@ -89,7 +96,7 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
 	deadline = os.clock() + 15
 	while reaping and os.clock() < deadline do task.wait(0.01) end
-	return { code = status.code, timedOut = timedOut, stdout = table.concat(out.stdout), stderr = table.concat(out.stderr) }
+	return { code = status.code, done = done, timedOut = timedOut, stdout = table.concat(out.stdout), stderr = table.concat(out.stderr) }
 end
 
 local function timeoutSeconds(): number
@@ -100,8 +107,8 @@ local function timeoutSeconds(): number
 	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else default
 end
 
-local function hasVerdict(code: number): boolean
-	return code >= DONE and code < DONE + 8
+local function hasVerdict(code: number, tag: string): boolean
+	return code >= DONE and code < DONE + 8 and fs.isFile(doneFile(tag))
 end
 
 local function launchChild(args: { string }, seconds: number, onChunk: ((string, boolean) -> ())?): (boolean, any)
@@ -111,10 +118,11 @@ local function launchChild(args: { string }, seconds: number, onChunk: ((string,
 end
 
 local function verdictOf(res: any, seconds: number): (number?, string?)
-	if not res.timedOut and hasVerdict(res.code) then return res.code - DONE, nil end
+	if res.done then return res.code - DONE, nil end
 	return nil, if res.timedOut
 		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
 		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
+		elseif res.code >= DONE and res.code < DONE + 8 then string.format("a script ended the run itself with process.exit(%d)", res.code)
 		else string.format("run crashed (exit %d)", res.code)
 end
 
@@ -976,7 +984,9 @@ local function runTemp(): string
 		fs.writeDir(runs)
 		for _, name in fs.readDir(runs) do
 			local started = tonumber(string.match(name, "^rbxsim%-run%-(%d+)%-"))
-			if started and os.time() - started > 86400 then pcall(fs.removeDir, runs .. "/" .. name) end
+			if started and os.time() - started > 86400 then
+				pcall(if fs.isFile(runs .. "/" .. name) then fs.removeFile else fs.removeDir, runs .. "/" .. name)
+			end
 		end
 		local at = table.find(process.args, "--_run")
 		local folder = runs .. "/" .. (if at then process.args[at + 1] else string.format("rbxsim-run-%d-%d", os.time(), math.random(1, 1e9)))
@@ -1403,8 +1413,8 @@ function commands.capture(parsed): number
 	end
 	if parsed.opts.script then
 		local okScript, errScript = runScenario(parsed.opts.script, scenarioContext(SimWorld, projectPath, parsed, sim))
-		if not okScript then
-			error(errScript, 0)
+		if not okScript or errScript == false then
+			error(if okScript then "capture script returned false" else errScript, 0)
 		end
 	end
 	local actRes = applyActions(sim, parsed, fps)
@@ -3803,5 +3813,11 @@ if not finished then pcall(stdio.ewrite, tostring(exitCode) .. "\n") end
 if runFolder and (not finished or exitCode >= 0) then pcall(fs.removeDir, runFolder) end
 if not finished then process.exit(1) end
 if exitCode >= 0 then
+	local run = table.find(process.args, "--_run")
+	if run and table.find(process.args, "--_supervised") then
+		local path = doneFile(process.args[run + 1])
+		pcall(fs.writeDir, (string.gsub(path, "/[^/]*$", "")))
+		pcall(fs.writeFile, path, "")
+	end
 	process.exit(if table.find(process.args, "--_supervised") then exitCode + DONE else exitCode)
 end
