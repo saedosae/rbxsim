@@ -369,10 +369,10 @@ def test_specialmesh_sphere_and_cylinder_silhouettes():
 
 def test_batched_edges_match_one_by_one():
     def one_by_one(self):
-        for v0, v1, outline, slope in self.opaque_edges:
+        for v0, v1, face, slope in self.opaque_edges:
             pts = self._edge_pixels_visible(v0, v1, slope)
             if pts is not None:
-                self.rgba[pts[1], pts[0]] = (*outline, 255)
+                self.rgba[pts[1], pts[0]] = (*[int(v * 0.35) for v in self._face_color(face)], 255)
 
     rng = np.random.default_rng(7)
     parts = [floor(), wall()] + [
@@ -533,15 +533,20 @@ def test_opaque_triangles_match_plain_numpy():
     rgba, zbuf, glow = r.rgba.copy(), r.zbuf.copy(), np.zeros((300, 700, 3), dtype=np.uint8)
     xs, ys = np.arange(700)[None, :] + 0.5, np.arange(300)[:, None] + 0.5
     for i in range(300):
+        r.part_index = i
         spread = (3, 12, 60, 900)[i % 4]
         points = rng.uniform((-20, -20), (720, 320)) + rng.uniform(-spread, spread, (3, 2))
         if i % 3 == 0:
             points = np.round(points) + 0.5
         depth = [0.25] * 3 if i % 5 == 0 else rng.uniform(0.01, 5, 3)
         verts = [(float(x), float(y), float(w)) for (x, y), w in zip(points, depth)]
-        for _ in range(2):  # the second time every pixel ties with itself
+        for twice in range(2):  # the second time every pixel ties with itself
             color, emissive = tuple(int(c) for c in rng.integers(0, 256, 3)), i % 7 == 0
-            r._raster_tri_opaque(*verts, color, emissive)
+            face = r._face_id(twice)
+            r._raster_tri_opaque(*verts, face)
+            r.face_colors[face] = color
+            if emissive:
+                r.glowing.add(face)
             (x0, y0, w0), (x1, y1, w1), (x2, y2, w2) = verts
             area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
             if area < 0:
@@ -554,6 +559,7 @@ def test_opaque_triangles_match_plain_numpy():
             invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
             shown = (e0 >= 0) & (e1 >= 0) & (e2 >= 0) & (invz > zbuf)
             zbuf[shown], rgba[shown], glow[shown] = invz[shown], (*color, 255), color if emissive else 0
+    r._color_faces()
     assert np.array_equal(r.zbuf, zbuf), "depth differs"
     assert np.array_equal(r.rgba, rgba), "colour differs"
     assert np.array_equal(r.emissive, glow), "glow differs"

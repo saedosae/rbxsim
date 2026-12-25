@@ -44,6 +44,7 @@ SMALL_TRIANGLE = 200
 TILE_WIDTH, TILE_HEIGHT = 256, 64
 PACKED = b"rbxsim packed snapshots\n"
 PART_COLUMNS = 22
+FACES_PER_PART = 128
 PACKED_SHAPES = ("Block", "Ball", "Cylinder", "Wedge", "CornerWedge")
 BOX_CORNERS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
 
@@ -104,6 +105,10 @@ def mix3(a, b, t):
 def c255(c):
     """0..1 rgb triple -> 0..255 int triple."""
     return tuple([int(round(clamp(x, 0.0, 1.0) * 255.0)) for x in c[:3]])
+
+
+def darker(col):
+    return tuple([int(v * 0.35) for v in col])
 
 
 def _mix3(a, b, c, wb, wc):
@@ -636,10 +641,10 @@ class Renderer:
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
         self.owner = np.zeros((self.height, self.width), dtype=np.int32)
         self.part_index = 0
+        self.faces, self.face_colors, self.glowing = {}, {}, set()
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
         self._flat_z = memoryview(self.zbuf).cast("B").cast("f")
-        self._flat_rgba = memoryview(rgba).cast("B").cast("I")
         self._flat_owner = memoryview(self.owner).cast("B").cast("i")
 
     def _draw_translucent(self):
@@ -743,9 +748,32 @@ class Renderer:
         parts = self.snap.get("parts")
         if isinstance(parts, dict) and "rows" in parts:
             self._draw_packed_parts(parts)
+            self._color_faces()
             return
         for self.part_index, part in enumerate(_as_list(parts)):
             self.add_part(part)
+        self._color_faces()
+
+    def _face_id(self, number):
+        return self.part_index * FACES_PER_PART + number + 1
+
+    def _face_color(self, face):
+        if face not in self.face_colors:
+            color, n, material, world, nearby, depth = self.faces[face]
+            self.face_colors[face] = self._shade(color, n, material, self._face_center(world), nearby, depth)
+        return self.face_colors[face]
+
+    def _color_faces(self):
+        used = np.flatnonzero(np.bincount(self.owner.ravel())).tolist()
+        colors = np.zeros((used[-1] + 1, 4), dtype=np.uint8)
+        glows = np.zeros(len(colors), dtype=bool)
+        for face in used:
+            if face:
+                colors[face] = (*self._face_color(face), 255)
+                glows[face] = face in self.glowing
+        np.copyto(self.rgba.view(np.uint32)[:, :, 0], colors.view(np.uint32)[self.owner, 0], where=self.owner > 0)
+        if glows.any():
+            self.emissive = np.where(glows[self.owner][:, :, None], self.rgba[:, :, :3], np.uint8(0))
 
     def _draw_packed_parts(self, parts):
         rows, details = parts["rows"], parts["details"]
@@ -844,7 +872,7 @@ class Renderer:
         in_front = all([c[2] >= NEAR for c in cam_corners])
         if in_front:
             screen = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in cam_corners]
-        for lf in local_faces:
+        for number, lf in enumerate(local_faces):
             world = [corners[i] for i in lf]
             n = self._face_normal(world, pos)
             if n is None:
@@ -871,26 +899,25 @@ class Renderer:
                 silhouette.append(verts)
             if self._covered(int(min(xs)) - 1, int(max(xs)) + 3, int(min(ys)) - 1, int(max(ys)) + 3, max([v[2] for v in verts])):
                 continue
-            center = None
-            if decals or nearby is not None or material in SHINY_MATERIALS:
-                center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
-            base_lit = self.lit_color(color, n, material, center, nearby)
             depth = sum([c[2] for c in clipped]) / len(clipped)
-            fogf = self.fog_factor(depth)
-            tlit = mix3(base_lit, self.fog_color, fogf)
-            col = c255(tlit)
-            outline = None if smooth or emissive else tuple([int(v * 0.35) for v in col])
-
             if alpha >= 255:
-                slope = self._face_slope(verts)
+                face = self._face_id(number)
+                self.faces[face] = color, n, material, world, nearby, depth
+                if emissive:
+                    self.glowing.add(face)
                 v0 = verts[0]
                 for i in range(1, len(verts) - 1):
-                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], col, emissive)
-                if outline is not None:
+                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], face)
+                if not smooth and not emissive:
+                    slope = self._face_slope(verts)
                     for k in range(len(verts)):
-                        self.opaque_edges.append((verts[k], verts[(k + 1) % len(verts)], outline, slope))
+                        self.opaque_edges.append((verts[k], verts[(k + 1) % len(verts)], face, slope))
             else:
+                col = self._shade(color, n, material, self._face_center(world), nearby, depth)
+                outline = None if smooth or emissive else darker(col)
                 self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, None, emissive)))
+            if decals:
+                center = self._face_center(world)
             for decal in decals:
                 local_normal = DECAL_NORMALS.get(decal.get("face"))
                 if local_normal is None:
@@ -902,6 +929,13 @@ class Renderer:
                 self.add_fx_quad(patch, decal.get("color", [1, 1, 1]),
                                  0.38 * clamp(decal.get("alpha", 1)) * alpha / 255,
                                  bias=0.0002, sort_depth=depth - 1e-4)
+
+    @staticmethod
+    def _face_center(world):
+        return tuple(sum(p[i] for p in world) / len(world) for i in range(3))
+
+    def _shade(self, color, n, material, center, nearby, depth):
+        return c255(mix3(self.lit_color(color, n, material, center, nearby), self.fog_color, self.fog_factor(depth)))
 
     @staticmethod
     def _face_slope(verts):
@@ -973,18 +1007,12 @@ class Renderer:
             x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0),
         )
 
-    def _write_emission(self, y0, y1, x0, x1, mask, col, emissive, alpha=255):
+    def _blend_emission(self, y0, y1, x0, x1, mask, col, alpha):
         if self.emissive is None:
-            if not emissive:
-                return
             self.emissive = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        region = self.emissive[y0:y1, x0:x1]
-        if alpha == 255:
-            region[mask] = col if emissive else 0
-        elif emissive:
-            self._blend_rgb(region, mask, col, alpha)
+        self._blend_rgb(self.emissive[y0:y1, x0:x1], mask, col, alpha)
 
-    def _raster_tri_opaque(self, v0, v1, v2, col, emissive=False):
+    def _raster_tri_opaque(self, v0, v1, v2, face):
         x0, y0, w0 = v0
         x1, y1, w1 = v1
         x2, y2, w2 = v2
@@ -1002,12 +1030,12 @@ class Renderer:
             return
         if (maxx - minx + 1) * (maxy - miny + 1) <= SMALL_TRIANGLE:
             self._raster_tri_small(x0, y0, w0, x1, y1, w1, x2, y2, w2, 1.0 / area,
-                                   minx, maxx, miny, maxy, col, emissive)
+                                   minx, maxx, miny, maxy, face)
             return
         nearest = max(w0, w1, w2)
         for left, right, top, bottom in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
             if not self._covered(left, right + 1, top, bottom + 1, nearest):
-                self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, left, right, top, bottom, col, emissive)
+                self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, left, right, top, bottom, face)
 
     @staticmethod
     def _tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
@@ -1026,13 +1054,11 @@ class Renderer:
                 else:
                     yield left, right, top, bottom
 
-    def _raster_tri_small(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, scale, minx, maxx, miny, maxy, col, emissive):
+    def _raster_tri_small(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, scale, minx, maxx, miny, maxy, face):
         dx0, dy0, dx1, dy1, dx2, dy2 = x2 - x1, y2 - y1, x0 - x2, y0 - y2, x1 - x0, y1 - y0
         columns = [(dy0 * (x + 0.5 - x1), dy1 * (x + 0.5 - x2), dy2 * (x + 0.5 - x0))
                    for x in range(minx, maxx + 1)]
-        zbuf, rgba, owner, part = self._flat_z, self._flat_rgba, self._flat_owner, self.part_index
-        pixel = int.from_bytes((col[0], col[1], col[2], 255), sys.byteorder)
-        drawn = []
+        zbuf, owner = self._flat_z, self._flat_owner
         for row in range(miny, maxy + 1):
             y = row + 0.5
             r0, r1, r2 = dx0 * (y - y1), dx1 * (y - y2), dx2 * (y - y0)
@@ -1047,23 +1073,14 @@ class Renderer:
                     if invz > before * 0.9999998:
                         zbuf[i] = invz
                         now = zbuf[i]
-                        if now > before or now == before and owner[i] > part:
-                            rgba[i] = pixel
-                            owner[i] = part
-                            drawn.append(i)
+                        if now > before or now == before and owner[i] > face:
+                            owner[i] = face
                         else:
                             zbuf[i] = before
                 elif inside:
                     break
-        if drawn and (emissive or self.emissive is not None):
-            if self.emissive is None:
-                self.emissive = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-            glow = memoryview(self.emissive).cast("B")
-            value = bytes(col) if emissive else b"\0\0\0"
-            for i in drawn:
-                glow[3 * i:3 * i + 3] = value
 
-    def _raster_tri_tile(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, area, minx, maxx, miny, maxy, col, emissive):
+    def _raster_tri_tile(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, area, minx, maxx, miny, maxy, face):
         xs = self._xs[minx:maxx + 1][None, :]
         ys = self._ys[miny:maxy + 1][:, None]
         e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
@@ -1074,12 +1091,10 @@ class Renderer:
             return
         invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
-        vis = self._nearer(mask, invz, subz, self.owner[miny:maxy + 1, minx:maxx + 1])
-        if vis.any():
-            subz[vis] = invz[vis]
-            self.owner[miny:maxy + 1, minx:maxx + 1][vis] = self.part_index
-            self.rgba[miny:maxy + 1, minx:maxx + 1][vis] = (col[0], col[1], col[2], 255)
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive)
+        owner = self.owner[miny:maxy + 1, minx:maxx + 1]
+        vis = self._nearer(mask, invz, subz, owner, face)
+        np.copyto(subz, invz, where=vis)
+        np.copyto(owner, face, where=vis)
 
     def _covered(self, x0, x1, y0, y1, nearest):
         nearest = nearest * 1.001 + 1e-8
@@ -1088,11 +1103,12 @@ class Renderer:
             return False
         return np.minimum.reduce(self.zbuf[y0:y1, x0:x1], axis=None) > nearest
 
-    def _nearer(self, mask, invz, subz, owner):
+    @staticmethod
+    def _nearer(mask, invz, subz, owner, face):
         vis = mask & (invz > subz)
         tie = mask & (invz == subz)
         if tie.any():
-            vis |= tie & (owner > self.part_index)
+            vis |= tie & (owner > face)
         return vis
 
     def _edge_pixels_visible(self, va, vb, slope):
@@ -1120,8 +1136,7 @@ class Renderer:
         """_edge_pixels_visible for every opaque edge at once (a big map has 100k+ edges)."""
         if not self.opaque_edges:
             return
-        table = np.array([(*v0, *v1, *slope, *outline) for v0, v1, outline, slope in self.opaque_edges],
-                         dtype=np.float64)
+        table = np.array([(*v0, *v1, *slope, face) for v0, v1, face, slope in self.opaque_edges], dtype=np.float64)
         x0, y0, w0, x1, y1, w1 = table[:, :6].T
         dx, dy = x1 - x0, y1 - y0
         t0, t1 = np.zeros(len(table)), np.ones(len(table))
@@ -1138,7 +1153,8 @@ class Renderer:
         xb, yb, wb = x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0)
         segments = np.stack([xa, ya, wa, xb - xa, yb - ya, wb - wa], axis=1)[keep]
         slopes = table[keep, 6:10]
-        colors = np.column_stack([table[keep, 10:13], np.full(len(segments), 255.0)]).astype(np.uint8)
+        faces = table[keep, 10].astype(np.int64)
+        colors = np.zeros((int(table[:, 10].max()) + 1, 4), dtype=np.uint8)
         steps = np.maximum(1, np.ceil(np.maximum(np.abs(segments[:, 3]), np.abs(segments[:, 4])) * 1.5)).astype(np.int64)
         ends = np.cumsum(steps + 1)
         first = 0
@@ -1158,8 +1174,11 @@ class Renderer:
             iw_c = np.minimum(max_w, np.maximum(
                 min_w, ew + dw_dx * (px + 0.5 - ex) + dw_dy * (py + 0.5 - ey))).astype(np.float32)
             vis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf[py, px]
+            shown = faces[edge[vis]]
+            for face in np.flatnonzero(np.bincount(shown)).tolist():
+                colors[face] = (*darker(self._face_color(face)), 255)
             # Where edges share a pixel the last one wins, as when they were drawn one by one.
-            self.rgba[py[vis], px[vis]] = colors[edge[vis]]
+            self.rgba[py[vis], px[vis]] = colors[shown]
             first = last
 
     def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False):
@@ -1214,7 +1233,7 @@ class Renderer:
             self._blend_rgb(sub_rgb, rim, outline, alpha)
         self._blend_rgb(sub_rgb, vis, col, alpha)
         if emissive:
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, True, alpha)
+            self._blend_emission(miny, maxy + 1, minx, maxx + 1, vis, col, alpha)
 
     @staticmethod
     def _blend_rgb(rgb, mask, color, alpha):
@@ -1241,7 +1260,8 @@ class Renderer:
         invz = (1.0 / np.maximum(NEAR, depth - radius * dz_norm)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
         owner = self.owner[miny:maxy + 1, minx:maxx + 1]
-        vis = self._nearer(inside, invz, subz, owner) if is_opaque else inside & (invz > subz)
+        face = self._face_id(0)
+        vis = self._nearer(inside, invz, subz, owner, face) if is_opaque else inside & (invz > subz)
         if not vis.any():
             return
         sr = r * 0.5
@@ -1249,13 +1269,12 @@ class Renderer:
         rmask = vis & (r2 >= max(0.0, r - 1.0) ** 2) if outline is not None and r >= 2.2 else None
         if is_opaque:
             subz[vis] = invz[vis]
-            owner[vis] = self.part_index
-            sub = self.rgba[miny:maxy + 1, minx:maxx + 1]
-            sub[vis] = (col[0], col[1], col[2], 255)
-            if smask.any():
-                sub[smask] = (spec[0], spec[1], spec[2], 255)
-            if rmask is not None and rmask.any():
-                sub[rmask] = (outline[0], outline[1], outline[2], 255)
+            for number, (mask, tone) in enumerate(((vis, col), (smask, spec), (rmask, outline))):
+                if mask is not None and mask.any():
+                    owner[mask] = face + number
+                    self.face_colors[face + number] = tone
+                    if emissive:
+                        self.glowing.add(face + number)
         else:
             sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
             src = np.empty((np.count_nonzero(vis), 3), dtype=np.uint8)
@@ -1264,8 +1283,8 @@ class Renderer:
             if rmask is not None:
                 src[rmask[vis]] = outline
             self._blend_rgb(sub_rgb, vis, src, alpha)
-        if is_opaque or emissive:
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive, alpha)
+        if emissive and not is_opaque:
+            self._blend_emission(miny, maxy + 1, minx, maxx + 1, vis, col, alpha)
 
     def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouette=None):
         if alpha <= 0:
@@ -1288,7 +1307,7 @@ class Renderer:
         fogf = self.fog_factor(depth)
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
-        outline = (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
+        outline = darker(col)
         # spec highlight offset toward sun (screen-space)
         sx = self.sun[0] * self.right[0] + self.sun[1] * self.right[1] + self.sun[2] * self.right[2]
         sy = self.sun[0] * self.up[0] + self.sun[1] * self.up[1] + self.sun[2] * self.up[2]
