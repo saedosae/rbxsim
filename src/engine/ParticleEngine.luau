@@ -313,26 +313,29 @@ function ParticleEngine:step(workspace, dt, simTime)
 	if registry then
 		effects = {}
 		for e in registry do
-			if e.__destroyed then registry[e] = nil elseif e:IsDescendantOf(workspace) then table.insert(effects, e) end
+			if e.__destroyed then registry[e] = nil continue end
+			local node = rawget(e, "__parent")
+			while node and node ~= workspace do node = rawget(node, "__parent") end
+			if node then table.insert(effects, e) end
 		end
 		table.sort(effects, function(a, b) return a.__simId < b.__simId end)
 	else
 		effects = workspace:_rawDescendants()
 	end
 	for _, e in effects do
-		local class = e.__className
-		if rates[class] and e.Enabled then
+		local class, props = e.__className, e.__props
+		if rates[class] and props.Enabled then
 			self.active += 1
-			local rate = if class == "ParticleEmitter" then e.Rate else rates[class]
+			local rate = if class == "ParticleEmitter" then props.Rate else rates[class]
 			if not (rate > 0 and rate < math.huge) then continue end
 			-- Keep even an overflowing finite rate in the exact integer range.
-			local earned = rate * dt * math.max(0,e.TimeScale)
+			local earned = rate * dt * math.max(0,props.TimeScale)
 			if not (earned > 0) then continue end
 			local credit = (self.remainder[e] or 0) + math.min(earned, 2^53 - 1)
 			local count = math.floor(credit + 1e-9)
 			self.remainder[e] = credit - count
 			if count > 0 then self:emit(e, count) end
-		elseif class == "Trail" and e.Enabled then
+		elseif class == "Trail" and props.Enabled then
 			trailSample(self,e,self.time)
 		elseif class == "Explosion" and not self.seen[e] then
 			explode(self,e,workspace:_rawDescendants())
