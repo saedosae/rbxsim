@@ -304,11 +304,7 @@ function Loader.load(projectPath, game, ctx, opts)
 		result.sourceMap[obj]=physical
 		result.byPath[logical]=obj
 		local code=obj.Source or ""
-		local breaks,at=0,string.find(code,"\n",1,true)
-		while at do
-			breaks+=1
-			at=string.find(code,"\n",at+1,true)
-		end
+		local _,breaks=code:gsub("\n","")
 		local lines=breaks+(if code:sub(-1)=="\n" then 0 else 1)
 		local large=lines>=(opts.chunkLineThreshold or 10000) or #code>=(opts.chunkByteThreshold or 512*1024)
 		local topTable=large and (code:find("^return%s*{") or code:find("\nreturn%s*{")
