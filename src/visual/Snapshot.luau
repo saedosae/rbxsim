@@ -18,6 +18,7 @@ local Datatypes = require("../core/Datatypes")
 local Json = require("../core/Json")
 local Types = require("../core/Types")
 local GuiLayout = require("../engine/GuiLayout")
+local GeomAudit = require("../engine/GeomAudit")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
@@ -814,16 +815,30 @@ local notableMaterials = {
 	Glass = true, ForceField = true, Ice = true, Sand = true, Snow = true,
 	Granite = true, Concrete = true, Pavement = true,
 }
-local primitiveMeshes = { Sphere = true, Cylinder = true, Wedge = true, Head = true, Brick = true }
+local primitiveMeshes = { Sphere = true, Cylinder = true, SpecialCylinder = true, Wedge = true, Head = true, Brick = true }
 
 local function partDetails(inst, size)
-	local mesh, visualSize, decals
+	local mesh, visualSize, meshOffset, decals
 	for _, child in rawget(inst, "__children") or {} do
 		local class = rawget(child, "__className")
-		if class == "SpecialMesh" and not mesh then
-			local kind = enumName(field(child, "MeshType"), "Head")
+		if (class == "SpecialMesh" or class == "CylinderMesh" or class == "BlockMesh") and not mesh then
 			local scale = field(child, "Scale") or Vector3.one
+			local offset = field(child, "Offset")
+			local kind
+			if class == "CylinderMesh" then
+				kind = "Cylinder"
+			elseif class == "BlockMesh" then
+				kind = "Brick"
+			else
+				kind = enumName(field(child, "MeshType"), "Head")
+				if kind == "Cylinder" then
+					kind = "SpecialCylinder"
+				end
+			end
 			mesh = { kind = kind, scale = arr3(scale) }
+			if offset and (offset.X ~= 0 or offset.Y ~= 0 or offset.Z ~= 0) then
+				meshOffset = offset
+			end
 			if primitiveMeshes[kind] then
 				visualSize = arr3(size * scale)
 			end
@@ -839,51 +854,121 @@ local function partDetails(inst, size)
 			end
 		end
 	end
-	return mesh, visualSize, decals
+	return mesh, visualSize, decals, meshOffset
+end
+
+local function drawnPart(inst: any): (number?, any, any, any)
+	local cn = rawget(inst, "__className")
+	local isBasePart = if type(cn) == "string"
+		then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
+		else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
+	if not isBasePart then return nil end
+	local props = rawget(inst, "__props")
+	local transparency = num(if props then props.Transparency else field(inst, "Transparency"), 0)
+	if transparency >= 1 then return nil end
+	return transparency, props, if props and props.CFrame then props.CFrame else inst.CFrame,
+		if props and props.Size then props.Size else inst.Size
 end
 
 local function collectParts(wsDescendants: { any }): { any }
 	local pathCache: { [any]: string } = {}
 	local out = {}
 	for _, inst in wsDescendants do
-		local cn = rawget(inst, "__className")
-		local isBasePart = if type(cn) == "string"
-			then (cn ~= "Terrain" and cachedIsA(basePartClassCache, cn, "BasePart"))
-			else (inst.ClassName ~= "Terrain" and isA(inst, "BasePart"))
-		if isBasePart then
-			local props = rawget(inst, "__props")
-			local transparency = num(if props then props.Transparency else field(inst, "Transparency"), 0)
-			if transparency < 1 then
-				local cf = if props and props.CFrame then props.CFrame else inst.CFrame
-				local size = if props and props.Size then props.Size else inst.Size
-				local pos = cf.Position
-				local rv = cf.RightVector
-				local uv = cf.UpVector
-				local lv = cf.LookVector
-				local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
-				local mesh, visualSize, decals = partDetails(inst, size)
-				table.insert(out, {
-					id = simId(inst),
-					name = tostring(if props then props.Name else inst.Name),
-					path = cachedPath(inst, pathCache),
-					shape = shapeOfFast(inst, cn, props),
-					pos = { pos.X, pos.Y, pos.Z },
-					right = { rv.X, rv.Y, rv.Z },
-					up = { uv.X, uv.Y, uv.Z },
-					look = { lv.X, lv.Y, lv.Z },
-					size = { size.X, size.Y, size.Z },
-					color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
-					transparency = transparency,
-					material = material,
-					mat = if notableMaterials[material] then material else nil,
-					mesh = mesh,
-					visualSize = visualSize,
-					decals = decals,
-				})
+		local transparency, props, cf, size = drawnPart(inst)
+		if transparency then
+			local pos = cf.Position
+			local rv = cf.RightVector
+			local uv = cf.UpVector
+			local lv = cf.LookVector
+			local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
+			local mesh, visualSize, decals, meshOffset = partDetails(inst, size)
+			if meshOffset then
+				pos = pos + rv * meshOffset.X + uv * meshOffset.Y - lv * meshOffset.Z
 			end
+			table.insert(out, {
+				id = simId(inst),
+				name = tostring(if props then props.Name else inst.Name),
+				path = cachedPath(inst, pathCache),
+				shape = shapeOfFast(inst, rawget(inst, "__className"), props),
+				pos = { pos.X, pos.Y, pos.Z },
+				right = { rv.X, rv.Y, rv.Z },
+				up = { uv.X, uv.Y, uv.Z },
+				look = { lv.X, lv.Y, lv.Z },
+				size = { size.X, size.Y, size.Z },
+				color = color3(if props then props.Color else field(inst, "Color"), { 0.64, 0.64, 0.64 }),
+				transparency = transparency,
+				material = material,
+				mat = if notableMaterials[material] then material else nil,
+				mesh = mesh,
+				visualSize = visualSize,
+				decals = decals,
+			})
 		end
 	end
 	return out
+end
+
+local PART_BYTES = 22 * 8
+local shapeCodes = { Block = 0, Ball = 1, Cylinder = 2, Wedge = 3, CornerWedge = 4 }
+
+local function packParts(descendants: { any }): (any, string?)
+	local rows = buffer.create(#descendants * PART_BYTES)
+	local materials, codes, details = {}, {}, {}
+	local count, sum = 0, 0
+	for _, inst in descendants do
+		local transparency, props, cf, size = drawnPart(inst)
+		if transparency then
+			local x, y, z, a, b, c, d, e, f, g, h, i = cf:GetComponents()
+			local mesh, visualSize, decals, meshOffset = partDetails(inst, size)
+			if meshOffset then
+				local pos = cf.Position + cf.RightVector * meshOffset.X + cf.UpVector * meshOffset.Y - cf.LookVector * meshOffset.Z
+				x, y, z = pos.X, pos.Y, pos.Z
+			end
+			local sx, sy, sz = size.X, size.Y, size.Z
+			local color = if props then props.Color else field(inst, "Color")
+			local red, green, blue = 0.64, 0.64, 0.64
+			if color ~= nil and Datatypes.typeof(color) == "Color3" then
+				red, green, blue = color.R, color.G, color.B
+			end
+			local material = if props then props.Material else field(inst, "Material")
+			local code = codes[material or 0]
+			if not code then
+				code = #materials
+				codes[material or 0] = code
+				table.insert(materials, enumName(material, "Plastic"))
+			end
+			local at = count * PART_BYTES
+			buffer.writef64(rows, at, x)
+			buffer.writef64(rows, at + 8, y)
+			buffer.writef64(rows, at + 16, z)
+			buffer.writef64(rows, at + 24, sx)
+			buffer.writef64(rows, at + 32, sy)
+			buffer.writef64(rows, at + 40, sz)
+			buffer.writef64(rows, at + 48, a)
+			buffer.writef64(rows, at + 56, d)
+			buffer.writef64(rows, at + 64, g)
+			buffer.writef64(rows, at + 72, b)
+			buffer.writef64(rows, at + 80, e)
+			buffer.writef64(rows, at + 88, h)
+			buffer.writef64(rows, at + 96, -c)
+			buffer.writef64(rows, at + 104, -f)
+			buffer.writef64(rows, at + 112, -i)
+			buffer.writef64(rows, at + 120, red)
+			buffer.writef64(rows, at + 128, green)
+			buffer.writef64(rows, at + 136, blue)
+			buffer.writef64(rows, at + 144, transparency)
+			buffer.writef64(rows, at + 152, shapeCodes[shapeOfFast(inst, rawget(inst, "__className"), props)])
+			buffer.writef64(rows, at + 160, code)
+			buffer.writef64(rows, at + 168, rawget(inst, "__simId") or -1)
+			sum += x + y + z + a + b + c + d + e + f + g + h + i + sx + sy + sz + red + green + blue
+			if mesh or decals then
+				details[tostring(count)] = { mesh = mesh, visualSize = visualSize, decals = decals }
+			end
+			count += 1
+		end
+	end
+	if sum - sum ~= 0 then return nil end
+	return { count = count, materials = materials, details = details }, buffer.readstring(rows, 0, count * PART_BYTES)
 end
 
 -- Each VM owns its cache. A parent or ancestor name change can affect several
@@ -1056,7 +1141,7 @@ local function attachViewports(lists: { { any } }, roots: { any })
 	end
 end
 
-local function capture(sim: any, view: string?, encoded: boolean): any
+local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any): any
 	view = view or Snapshot.defaultView(sim)
 	local vm, kind, idx = Snapshot.resolveVM(sim, view)
 	local ws = workspaceOf(vm)
@@ -1122,7 +1207,7 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 		camera = camera,
 		lighting = lightingInfo(vm),
 		lights = Json.array(collectLights(wsDescendants, camera)),
-		parts = if encoded then partChunks(ws,wsDescendants) else collectParts(wsDescendants),
+		parts = partsOf(ws, wsDescendants),
 		particles = Json.array(live and live.particles),
 		trails = Json.array(live and live.trails),
 		blasts = Json.array(live and live.blasts),
@@ -1134,11 +1219,23 @@ local function capture(sim: any, view: string?, encoded: boolean): any
 end
 
 function Snapshot.capture(sim: any, view: string?): any
-	return capture(sim,view,false)
+	return capture(sim, view, function(_, descendants) return collectParts(descendants) end)
+end
+
+Snapshot.PACKED = "rbxsim packed snapshots\n"
+function Snapshot.capturePacked(sim: any, view: string?, change: ((any) -> ())?): string
+	local rows
+	local frame = capture(sim, view, function(_, descendants)
+		local parts
+		parts, rows = packParts(descendants)
+		return parts or collectParts(descendants)
+	end)
+	if change then change(frame) end
+	return serde.encode("json", frame) .. "\n" .. (rows or "")
 end
 
 function Snapshot.captureJson(sim: any, view: string?): string
-	local frame = capture(sim,view,true)
+	local frame = capture(sim,view,partChunks)
 	local parts = frame.parts
 	frame.parts = nil
 	-- Keep the fast serde path for populated data while preserving empty new lists.
@@ -1362,6 +1459,153 @@ function Snapshot.computeMapCameras(workspace: any): any
 		out[name] = { name = name, label = labels[name], pos = position, position = position, lookAt = center, fov = fov }
 	end
 	return out
+end
+
+function Snapshot.attachGeomOverlay(frame: any, sim: any, view: string?, geomReport: any?)
+	local vm, kind = Snapshot.resolveVM(sim, view or Snapshot.defaultView(sim))
+	local ws = workspaceOf(vm)
+	local wsOverlay = nil
+	local vpOverlays = {}
+	if geomReport and type(geomReport.targets) == "table" then
+		local wanted = if kind == "server" then "Server.Workspace" else "Client.Workspace"
+		for _, t in geomReport.targets do
+			if t.title == wanted then
+				wsOverlay = GeomAudit.overlayFromReport(t)
+			elseif type(t.title) == "string" and t.title:sub(1, 14) == "ViewportFrame:" then
+				vpOverlays[t.title:sub(15)] = GeomAudit.overlayFromReport(t)
+			end
+		end
+	end
+	if not wsOverlay and ws then
+		local wOpts = { mode = "world", allowSunkSupport = true }
+		local solids = GeomAudit.fromInstances(ws, wOpts)
+		wsOverlay = GeomAudit.overlayFromReport(GeomAudit.audit(solids, wOpts))
+	end
+	if wsOverlay then
+		wsOverlay.componentClipParts = Json.array(wsOverlay.componentClipParts)
+		wsOverlay.turntableClipParts = Json.array(wsOverlay.turntableClipParts)
+		frame.geomOverlay = wsOverlay
+	end
+	local itemLists = { frame.gui or {} }
+	local fx = frame.fx or {}
+	for _, list in { fx.billboards or {}, fx.surfaceGuis or {} } do
+		for _, surface in list do
+			if surface.items then table.insert(itemLists, surface.items) end
+		end
+	end
+	local vpById = nil
+	for _, items in itemLists do
+		for _, item in items do
+			if item.viewport3d then
+				local ov = if item.path then vpOverlays[item.path] else nil
+				if not ov then
+					if not vpById then
+						vpById = {}
+						for _, root in { ws, if kind == "client" then playerGuiOf(vm) else nil } do
+							for _, inst in rawDescendants(root) do
+								if rawget(inst, "__className") == "ViewportFrame" then
+									vpById[simId(inst)] = inst
+								end
+							end
+						end
+					end
+					local vpInst = vpById[item.id]
+					if vpInst then
+						local vpRep = GeomAudit.auditViewportFrame(vpInst)
+						if vpRep then
+							ov = GeomAudit.overlayFromReport(vpRep)
+						end
+					end
+				end
+				if ov then
+					ov.componentClipParts = Json.array(ov.componentClipParts)
+					ov.turntableClipParts = Json.array(ov.turntableClipParts)
+					item.viewport3d.geomOverlay = ov
+				end
+			end
+		end
+	end
+	return frame
+end
+
+function Snapshot.captureViewportScenes(sim: any, opts: any?): { any }
+	opts = opts or {}
+	local frames = GeomAudit.collectViewportFrames(sim, opts)
+	local scenes = {}
+	for _, vp in frames do
+		local vpRep = GeomAudit.auditViewportFrame(vp, opts)
+		if not vpRep or not vpRep.allSolids or #vpRep.allSolids == 0 then
+			continue
+		end
+		local partInsts = {}
+		for _, s in vpRep.allSolids do
+			if s.source then
+				table.insert(partInsts, s.source)
+			end
+		end
+		local parts = collectParts(partInsts)
+		if #parts == 0 then
+			continue
+		end
+		local stageIds = Json.array()
+		for _, s in vpRep.stageSolids or {} do
+			if s.simId then
+				table.insert(stageIds, s.simId)
+			end
+		end
+		local modelBounds = GeomAudit.bounds(if vpRep.modelSolids and #vpRep.modelSolids > 0 then vpRep.modelSolids else vpRep.allSolids)
+		local pivot = if modelBounds then modelBounds.center else { 0, 0, 0 }
+		local span = if modelBounds then math.max(0.5, modelBounds.span) else 4
+		local cam = field(vp, "CurrentCamera")
+		if not cam then
+			for _, ch in rawget(vp, "__children") or {} do
+				if rawget(ch, "__className") == "Camera" then
+					cam = ch
+					break
+				end
+			end
+		end
+		local camData
+		local camUnavailable = cam == nil
+		if cam then
+			camData = cameraFrom(cam.CFrame, field(cam, "FieldOfView"))
+		else
+			local center = Vector3.new(pivot[1], pivot[2], pivot[3])
+			local dist = math.max(2, span * 1.45)
+			camData = cameraFrom(CFrame.lookAt(center + Vector3.new(0, span * 0.25, dist), center), 50)
+		end
+		local ov = GeomAudit.overlayFromReport(vpRep)
+		ov.componentClipParts = Json.array(ov.componentClipParts)
+		ov.turntableClipParts = Json.array(ov.turntableClipParts)
+		table.insert(scenes, {
+			name = tostring(field(vp, "Name") or "ViewportFrame"),
+			path = fullPath(vp),
+			aspect = GeomAudit.aspectOfViewport(vp),
+			camera = camData,
+			cameraUnavailable = camUnavailable,
+			pivot = pivot,
+			stagePartIds = stageIds,
+			parts = parts,
+			ambient = color3(field(vp, "Ambient"), { 0.78, 0.78, 0.78 }),
+			lightColor = color3(field(vp, "LightColor"), { 0.55, 0.55, 0.55 }),
+			lightDirection = arr3(field(vp, "LightDirection") or Vector3.new(-1, -1, -1)),
+			bgColor = color3(field(vp, "BackgroundColor3"), { 0.09, 0.1, 0.13 }),
+			bgTransparency = num(field(vp, "BackgroundTransparency"), 0),
+			imageColor = color3(field(vp, "ImageColor3")),
+			imageTransparency = num(field(vp, "ImageTransparency"), 0),
+			geomOverlay = ov,
+			errors = vpRep.errors,
+			warnings = vpRep.warnings,
+			unsupported = vpRep.unsupported or 0,
+			skippedParked = vpRep.skippedParked or 0,
+		})
+	end
+	table.sort(scenes, function(a, b)
+		if a.errors ~= b.errors then return a.errors > b.errors end
+		if a.warnings ~= b.warnings then return a.warnings > b.warnings end
+		return a.path < b.path
+	end)
+	return scenes
 end
 
 return Snapshot

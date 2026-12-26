@@ -6,15 +6,19 @@ Plain asserts, exit 0 on pass / non-zero on failure, no pytest needed:
 Camera sits at (0, 2, 0) looking down -Z, so "depth d" below means world z = -d.
 """
 import io
+import json
 import os
+import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer"))
-from render import Renderer, make_sheet  # noqa: E402
+from render import (PACKED, PACKED_SHAPES, Renderer, ViewportRenderer, flicker_diff_images, load_snapshots,  # noqa: E402
+                    main, make_sheet, make_viewport_sheet, shape_local_faces)
 
 W, H = 640, 480
 FLOOR_C, WALL_C, DUMMY_C, PANE_C, BEAM_C = (0.2, 0.8, 0.2), (0.8, 0.2, 0.2), (0.2, 0.2, 0.9), (0.9, 0.9, 0.1), (1.0, 1.0, 1.0)
@@ -234,6 +238,25 @@ def test_richtext_tags_stripped_in_gui_render():
     assert np.all(left_strip == 255), "literal RichText XML tag leaked into rendered GUI"
 
 
+def test_laid_out_text_is_drawn_as_wide_as_in_roblox():
+    def ink(font, width, em):
+        snap = {
+            "meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "parts": [],
+            "gui": [{"rect": [0, 0, W, H], "clip": [0, 0, W, H], "zIndex": 1, "displayOrder": 0, "bgColor": [1, 1, 1],
+                     "bgTransparency": 0, "text": "OWNED", "textColor": [0, 0, 0], "textTransparency": 0, "textSize": 26,
+                     "textXAlign": "Left", "textYAlign": "Top",
+                     "textLayout": {"text": "OWNED", "lines": ["OWNED"], "widths": [width], "em": em, "step": 26, "height": 26,
+                                    "font": font, "area": [10, 5, 100, 30]}}],
+        }
+        dark = np.nonzero(np.array(Renderer(snap, no_telemetry=True).render())[:, :, 0] < 128)
+        return dark[1].min(), dark[1].max(), dark[0].min(), dark[0].max()
+
+    for font, width, em in (("Montserrat-Bold.ttf", 94.6, 22.1), ("no such font.ttf", 94.6, 22.1)):
+        left, right, top, bottom = ink(font, width, em)
+        assert 9 <= left <= 14 and 99 <= right <= 106, (font, left, right)
+        assert 5 <= top and bottom <= 31, (font, top, bottom)
+
+
 BASE_CAMERA = {"pos": [0, 2, 0], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 70}
 TOP_CAMERA = {"pos": [0, 10, 0], "right": [1, 0, 0], "up": [0, 0, -1], "look": [0, -1, 0], "fov": 70}
 
@@ -364,12 +387,34 @@ def test_specialmesh_sphere_and_cylinder_silhouettes():
         assert np.array_equal(img[corner], sky[corner]), f"{kind} mesh drew a box corner"
 
 
+def test_no_solid_has_a_hole():
+    rng = np.random.default_rng(3)
+    camera = np.array(BASE_CAMERA["pos"])
+    for i in range(80):
+        shape, size = PACKED_SHAPES[i % 5], rng.uniform(1, 4, 3)
+        if shape == "Ball":
+            continue
+        spin = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        spin[2] = np.cross(spin[0], spin[1])
+        middle = camera + np.array(BASE_CAMERA["look"]) * 9 + rng.uniform(-1, 1, 3)
+        r, _ = render([dict(part(middle, size, WALL_C), shape=shape, right=spin[0], up=spin[1], look=-spin[2])])
+        corners = np.array([corner for face in shape_local_faces(shape, size) for corner in face])
+        inner = 0.2 * corners.mean(axis=0) + 0.8 * rng.dirichlet(np.ones(len(corners)), 30) @ corners
+        for point in middle + inner @ spin:
+            assert z(r, point) * ((point - camera) @ BASE_CAMERA["look"]) > 1, f"a {shape} is open"
+
+
+def test_a_corner_wedge_has_its_tip_over_one_corner_of_a_full_base():
+    corners = {corner for face in shape_local_faces("CornerWedge", (2, 4, 6)) for corner in face}
+    assert corners == {(-1, -2, -3), (1, -2, -3), (1, -2, 3), (-1, -2, 3), (1, 2, -3)}
+
+
 def test_batched_edges_match_one_by_one():
     def one_by_one(self):
-        for v0, v1, outline, slope in self.opaque_edges:
+        for v0, v1, face, slope in self.opaque_edges:
             pts = self._edge_pixels_visible(v0, v1, slope)
             if pts is not None:
-                self.rgba[pts[1], pts[0]] = (*outline, 255)
+                self.rgba[pts[1], pts[0]] = (*[int(v * 0.35) for v in self._face_color(face)], 255)
 
     rng = np.random.default_rng(7)
     parts = [floor(), wall()] + [
@@ -521,6 +566,327 @@ def test_viewport_frame_draws_its_parts_inside_the_frame():
     glass = dict(scene, parts=[part((0, 2, -6), (3, 3, 1), (1, 0, 0), 0.5)])
     _, through = shot(gui=[dict(frame, viewport3d=glass)])
     assert 90 < through[200, 200][0] < 170 and 90 < through[200, 200][2] < 170, "glass blends with the frame"
+
+
+def test_opaque_triangles_match_plain_numpy():
+    rng = np.random.default_rng(7)
+    r = Renderer({"camera": BASE_CAMERA}, 700, 300)
+    r._reset_buffers(np.zeros((300, 700, 4), dtype=np.uint8))
+    rgba, zbuf, glow = r.rgba.copy(), r.zbuf.copy(), np.zeros((300, 700, 3), dtype=np.uint8)
+    xs, ys = np.arange(700)[None, :] + 0.5, np.arange(300)[:, None] + 0.5
+    for i in range(300):
+        r.part_index = i
+        spread = (3, 12, 60, 900)[i % 4]
+        points = rng.uniform((-20, -20), (720, 320)) + rng.uniform(-spread, spread, (3, 2))
+        if i % 3 == 0:
+            points = np.round(points) + 0.5
+        depth = [0.25] * 3 if i % 5 == 0 else rng.uniform(0.01, 5, 3)
+        verts = [(float(x), float(y), float(w)) for (x, y), w in zip(points, depth)]
+        for twice in range(2):  # the second time every pixel ties with itself
+            color, emissive = tuple(int(c) for c in rng.integers(0, 256, 3)), i % 7 == 0
+            face = r._face_id(twice)
+            r._raster_tri_opaque(*verts, face)
+            r.face_colors[face] = color
+            if emissive:
+                r.glowing.add(face)
+            (x0, y0, w0), (x1, y1, w1), (x2, y2, w2) = verts
+            area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            if area < 0:
+                x1, y1, w1, x2, y2, w2, area = x2, y2, w2, x1, y1, w1, -area
+            if area < 1e-4:
+                continue
+            e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+            e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+            e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+            invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+            shown = (e0 >= 0) & (e1 >= 0) & (e2 >= 0) & (invz > zbuf)
+            zbuf[shown], rgba[shown], glow[shown] = invz[shown], (*color, 255), color if emissive else 0
+    r._color_faces()
+    assert np.array_equal(r.zbuf, zbuf), "depth differs"
+    assert np.array_equal(r.rgba, rgba), "colour differs"
+    assert np.array_equal(r.emissive, glow), "glow differs"
+
+
+def packed_file(path, snaps):
+    with open(path, "wb") as f:
+        f.write(PACKED)
+        for snap in snaps:
+            parts, materials = snap["parts"], sorted({p.get("material", "Plastic") for p in snap["parts"]})
+            details = {str(i): {k: p[k] for k in ("mesh", "visualSize", "decals") if k in p} for i, p in enumerate(parts)}
+            rows = [[*p["pos"], *p["size"], *p["right"], *p["up"], *p["look"], *p["color"], p["transparency"], PACKED_SHAPES.index(p["shape"]),
+                     materials.index(p.get("material", "Plastic")), int(p.get("id", -1))] for p in parts]
+            head = {"count": len(parts), "materials": materials, "details": {k: v for k, v in details.items() if v}}
+            f.write(json.dumps({**snap, "parts": head}).encode() + b"\n" + np.array(rows, dtype="<f8").tobytes())
+
+
+def test_packed_parts_draw_what_the_plain_list_draws():
+    rng = np.random.default_rng(11)
+    parts = [floor(), wall(6.0)]
+    for i in range(260):
+        spin = rng.permutation(np.eye(3)) * rng.choice([-1, 1], 3)[:, None] if i % 4 else np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        size = rng.integers(1, 4, 3) * (4.0 if i % 9 == 0 else 1.0)
+        p = part(rng.integers((-16, 0, -50), (17, 14, 3)) * 0.5, size, rng.random(3), 0.4 if i % 10 == 0 else 0.0)
+        p.update(right=spin[0].tolist(), up=spin[1].tolist(), look=spin[2].tolist(), material=("Plastic", "Metal", "Neon", "Wood")[i % 4],
+                 shape=PACKED_SHAPES[i % 5 if i % 3 == 0 else 0])
+        if p["shape"] == "Ball" and i % 2:
+            p.update({axis: [0.2 * v for v in p[axis]] for axis in ("right", "up", "look")})
+        if i % 20 == 5 or i % 45 == 6:
+            p.update(mesh={"kind": "Sphere", "scale": [3, 2, 3]}, visualSize=(size * (3, 2, 3)).tolist())
+        if i % 20 == 7:
+            p["decals"] = [{"face": "Front", "color": [1, 0, 0], "alpha": 1}]
+        parts += [p] if i % 3 else [p, dict(p, color=rng.random(3).tolist())]
+    parts = [dict(p, id=str(i), size=[float(v) for v in p["size"]], pos=[float(v) for v in p["pos"]]) for i, p in enumerate(parts)]
+    marks = [{"parts": [str(i) for i in rng.integers(2, len(parts), 12)], "alwaysOnTop": on_top} for on_top in (True, False)]
+    snaps = [{"meta": {"viewport": [320, 240]}, "camera": camera, "lighting": {"clockTime": clock}, "parts": parts, "fx": {"highlights": marks}}
+             for camera in (BASE_CAMERA, TOP_CAMERA) for clock in (14.0, 0.0)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "packed")
+        packed_file(path, snaps)
+        for plain, packed in zip(snaps, load_snapshots(path), strict=True):
+            in_order, quick = Renderer(plain), Renderer(packed)
+            with patch.object(quick, "add_part", side_effect=quick.add_part) as drawn:
+                assert np.array_equal(np.array(in_order.render()), np.array(quick.render())), "the picture differs"
+            assert np.array_equal(in_order.zbuf, quick.zbuf), "depth differs"
+            assert drawn.call_count < 0.7 * len(parts), f"drew {drawn.call_count} of {len(parts)} parts"
+
+
+def test_gui_items_leave_nothing_for_the_next_item():
+    items = [gui_item([10 + 30 * i, 20, 200, 60], bgColor=[1, 0.2, 0.1], bgTransparency=0.5 * (i % 3), text="Faint text",
+                      textColor=[1, 1, 1], textSize=30, textTransparency=0.99 if i % 2 else 0.3, strokeThickness=i % 2)
+             for i in range(6)]
+    # So faint that it leaves a colour but no alpha, which older Pillow versions would blend into the next text.
+    items.append(gui_item([20, 200, 300, 80], bgTransparency=1, text=".", textColor=[1, 1, 1], textSize=8, textTransparency=0.996))
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA}
+    shared, one = Renderer(snap), Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    many = one.copy()
+    for item in items:
+        many = shared.draw_gui_item(many, item)
+        one = Renderer(snap).draw_gui_item(one, item)
+    assert many.tobytes() == one.tobytes()
+    assert not np.array(shared._layer).any()
+
+
+def test_one_process_draws_several_pictures_like_single_runs():
+    script = os.path.join(sys.path[0], "render.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+        for name, color in (("a", FLOOR_C), ("b", WALL_C)):
+            with open(path(name + ".json"), "w") as f:
+                json.dump({"meta": {"viewport": [160, 120]}, "camera": BASE_CAMERA, "parts": [part((0, 2, -9), (3, 3, 1), color)],
+                           "fx": {"billboards": [{"pos": [0, 2, -5], "text": "old", "size": [20, 9]}]}}, f)
+        server = subprocess.Popen([sys.executable, script, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        replies = []
+        for args in (["--input", path("a.json"), "--png", path("a1.png")], ["--input", path("none.json"), "--png", path("c.png")], ["--bad"],
+                     ["--input", path("b.json"), "--png", path("b1.png")], ["--input", path("a.json"), "--png", path("a2.png")]):
+            server.stdin.write(json.dumps(args).encode() + b"\n")
+            server.stdin.flush()
+            replies.append(json.loads(server.stdout.readline()))
+        server.stdin.close()
+        assert server.wait(20) == 0
+        assert [r["ok"] for r in replies] == [True, False, False, True, True], replies
+        assert "older rbxsim" in replies[0]["stderr"] == replies[4]["stderr"], "each picture gets its own warnings"
+        pictures = {}
+        for name in ("a", "b"):
+            assert main(["--input", path(name + ".json"), "--png", path(name + ".png")]) == 0
+        for name in ("a", "b", "a1", "a2", "b1"):
+            with open(path(name + ".png"), "rb") as f:
+                pictures[name] = f.read()
+        assert pictures["a1"] == pictures["a2"] == pictures["a"] != pictures["b"] == pictures["b1"]
+
+
+def test_highlight_geom_zfight_and_occlusion_clearing():
+    a = dict(part((0, 2, -10), (4, 4, 1), (0.8, 0.2, 0.2)), id="a")
+    b = dict(part((0.5, 2, -10.008), (4, 4, 1), (0.2, 0.2, 0.8)), id="b")
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "lighting": {"clockTime": 14.0}, "parts": [a, b]}
+    clean_r = Renderer(snap, no_telemetry=True, highlight_geom=False)
+    clean_arr = np.array(clean_r.render().convert("RGB"))
+    assert clean_r.zfight_mask is None
+
+    for order in ([a, b], [b, a]):
+        s = dict(snap, parts=order)
+        r = Renderer(s, no_telemetry=True, highlight_geom=True)
+        arr = np.array(r.render().convert("RGB"))
+        assert r.zfight_mask is not None and r.zfight_mask.sum() > 200, "coplanar pair must flag zfight_mask"
+        magenta = ((arr[:, :, 0] == 255) & (arr[:, :, 1] == 0) & (arr[:, :, 2] == 220))
+        assert magenta.sum() > 50, "magenta checkerboard must composite onto fighting pixels"
+        assert not np.array_equal(arr, clean_arr)
+
+    blocker = dict(part((0, 2, -5), (10, 10, 0.5), (0.2, 0.8, 0.2)), id="wall")
+    for order in ([a, b, blocker], [blocker, a, b]):
+        s = dict(snap, parts=order)
+        r = Renderer(s, no_telemetry=True, highlight_geom=True)
+        r.render()
+        assert int(r.zfight_mask.sum()) == 0, f"closer wall must clear occluded zfight_mask (got {r.zfight_mask.sum()})"
+
+    ball_blocker = dict(part((0, 2, -5), (8, 8, 8), (0.2, 0.8, 0.2)), id="ball", shape="Ball")
+    r_ball = Renderer(dict(snap, parts=[a, b, ball_blocker]), no_telemetry=True, highlight_geom=True)
+    r_ball.render()
+    row, col = px(r_ball, (0, 2, -1))
+    assert not r_ball.zfight_mask[row, col], "closer opaque ball must clear occluded zfight_mask behind it"
+
+    perp_a = dict(part((0, 0, -10), (10, 0.5, 10), (0.5, 0.5, 0.5)), id="pa")
+    perp_b = dict(part((0, 2, -10), (0.5, 6, 8), (0.2, 0.6, 0.8)), id="pb")
+    r_perp = Renderer(dict(snap, parts=[perp_a, perp_b]), no_telemetry=True, highlight_geom=True)
+    r_perp.render()
+    assert int(r_perp.zfight_mask.sum()) == 0, "perpendicular intersecting parts must not trigger zfight_mask"
+
+
+def test_highlight_geom_clip_outlines_and_viewport_renderer():
+    clip_a = dict(part((-1.2, 2, -12), (3, 3, 1), (0.3, 0.3, 0.3)), id="ca")
+    clip_b = dict(part((1.2, 2, -12), (3, 3, 1), (0.3, 0.3, 0.3)), id="cb")
+    overlay = {"gap": 0.025, "componentClipParts": ["ca"], "turntableClipParts": ["cb"]}
+    snap = {"meta": {"viewport": [W, H]}, "camera": BASE_CAMERA, "lighting": {"clockTime": 14.0},
+            "parts": [clip_a, clip_b], "geomOverlay": overlay}
+    r = Renderer(snap, no_telemetry=True, highlight_geom=True)
+    arr = np.array(r.render().convert("RGB"))
+    red_outline = (arr[:, :, 0] > 230) & (arr[:, :, 1] < 50) & (arr[:, :, 2] < 60)
+    cyan_outline = (arr[:, :, 0] < 30) & (arr[:, :, 1] > 220) & (arr[:, :, 2] > 230)
+    assert red_outline.sum() > 50, "component_clip red outline missing"
+    assert cyan_outline.sum() > 50, "turntable_clip cyan outline missing"
+
+    vp_a = dict(part((0, 2, -8), (3, 3, 1), (0.9, 0.1, 0.1)), id="va")
+    vp_b = dict(part((0.4, 2, -8.005), (3, 3, 1), (0.1, 0.1, 0.9)), id="vb")
+    vp_stage = dict(part((0, -0.2, -8), (5, 0.4, 5), (0.2, 0.2, 0.2)), id="vs")
+    scene = {
+        "name": "EggCard",
+        "path": "PlayerGui.Shop.EggCard",
+        "camera": BASE_CAMERA,
+        "pivot": [0, 2, -8],
+        "stagePartIds": ["vs"],
+        "parts": [vp_a, vp_b, vp_stage],
+        "geomOverlay": {"gap": 0.025, "componentClipParts": ["va"], "turntableClipParts": ["vs"]},
+        "errors": 2,
+        "warnings": 0,
+    }
+    vr = ViewportRenderer(scene, 200, 200, highlight_geom=True)
+    vp_img = np.array(vr.image())
+    assert vr.zfight_mask is not None and vr.zfight_mask.sum() > 50
+    mag_vp = (vp_img[:, :, 0] == 255) & (vp_img[:, :, 1] == 0) & (vp_img[:, :, 2] == 220) & (vp_img[:, :, 3] == 255)
+    assert mag_vp.sum() > 20, "ViewportRenderer must composite opaque magenta z-fight pixels"
+    cyan_vp = (vp_img[:, :, 0] < 30) & (vp_img[:, :, 1] > 220) & (vp_img[:, :, 2] > 230) & (vp_img[:, :, 3] == 255)
+    assert cyan_vp.sum() > 10, "ViewportRenderer must render opaque cyan turntable_clip outline"
+
+    buf = io.BytesIO()
+    make_viewport_sheet([scene], buf, width=160, height=160, highlight_geom=True)
+    sheet = Image.open(io.BytesIO(buf.getvalue()))
+    assert sheet.size == (640, 160), f"expected 4-angle sheet 640x160, got {sheet.size}"
+    tiles = [sheet.crop((i * 160, 0, (i + 1) * 160, 160)).tobytes() for i in range(4)]
+    assert len(set(tiles)) == 4, "4 turntable angles must produce 4 distinct tiles"
+
+
+def test_flicker_diff_tolerates_1px_shift_and_flags_gpu_zfight():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pa = os.path.join(tmp, "a.png")
+        pb_shift = os.path.join(tmp, "b_shift.png")
+        pb_flicker = os.path.join(tmp, "b_flicker.png")
+        p_out = os.path.join(tmp, "diff.png")
+        base = np.full((120, 160, 3), 40, dtype=np.uint8)
+        base[30:90, 40:120] = (200, 60, 60)
+        shifted = np.full((120, 160, 3), 40, dtype=np.uint8)
+        shifted[30:90, 41:121] = (200, 60, 60)
+        flick = base.copy()
+        flick[42:78, 55:105] = (40, 80, 230)
+        Image.fromarray(base).save(pa)
+        Image.fromarray(shifted).save(pb_shift)
+        Image.fromarray(flick).save(pb_flicker)
+
+        clean = flicker_diff_images(pa, pb_shift, threshold=16, min_pixels=24)
+        assert not clean["flickerDetected"] and clean["flickerPixels"] == 0, f"1px shift false-flagged: {clean}"
+        assert clean["rawChangedPixels"] > 50
+
+        dirty = flicker_diff_images(pa, pb_flicker, out_path=p_out, threshold=16, min_pixels=24)
+        assert dirty["flickerDetected"] and dirty["flickerPixels"] > 1000, f"GPU flicker missed: {dirty}"
+        assert os.path.isfile(p_out)
+
+        p_la = os.path.join(tmp, "line_a.png")
+        p_lb = os.path.join(tmp, "line_b.png")
+        la = np.zeros((32, 32, 3), dtype=np.uint8)
+        lb = np.zeros((32, 32, 3), dtype=np.uint8)
+        la[:, 10] = 255
+        lb[:, 11] = 255
+        Image.fromarray(la).save(p_la)
+        Image.fromarray(lb).save(p_lb)
+        line_res = flicker_diff_images(p_la, p_lb, threshold=16, min_pixels=1)
+        assert not line_res["flickerDetected"] and line_res["flickerPixels"] == 0, f"1px line shift false-flagged: {line_res}"
+
+        p_za = os.path.join(tmp, "zebra_a.png")
+        p_zb = os.path.join(tmp, "zebra_b.png")
+        za = np.zeros((32, 32, 3), dtype=np.uint8)
+        zb = np.zeros((32, 32, 3), dtype=np.uint8)
+        za[:, ::2] = (255, 0, 0)
+        za[:, 1::2] = (0, 255, 0)
+        zb[:, ::2] = (0, 255, 0)
+        zb[:, 1::2] = (255, 0, 0)
+        Image.fromarray(za).save(p_za)
+        Image.fromarray(zb).save(p_zb)
+        zebra_res = flicker_diff_images(p_za, p_zb, threshold=16, min_pixels=24)
+        assert zebra_res["flickerDetected"] and zebra_res["stripePixels"] > 500, f"R/G zebra missed: {zebra_res}"
+
+
+def test_review_renderer_regressions_wedge_grazing_glass_ball_order_and_alpha():
+    import math
+    ang = math.radians(2.0)
+    ca, sa = math.cos(ang), math.sin(ang)
+    wedge = dict(
+        part((0, 0, -10), (2, 2, 2), (0.8, 0.5, 0.2)),
+        shape="Wedge", right=[ca, 0, -sa], up=[0, 1, 0], look=[sa, 0, ca],
+    )
+    r_w = Renderer({"camera": BASE_CAMERA, "parts": [wedge]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_w.render()
+    mid = px(r_w, (0, 0, -10))
+    assert r_w.nbuf[mid][1] > 0.5, f"wedge slope normal inverted under 2deg yaw: {r_w.nbuf[mid]}"
+
+    ang75 = math.radians(75.0)
+    c75, s75 = math.cos(ang75), math.sin(ang75)
+    nx, nz = s75, c75
+    g1 = dict(
+        part((0, 1, -8), (6, 4, 0.4), (0.9, 0.1, 0.1)),
+        id="g1", right=[c75, 0, -s75], up=[0, 1, 0], look=[-nx, 0, -nz],
+    )
+    g2 = dict(
+        part((nx * 0.01, 1, -8 + nz * 0.01), (6, 4, 0.4), (0.1, 0.2, 0.9)),
+        id="g2", right=[c75, 0, -s75], up=[0, 1, 0], look=[-nx, 0, -nz],
+    )
+    rg = Renderer({"camera": BASE_CAMERA, "parts": [g1, g2]}, 200, 160, no_telemetry=True, highlight_geom=True)
+    rg.render()
+    assert rg.zfight_mask.sum() > 20, "grazing 75deg coplanar pair must trigger zfight_mask via normal projection"
+
+    glass_a = dict(part((0, 1, -8), (4, 4, 2), (0.9, 0.1, 0.1)), id="gla", transparency=0.5)
+    glass_b = dict(part((0, 1, -6), (4, 4, 2), (0.1, 0.4, 0.9)), id="glb", transparency=0.5)
+    r_gl = Renderer({"camera": BASE_CAMERA, "parts": [glass_a, glass_b]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_gl.render()
+    assert r_gl.zfight_mask.sum() > 20, "flush opposing transparent panels must flag zfight_mask"
+
+    pa = dict(part((0, 1, -10), (6, 6, 1), (0.9, 0.1, 0.1)), id="oa")
+    pb = dict(part((0, 1, -10), (6, 6, 1), (0.1, 0.1, 0.9)), id="ob")
+    ball = dict(part((0, 1, -9.49), (1.0, 1.0, 1.0), (0.2, 0.9, 0.2)), shape="Ball", id="occ_ball")
+    r_after = Renderer({"camera": BASE_CAMERA, "parts": [pa, pb, ball]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_after.render()
+    r_before = Renderer({"camera": BASE_CAMERA, "parts": [ball, pa, pb]}, 160, 120, no_telemetry=True, highlight_geom=True)
+    r_before.render()
+    b_mid = px(r_after, (0, 1, -9.0))
+    assert not r_after.zfight_mask[b_mid] and not r_before.zfight_mask[b_mid], "closer opaque ball must clear zfight_mask in either draw order"
+
+    blue_glass = dict(part((0, 1, -8), (4, 4, 1), (0.1, 0.2, 0.9)), id="bg", transparency=0.5)
+    vp_scene = {
+        "name": "AlphaCheck",
+        "path": "PlayerGui.AlphaCheck",
+        "camera": BASE_CAMERA,
+        "parts": [blue_glass],
+        "geomOverlay": {"gap": 0.025, "componentClipParts": ["bg"], "turntableClipParts": []},
+    }
+    vr = ViewportRenderer(vp_scene, 120, 120, highlight_geom=True)
+    arr = np.array(vr.image())
+    center_alpha = int(arr[60, 60, 3])
+    assert 150 <= center_alpha <= 180, f"expected source-over highlight alpha ~163, got {center_alpha}"
+
+    cyl_x = part((0, 0, 0), (4, 1.5, 1.5), DUMMY_C)
+    _, sky = shot(camera=TOP_CAMERA)
+    r_sc, sc_img = shot([dict(cyl_x, mesh={"kind": "SpecialCylinder", "scale": [1, 1, 1]})], camera=TOP_CAMERA)
+    assert not np.array_equal(sc_img[px(r_sc, (1.6, 0, 0))], sky[px(r_sc, (1.6, 0, 0))]), "SpecialCylinder must extend along X"
+    assert np.array_equal(sc_img[px(r_sc, (0, 0, 1.6))], sky[px(r_sc, (0, 0, 1.6))]), "SpecialCylinder must stay narrow along Z"
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@ local roblox = require("@lune/roblox")
 local Vector3 = D.Vector3
 local CFrame = D.CFrame
 local Enum = D.Enum
+local nativeVector = vector.create
+local componentsOf = CFrame.GetComponents
 
 local INF = math.huge
 local EPS = 1e-9
@@ -89,14 +91,6 @@ local function isDescendantOrSelf(inst: any, ancestor: any): boolean
 	return false
 end
 
-local function axesOf(cf: any): { any }
-	return {
-		cf:VectorToWorldSpace(Vector3.new(1, 0, 0)),
-		cf:VectorToWorldSpace(Vector3.new(0, 1, 0)),
-		cf:VectorToWorldSpace(Vector3.new(0, 0, 1)),
-	}
-end
-
 local function comp(v: any, i: number): number
 	if i == 1 then
 		return v.X
@@ -110,14 +104,16 @@ local function rotationOnly(cf: any): any
 	return cf - cf.Position
 end
 
--- World-space AABB of an oriented box.
+-- World-space AABB of an oriented box, as native vectors.
 local function obbAabb(cf: any, size: any): (any, any)
-	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents()
+	local x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz
+	if getmetatable(cf) == CFrame then x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = componentsOf(cf)
+	else x,y,z,xx,xy,xz,yx,yy,yz,zx,zy,zz = cf:GetComponents() end
 	local a,b,c = size.X/2,size.Y/2,size.Z/2
 	local ex = math.abs(xx)*a + math.abs(xy)*b + math.abs(xz)*c
 	local ey = math.abs(yx)*a + math.abs(yy)*b + math.abs(yz)*c
 	local ez = math.abs(zx)*a + math.abs(zy)*b + math.abs(zz)*c
-	return Vector3.new(x-ex,y-ey,z-ez), Vector3.new(x+ex,y+ey,z+ez)
+	return nativeVector(x-ex,y-ey,z-ez), nativeVector(x+ex,y+ey,z+ez)
 end
 
 ---------------------------------------------------------------------------
@@ -249,59 +245,53 @@ end
 
 -- SAT OBB vs OBB. Touching (separation == 0) counts as overlap.
 local function obbOverlap(cfA: any, sizeA: any, cfB: any, sizeB: any): boolean
-	local A = axesOf(cfA)
-	local B = axesOf(cfB)
-	local a = { sizeA.X / 2, sizeA.Y / 2, sizeA.Z / 2 }
-	local b = { sizeB.X / 2, sizeB.Y / 2, sizeB.Z / 2 }
-	local tW = cfB.Position - cfA.Position
-	local T = { tW:Dot(A[1]), tW:Dot(A[2]), tW:Dot(A[3]) }
-	local R, AR = {}, {}
-	for i = 1, 3 do
-		R[i], AR[i] = {}, {}
-		for j = 1, 3 do
-			R[i][j] = A[i]:Dot(B[j])
-			AR[i][j] = math.abs(R[i][j]) + 1e-6
-		end
+	local ax,ay,az,a11,a12,a13,a21,a22,a23,a31,a32,a33 = cfA:GetComponents()
+	local bx,by,bz,b11,b12,b13,b21,b22,b23,b31,b32,b33 = cfB:GetComponents()
+	if (a11+a12+a13+a21+a22+a23+a31+a32+a33+b11+b12+b13+b21+b22+b23+b31+b32+b33)*0 ~= 0 then
+		a11,a12,a13 = a11+a12*0+a13*0, a11*0+a12+a13*0, a11*0+a12*0+a13
+		a21,a22,a23 = a21+a22*0+a23*0, a21*0+a22+a23*0, a21*0+a22*0+a23
+		a31,a32,a33 = a31+a32*0+a33*0, a31*0+a32+a33*0, a31*0+a32*0+a33
+		b11,b12,b13 = b11+b12*0+b13*0, b11*0+b12+b13*0, b11*0+b12*0+b13
+		b21,b22,b23 = b21+b22*0+b23*0, b21*0+b22+b23*0, b21*0+b22*0+b23
+		b31,b32,b33 = b31+b32*0+b33*0, b31*0+b32+b33*0, b31*0+b32*0+b33
 	end
-	-- A axes
-	for i = 1, 3 do
-		local ra = a[i]
-		local rb = b[1] * AR[i][1] + b[2] * AR[i][2] + b[3] * AR[i][3]
-		if math.abs(T[i]) > ra + rb then
-			return false
-		end
-	end
-	-- B axes
-	for j = 1, 3 do
-		local ra = a[1] * AR[1][j] + a[2] * AR[2][j] + a[3] * AR[3][j]
-		local rb = b[j]
-		local tp = T[1] * R[1][j] + T[2] * R[2][j] + T[3] * R[3][j]
-		if math.abs(tp) > ra + rb then
-			return false
-		end
-	end
-	-- cross products A_i x B_j
-	for i = 1, 3 do
-		local i1, i2 = (i % 3) + 1, ((i + 1) % 3) + 1
-		for j = 1, 3 do
-			local j1, j2 = (j % 3) + 1, ((j + 1) % 3) + 1
-			local ra = a[i1] * AR[i2][j] + a[i2] * AR[i1][j]
-			local rb = b[j1] * AR[i][j2] + b[j2] * AR[i][j1]
-			local tp = T[i2] * R[i1][j] - T[i1] * R[i2][j]
-			if math.abs(tp) > ra + rb then
-				return false
-			end
-		end
-	end
-	return true
+	local a1,a2,a3 = sizeA.X/2, sizeA.Y/2, sizeA.Z/2
+	local b1,b2,b3 = sizeB.X/2, sizeB.Y/2, sizeB.Z/2
+	local gap = nativeVector(bx-ax, by-ay, bz-az)
+	local t1 = gap.x*a11 + gap.y*a21 + gap.z*a31
+	local t2 = gap.x*a12 + gap.y*a22 + gap.z*a32
+	local t3 = gap.x*a13 + gap.y*a23 + gap.z*a33
+	local r11,r12,r13 = a11*b11+a21*b21+a31*b31, a11*b12+a21*b22+a31*b32, a11*b13+a21*b23+a31*b33
+	local r21,r22,r23 = a12*b11+a22*b21+a32*b31, a12*b12+a22*b22+a32*b32, a12*b13+a22*b23+a32*b33
+	local r31,r32,r33 = a13*b11+a23*b21+a33*b31, a13*b12+a23*b22+a33*b32, a13*b13+a23*b23+a33*b33
+	local s11,s12,s13 = math.abs(r11)+1e-6, math.abs(r12)+1e-6, math.abs(r13)+1e-6
+	local s21,s22,s23 = math.abs(r21)+1e-6, math.abs(r22)+1e-6, math.abs(r23)+1e-6
+	local s31,s32,s33 = math.abs(r31)+1e-6, math.abs(r32)+1e-6, math.abs(r33)+1e-6
+	-- A axes, B axes, then the cross products A_i x B_j.
+	return not (math.abs(t1) > a1 + (b1*s11+b2*s12+b3*s13)
+		or math.abs(t2) > a2 + (b1*s21+b2*s22+b3*s23)
+		or math.abs(t3) > a3 + (b1*s31+b2*s32+b3*s33)
+		or math.abs(t1*r11+t2*r21+t3*r31) > a1*s11+a2*s21+a3*s31 + b1
+		or math.abs(t1*r12+t2*r22+t3*r32) > a1*s12+a2*s22+a3*s32 + b2
+		or math.abs(t1*r13+t2*r23+t3*r33) > a1*s13+a2*s23+a3*s33 + b3
+		or math.abs(t3*r21-t2*r31) > (a2*s31+a3*s21) + (b2*s13+b3*s12)
+		or math.abs(t3*r22-t2*r32) > (a2*s32+a3*s22) + (b3*s11+b1*s13)
+		or math.abs(t3*r23-t2*r33) > (a2*s33+a3*s23) + (b1*s12+b2*s11)
+		or math.abs(t1*r31-t3*r11) > (a3*s11+a1*s31) + (b2*s23+b3*s22)
+		or math.abs(t1*r32-t3*r12) > (a3*s12+a1*s32) + (b3*s21+b1*s23)
+		or math.abs(t1*r33-t3*r13) > (a3*s13+a1*s33) + (b1*s22+b2*s21)
+		or math.abs(t2*r11-t1*r21) > (a1*s21+a2*s11) + (b2*s33+b3*s32)
+		or math.abs(t2*r12-t1*r22) > (a1*s22+a2*s12) + (b3*s31+b1*s33)
+		or math.abs(t2*r13-t1*r23) > (a1*s23+a2*s13) + (b1*s32+b2*s31))
 end
 
 local function obbSphereOverlap(cf: any, size: any, center: any, radius: number): boolean
-	local p = cf:PointToObjectSpace(center)
-	local h = size / 2
-	local q = Vector3.new(math.clamp(p.X, -h.X, h.X), math.clamp(p.Y, -h.Y, h.Y), math.clamp(p.Z, -h.Z, h.Z))
-	local dv = p - q
-	return dv:Dot(dv) <= radius * radius
+	local x,y,z,a,b,c,d,e,f,g,h,i = cf:GetComponents()
+	local dx,dy,dz = center.X-x, center.Y-y, center.Z-z
+	local p = nativeVector(a*dx+d*dy+g*dz, b*dx+e*dy+h*dz, c*dx+f*dy+i*dz)
+	local half = nativeVector(size.X/2, size.Y/2, size.Z/2)
+	local gap = p - nativeVector(math.clamp(p.x,-half.x,half.x), math.clamp(p.y,-half.y,half.y), math.clamp(p.z,-half.z,half.z))
+	return gap.x*gap.x+gap.y*gap.y+gap.z*gap.z <= radius * radius
 end
 
 Physics.rayBoxLocal = rayBoxLocal
@@ -485,35 +475,43 @@ function Physics:_near(part, lo, hi)
 	local bounds = self:_partBounds(part,cf,size)
 	local a,b = bounds.min,bounds.max
 	local pad = 1e-5 * (1 + size.X + size.Y + size.Z + hi.X-lo.X + hi.Y-lo.Y + hi.Z-lo.Z)
-	return b.X+pad>=lo.X and a.X-pad<=hi.X and b.Y+pad>=lo.Y and a.Y-pad<=hi.Y and b.Z+pad>=lo.Z and a.Z-pad<=hi.Z
+	return b.x+pad>=lo.X and a.x-pad<=hi.X and b.y+pad>=lo.Y and a.y-pad<=hi.Y and b.z+pad>=lo.Z and a.z-pad<=hi.Z
+end
+
+local function measure(bounds,cf,size)
+	bounds.min,bounds.max = obbAabb(cf,size)
+	bounds.cf,bounds.size,bounds.pad = cf,size,1e-5*(size.X+size.Y+size.Z)
+	return bounds
 end
 
 -- _near over a list. Moving parts are not in the grid, so every query walks all of them.
-function Physics:_filterNear(list, lo, hi, visit)
-	local store = self._bounds
+function Physics:_filterNear(list, known, lo, hi, visit)
 	local lx,ly,lz,hx,hy,hz = lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z
 	local span = 1e-5 * (1 + hx-lx + hy-ly + hz-lz)
-	for _, part in list do
+	for i, part in list do
 		local props = part.__props
 		if not props then visit(part) continue end
 		local cf, size = props.CFrame, props.Size
 		if not cf or not size then continue end
-		local bounds = store[part]
-		if not bounds or not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+		local bounds = known[i]
+		if not bounds then
 			bounds = self:_partBounds(part,cf,size)
+			known[i] = bounds
+		elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+			measure(bounds,cf,size)
 		end
-		local pad = span + bounds.pad
-		if bounds.x1+pad >= lx and bounds.x0-pad <= hx and bounds.y1+pad >= ly and bounds.y0-pad <= hy
-			and bounds.z1+pad >= lz and bounds.z0-pad <= hz then visit(part) end
+		local a, b, pad = bounds.min, bounds.max, span + bounds.pad
+		if b.x+pad >= lx and a.x-pad <= hx and b.y+pad >= ly and a.y-pad <= hy and b.z+pad >= lz and a.z-pad <= hz then visit(part) end
 	end
 end
 
 function Physics:_partBounds(part,cf,size)
 	local bounds = self._bounds[part]
-	if not bounds or bounds.cf ~= cf or bounds.size ~= size then
-		local a,b = obbAabb(cf,size)
-		bounds = {min=a,max=b,cf=cf,size=size,x0=a.X,y0=a.Y,z0=a.Z,x1=b.X,y1=b.Y,z1=b.Z,pad=1e-5*(size.X+size.Y+size.Z)}
+	if not bounds then
+		bounds = measure({min=false,max=false,cf=false,size=false,pad=0},cf,size)
 		self._bounds[part] = bounds
+	elseif not rawequal(bounds.cf,cf) or not rawequal(bounds.size,size) then
+		measure(bounds,cf,size)
 	end
 	return bounds
 end
@@ -546,18 +544,16 @@ end
 -- Static cells are padded so exact face/edge contacts survive roundoff.
 local CELL = 32
 local function cell(x) return math.floor(x / CELL) + 0 end
-local function cellKey(x,y,z) return x .. ":" .. y .. ":" .. z end
-local function cells(lo,hi,pad,limit,visit)
-	local x,y,z = cell(lo.X-pad),cell(lo.Y-pad),cell(lo.Z-pad)
-	local a,b,c = cell(hi.X+pad),cell(hi.Y+pad),cell(hi.Z+pad)
+local function cellKey(x,y,z)
+	if math.max(math.abs(x),math.abs(y),math.abs(z)) < 65536 then return (x*131072+y)*131072+z end
+	return x .. ":" .. y .. ":" .. z
+end
+local function cells(x0,y0,z0,x1,y1,z1,pad,limit)
+	local x,y,z = cell(x0-pad),cell(y0-pad),cell(z0-pad)
+	local a,b,c = cell(x1+pad),cell(y1+pad),cell(z1+pad)
 	local count = (a-x+1)*(b-y+1)*(c-z+1)
-	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return false end
-	for i=x,a do
-		for j=y,b do
-			for k=z,c do visit(cellKey(i,j,k)) end
-		end
-	end
-	return true
+	if not (count > 0 and count <= limit) or math.max(math.abs(x),math.abs(y),math.abs(z)) > 1e14 then return nil end
+	return x,y,z,a,b,c
 end
 
 -- Every part in traversal order, for the rare query too large for the grid.
@@ -573,23 +569,39 @@ local function allParts(index)
 	return index.parts
 end
 
+local function ranked(index,set)
+	local ranks, byRank, out = {}, {}, {}
+	for node in set do
+		local rank = index.order[node]
+		table.insert(ranks,rank)
+		byRank[rank] = node
+	end
+	table.sort(ranks)
+	for i, rank in ranks do out[i] = byRank[rank] end
+	return out
+end
+
 local function candidates(index,lo,hi,anchoredOnly)
-	local found,seen = {},{}
-	local function visit(p)
-		if not seen[p] then
-			seen[p] = true
-			table.insert(found,p)
+	local seen = {}
+	local function visit(p) seen[p] = true end
+	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
+	local x,y,z,a,b,c = cells(lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z,pad,4096)
+	if not x then return allParts(index) end
+	local grid = index.grid
+	for i=x,a do
+		for j=y,b do
+			for k=z,c do
+				local list = grid[cellKey(i,j,k)]
+				if list then for _,p in list do seen[p] = true end end
+			end
 		end
 	end
-	local pad = 1e-5*(1+hi.X-lo.X+hi.Y-lo.Y+hi.Z-lo.Z)
-	if not cells(lo,hi,pad,4096,function(key)
-		local list = index.grid[key]
-		if list then for _,p in list do visit(p) end end
-	end) then return allParts(index) end
-	index.owner:_filterNear(if anchoredOnly then index.anchoredMoving else index.moving, lo, hi, visit)
+	if anchoredOnly then index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visit)
+	else index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visit) end
+	local only = next(seen)
+	if only and next(seen,only) == nil then return {only} end
 	-- Restore workspace traversal order before applying MaxParts.
-	if #found > 1 then table.sort(found,function(a,b) return index.order[a] < index.order[b] end) end
-	return found
+	return ranked(index,seen)
 end
 
 local function axis(origin,dir,pos)
@@ -623,7 +635,7 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 		seen[part] = true
 		if self:_near(part,lo,hi) then exact(part) end
 	end
-	self:_filterNear(index.moving,lo,hi,exact)
+	self:_filterNear(index.moving,index.movingBounds,lo,hi,exact)
 	local x,y,z = cell(origin.X),cell(origin.Y),cell(origin.Z)
 	local sx,tx,dx = axis(origin.X,direction.X,x)
 	local sy,ty,dy = axis(origin.Y,direction.Y,y)
@@ -917,33 +929,38 @@ function Physics:_jointOrder(index)
 end
 
 function Physics:_solveJoints(index)
+	local offsets = self._weldConstraintOffsets
 	for _, edge in index.jointOrder do
 		local j = edge.joint
+		local weld = j.kind == "WeldConstraint"
 		-- CFrames are immutable, so the same objects as last time mean nothing moved.
 		local source, childProps = rawget(j.inst, "__props"), rawget(edge.child, "__props")
-		local parentCF, rec = get(edge.parent, "CFrame"), self._weldConstraintOffsets[j.inst]
+		local parentCF, rec = get(edge.parent, "CFrame"), if weld then offsets[j.inst] else nil
+		local rel, inverse
 		if source and childProps then
-			if edge.out and rawequal(childProps.CFrame, edge.out) and rawequal(parentCF, edge.input) and rec == edge.rec
-				and rawequal(source.C0, edge.c0) and rawequal(source.C1, edge.c1) and rawequal(source.Transform, edge.transform) then
-				continue
-			end
-			edge.input, edge.rec, edge.c0, edge.c1, edge.transform = parentCF, rec, source.C0, source.C1, source.Transform
+			local c0, c1, transform = source.C0, source.C1, source.Transform
+			if rawequal(c1, edge.c1) then inverse = edge.inverse end
+			if rec == edge.rec and rawequal(c0, edge.c0) and rawequal(c1, edge.c1) and rawequal(transform, edge.transform) then
+				if edge.out and rawequal(childProps.CFrame, edge.out) and rawequal(parentCF, edge.input) then continue end
+				rel = edge.rel
+			else edge.rel = nil end
+			edge.input, edge.rec, edge.c0, edge.c1, edge.transform = parentCF, rec, c0, c1, transform
 		end
-		local rel
-		if j.kind == "WeldConstraint" then
-			if not rec then continue end
-			rel = rec.offset
-		else
-			local props = type(j.inst) == "table" and rawget(j.inst,"__props")
-			if props then
-				rel = (props.C0 or CFrame.identity) * (props.Transform or CFrame.identity)
-					* (props.C1 or CFrame.identity):Inverse()
+		if not rel then
+			if weld then
+				if not rec then continue end
+				rel = rec.offset
+			elseif source then
+				inverse = inverse or (source.C1 or CFrame.identity):Inverse()
+				rel = (source.C0 or CFrame.identity) * (source.Transform or CFrame.identity) * inverse
 			else
 				rel = get(j.inst,"C0",CFrame.identity) * get(j.inst,"Transform",CFrame.identity)
 					* get(j.inst,"C1",CFrame.identity):Inverse()
 			end
+			if edge.reverse then rel = rel:Inverse() end
+			edge.rel, edge.inverse = rel, inverse
 		end
-		set(edge.child, "CFrame", parentCF * (if edge.reverse then rel:Inverse() else rel))
+		set(edge.child, "CFrame", parentCF * rel)
 		if childProps then edge.out = childProps.CFrame end
 	end
 end
@@ -1090,7 +1107,7 @@ local function observe(ws)
 	if not ctx.__physicsObserver then
 		ctx.__physicsObserver = true
 		local previous = ctx.onMutate
-		ctx.onMutate = function(kind,obj,key,...)
+		ctx.onMutate = function(kind,obj,key,value,old)
 			if kind == "prop" and (spatialKeys[key] or key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity" or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
 				local root = ctx.workspace or ws
 				local index = rawget(root,"__physicsIndex")
@@ -1119,7 +1136,7 @@ local function observe(ws)
 					end
 				end
 			end
-			if previous then return previous(kind,obj,key,...) end
+			if previous then return previous(kind,obj,key,value,old) end
 		end
 	end
 	-- FireCFrameChanged bulk moves bypass the core mutation callback.
@@ -1128,7 +1145,10 @@ local function observe(ws)
 		rawset(ws,"BulkMoveTo",function(root,parts,...)
 			local index = rawget(root,"__physicsIndex")
 			if index and type(parts)=="table" then
-				for _,part in parts do moved(index,part) end
+				local static = index.static
+				for _,part in parts do
+					if static[part] then moved(index,part) end
+				end
 			end
 			return bulk(root,parts,...)
 		end)
@@ -1177,30 +1197,28 @@ local function unlink(index,node)
 	if after then index.prev[after] = before end
 end
 
-local function ranked(index,set)
-	local ranks, byRank, out = {}, {}, {}
-	for node in set do
-		local rank = index.order[node]
-		table.insert(ranks,rank)
-		byRank[rank] = node
-	end
-	table.sort(ranks)
-	for i, rank in ranks do out[i] = byRank[rank] end
-	return out
-end
-
 -- Fixed parts live in the grid; everything else is walked by every query.
 function Physics:_settle(index,part)
-	index.shifted[part] = nil
+	if index.shifted[part] then index.shifted[part] = nil end
 	if index.anchored[part] and not index.jointed[part] then
-		local size, keys = get(part,"Size"), {}
+		local size = get(part,"Size")
 		local bounds = self:_partBounds(part,get(part,"CFrame"),size)
-		if cells(bounds.min,bounds.max,1e-5*(1+size.X+size.Y+size.Z),128,function(key)
-			local list = index.grid[key]
-			if list then table.insert(list,part) else index.grid[key] = {part} end
-			table.insert(keys,key)
-		end) then
-			index.static[part], index.movingSet[part] = keys, nil
+		local lo,hi = bounds.min,bounds.max
+		local x,y,z,a,b,c = cells(lo.x,lo.y,lo.z,hi.x,hi.y,hi.z,1e-5*(1+size.X+size.Y+size.Z),128)
+		if x then
+			local grid, keys = index.grid, table.create((a-x+1)*(b-y+1)*(c-z+1))
+			for i=x,a do
+				for j=y,b do
+					for k=z,c do
+						local key = cellKey(i,j,k)
+						local list = grid[key]
+						if list then table.insert(list,part) else grid[key] = {part} end
+						table.insert(keys,key)
+					end
+				end
+			end
+			index.static[part] = keys
+			if index.movingSet[part] then index.movingSet[part] = nil end
 			return
 		end
 	end
@@ -1274,10 +1292,13 @@ end
 function Physics:_finish(index)
 	if index.rejoin then self:_rejoin(index) end
 	-- New tables, so a caller part-way through the old ones is not disturbed.
-	index.moving, index.anchoredMoving, index.parts = ranked(index,index.movingSet), {}, nil
-	for _, part in index.moving do
-		if index.anchored[part] then table.insert(index.anchoredMoving,part) end
+	local moving, anchoredMoving, free = {}, {}, {}
+	for part in index.movingSet do
+		table.insert(moving,part)
+		if index.anchored[part] then table.insert(anchoredMoving,part) else free[part] = true end
 	end
+	index.moving, index.anchoredMoving, index.free, index.parts = moving, anchoredMoving, ranked(index,free), nil
+	index.movingBounds, index.anchoredBounds = {}, {}
 end
 
 function Physics:_build(ws)
@@ -1456,7 +1477,10 @@ function Physics:_sweep(asm, index, motion)
 		if not get(p, "CanCollide", true) then continue end
 		local cf, size = get(p,"CFrame"), get(p,"Size")
 		local a,b = obbAabb(cf, size)
-		local lo,hi = a:Min(a + motion), b:Max(b + motion)
+		local shift = nativeVector(motion.X,motion.Y,motion.Z)
+		local c,d = a + shift, b + shift
+		local lo = nativeVector(math.min(a.x,c.x), math.min(a.y,c.y), math.min(a.z,c.z))
+		local hi = nativeVector(math.max(b.x,d.x), math.max(b.y,d.y), math.max(b.z,d.z))
 		for _, other in candidates(index, lo, hi, true) do
 			if not index.anchored[other] or not self:_near(other,lo,hi) or not get(other,"CanCollide",true) then continue end
 			if not self:collisionGroupsAreCollidable(get(p,"CollisionGroup"),get(other,"CollisionGroup")) then continue end
@@ -1714,8 +1738,7 @@ function Physics:stepTouches(workspace: any, dt: number, characters: { [any]: bo
 	for _, part in listeners do
 		if listening[part] then near(part, part.__props.CFrame) end
 	end
-	for _, part in index.moving do
-		if index.anchored[part] then continue end
+	for _, part in index.free do
 		local props = part.__props
 		local v = props.AssemblyLinearVelocity
 		if v.Magnitude * SUBSTEP * 2 < math.min(props.Size.X, props.Size.Y, props.Size.Z) and dt <= 1 / 30 then continue end

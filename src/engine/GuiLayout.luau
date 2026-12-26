@@ -20,6 +20,8 @@
 ]]
 
 local D = require("../core/Datatypes")
+local Types = require("../core/Types")
+local TextMetrics = require("./TextMetrics")
 local Vector2 = D.Vector2
 
 local DEFAULT_VIEWPORT = Vector2.new(1280, 720)
@@ -33,14 +35,30 @@ GuiLayout.__index = GuiLayout
 -- Duck-typing helpers
 ---------------------------------------------------------------------------
 
+local function isInstance(inst: any): boolean
+	return type(inst) == "table" and rawget(inst, "__rbxType") == "Instance"
+end
+
+local function index(inst: any, key: string): any
+	return inst[key]
+end
+
 local function get(inst: any, key: string, default: any?): any
-	local ok, v = pcall(function()
-		return inst[key]
-	end)
+	if isInstance(inst) then
+		local v = inst.__props[key]
+		if v ~= nil then
+			return v
+		end
+	end
+	local ok, v = pcall(index, inst, key)
 	if ok and v ~= nil then
 		return v
 	end
 	return default
+end
+
+local function parentOf(inst: any): any
+	return if isInstance(inst) then rawget(inst, "__parent") else get(inst, "Parent")
 end
 
 local SUPER = {
@@ -69,6 +87,9 @@ local SUPER = {
 }
 
 local function isA(inst: any, className: string): boolean
+	if isInstance(inst) then
+		return Types.isA(inst.__className, className)
+	end
 	local ok, res = pcall(function()
 		return inst:IsA(className)
 	end)
@@ -88,6 +109,9 @@ local function isA(inst: any, className: string): boolean
 end
 
 local function children(inst: any): { any }
+	if isInstance(inst) then
+		return inst.__children
+	end
 	local ok, res = pcall(function()
 		return inst:GetChildren()
 	end)
@@ -97,12 +121,22 @@ local function children(inst: any): { any }
 	return {}
 end
 
+local enumNames = setmetatable({}, { __mode = "k" })
+
 local function enumName(v: any, default: string): string
 	if v == nil then
 		return default
 	end
+	local name = enumNames[v]
+	if name then
+		return name
+	end
 	if D.typeof(v) == "EnumItem" then
-		return v.Name
+		name = v.Name
+		if type(v) == "userdata" then
+			enumNames[v] = name
+		end
+		return name
 	end
 	if type(v) == "string" then
 		return v
@@ -119,11 +153,35 @@ local function findChildOfClass(inst: any, className: string): any?
 	return nil
 end
 
+local udims = setmetatable({}, { __mode = "k" })
+local udim2s = setmetatable({}, { __mode = "k" })
+
 local function udimPx(u: any, base: number, scale: number): number
 	if u == nil then
 		return 0
 	end
-	return u.Scale * base + u.Offset * scale
+	local known = udims[u]
+	if not known then
+		if typeof(u) ~= "UDim" then
+			return u.Scale * base + u.Offset * scale
+		end
+		known = { u.Scale, u.Offset }
+		udims[u] = known
+	end
+	return known[1] * base + known[2] * scale
+end
+
+local function udim2Px(u: any, baseX: number, baseY: number, scale: number): (number, number)
+	local known = udim2s[u]
+	if not known then
+		if typeof(u) ~= "UDim2" then
+			return udimPx(u.X, baseX, scale), udimPx(u.Y, baseY, scale)
+		end
+		local x, y = u.X, u.Y
+		known = { x.Scale, x.Offset, y.Scale, y.Offset }
+		udim2s[u] = known
+	end
+	return known[1] * baseX + known[2] * scale, known[3] * baseY + known[4] * scale
 end
 
 local function rect(x: number, y: number, w: number, h: number)
@@ -159,6 +217,44 @@ local function fullName(inst: any): string
 	return tostring(get(inst, "Name", "?"))
 end
 
+local NO_PROPS = table.freeze({})
+
+local function propsOf(inst: any): any
+	return if isInstance(inst) then inst.__props else NO_PROPS
+end
+
+local MODIFIERS = { "UIScale", "UIPadding", "UISizeConstraint", "UIAspectRatioConstraint" }
+local classRoles = {}
+
+local function rolesOf(inst: any): any
+	local class = if isInstance(inst) then inst.__className else nil
+	local roles = if class then classRoles[class] else nil
+	if not roles then
+		local modifiers = {}
+		for _, name in MODIFIERS do
+			if isA(inst, name) then
+				table.insert(modifiers, name)
+			end
+		end
+		roles = {
+			object = isA(inst, "GuiObject"),
+			group = isA(inst, "CanvasGroup"),
+			scrolls = isA(inst, "ScrollingFrame"),
+			list = isA(inst, "UIListLayout"),
+			grid = isA(inst, "UIGridLayout"),
+			folder = isA(inst, "Folder"),
+			screen = isA(inst, "ScreenGui"),
+			modifiers = if #modifiers > 0 then modifiers else nil,
+		}
+		roles.layout = roles.list or roles.grid
+		roles.used = roles.object or roles.layout or roles.folder or roles.modifiers ~= nil
+		if class then
+			classRoles[class] = roles
+		end
+	end
+	return roles
+end
+
 ---------------------------------------------------------------------------
 -- Solver
 ---------------------------------------------------------------------------
@@ -168,6 +264,7 @@ function GuiLayout.new()
 	self._cache = setmetatable({}, { __mode = "k" }) -- playerGui -> assembled result
 	self._screenCache = setmetatable({}, { __mode = "k" }) -- ScreenGui -> solved screen
 	self._owner = setmetatable({}, { __mode = "kv" }) -- descendant -> ScreenGui it was solved under
+	self._counts = setmetatable({}, { __mode = "k" })
 	return self
 end
 
@@ -214,108 +311,130 @@ function GuiLayout:invalidate(inst: any?, propKey: string?)
 	end
 	local node = inst
 	while node ~= nil do
-		if isA(node, "ScreenGui") then
-			self:_dirtyScreen(node)
+		if rolesOf(node).screen then
+			if not rawequal(node, previous) then
+				self:_dirtyScreen(node)
+			end
 			break
 		end
-		node = get(node, "Parent")
+		node = parentOf(node)
 	end
 end
 
 local computeSize
 
--- Text area of an object: its size minus any UIPadding.
-local function textArea(obj: any, w: number, h: number, childScale: number): (number, number)
+-- Text area of an object: its size minus any UIPadding, and where it starts.
+local function textArea(obj: any, w: number, h: number, childScale: number): (number, number, number, number)
+	local left, top = 0, 0
 	local pad = findChildOfClass(obj, "UIPadding")
 	if pad then
-		w -= udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
-		h -= udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
+		left, top = udimPx(get(pad, "PaddingLeft"), w, childScale), udimPx(get(pad, "PaddingTop"), h, childScale)
+		w -= left + udimPx(get(pad, "PaddingRight"), w, childScale)
+		h -= top + udimPx(get(pad, "PaddingBottom"), h, childScale)
 	end
-	return math.max(0, w), math.max(0, h)
+	return math.max(0, w), math.max(0, h), left, top
+end
+
+local RICH_ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
+-- What RichText shows. Like Studio, markup with a mistake in it is shown as it was written.
+local function richToPlain(text: string): string
+	local out, open, at = {}, {}, 1
+	while true do
+		local mark = string.find(text, "[<&]", at)
+		table.insert(out, string.sub(text, at, (mark or 0) - 1))
+		if not mark then break end
+		if string.byte(text, mark) == 38 then
+			local name = string.match(text, "^&(#?%w+);", mark)
+			local code = name and (tonumber(string.match(name, "^#(%d+)$")) or tonumber(string.match(name, "^#[xX](%x+)$") or "", 16))
+			local char = if code and code <= 0x10FFFF then utf8.char(code) else name and RICH_ENTITIES[name]
+			if name and not char then return text end
+			table.insert(out, char or "&")
+			at = mark + if name then #name + 2 else 1
+		else
+			local _, comment = string.find(text, "^<!%-%-.-%-%->", mark)
+			local closing, name, rest = string.match(text, "^<(/?)(%a%w*)([^<>]*)>", mark)
+			if comment then
+				at = comment + 1
+			elseif not name then
+				return text
+			else
+				if closing == "/" then
+					if table.remove(open) ~= name then return text end
+				elseif string.sub(rest, -1) ~= "/" then
+					table.insert(open, name)
+				elseif name == "br" then
+					table.insert(out, "\n")
+				end
+				at = mark + 2 + #closing + #name + #rest
+			end
+		end
+	end
+	return if #open > 0 then text else table.concat(out)
 end
 
 local function plainText(obj: any): string
 	local text = tostring(get(obj, "Text", ""))
 	if get(obj, "RichText", false) == true then
-		text = (string.gsub((string.gsub(text, "<br%s*/?>", "\n")), "<[^>]*>", ""))
+		return richToPlain(text)
 	end
 	return text
 end
 
--- Width/height of plain text at font size ts (0.56em average glyph, 1.15 line height).
-local function measureText(text: string, ts: number, wrapped: boolean, maxW: number): (number, number)
-	local lines, widest = 0, 0
-	for _, line in string.split(text, "\n") do
-		local lw = (utf8.len(line) or #line) * ts * 0.56
-		widest = math.max(widest, lw)
-		lines += if wrapped and maxW > 4 then math.max(1, math.ceil(lw / maxW)) else 1
-	end
-	if wrapped and maxW > 4 then
-		widest = math.min(widest, math.max(0, maxW - 2))
-	end
-	return math.ceil(widest) + 2, math.ceil(lines * ts * 1.15)
-end
-
--- Largest TextScaled font size that fits w x h (Roblox caps at 100 unless UITextSizeConstraint says otherwise).
-local function scaledTextSize(obj: any, text: string, w: number, h: number, childScale: number): number
-	local lo, hi = 1, 100 * childScale
-	local limit = findChildOfClass(obj, "UITextSizeConstraint")
-	if limit then
-		lo = (get(limit, "MinTextSize", 1) or 1) * childScale
-		hi = math.max(lo, (get(limit, "MaxTextSize", 100) or 100) * childScale)
-	end
-	local wrapped = get(obj, "TextWrapped", false) == true
-	local best = lo
-	for _ = 1, 12 do
-		local mid = (lo + hi) / 2
-		local tw, th = measureText(text, mid, wrapped, w)
-		if tw <= w + 1 and th <= h + 1 then
-			best, lo = mid, mid
-		else
-			hi = mid
+-- Lays the text of an object out in a w x h area (math.huge: no limit yet, for AutomaticSize).
+local function layoutText(obj: any, text: string, w: number, h: number, childScale: number): any
+	local face = TextMetrics.face(get(obj, "FontFace"))
+	local lineHeight = get(obj, "LineHeight", 1)
+	lineHeight = if lineHeight == lineHeight then math.clamp(lineHeight, 0, 3) else 1
+	local textSize = get(obj, "TextSize", 14)
+	textSize = if textSize == textSize then math.clamp(textSize, 1, 100) else 14
+	if get(obj, "TextScaled", false) == true and h < math.huge then
+		local low, high = 1, 100
+		local limit = findChildOfClass(obj, "UITextSizeConstraint")
+		if limit then
+			low = get(limit, "MinTextSize", 1)
+			high = math.max(low, math.min(100, get(limit, "MaxTextSize", 100)))
 		end
+		local size = TextMetrics.scaledSize(face, text, w, h, low * childScale, high * childScale, lineHeight)
+		return TextMetrics.layout(face, text, size, w, h, lineHeight)
 	end
-	return best
-end
-
-local function estimateTextSize(obj: any, maxW: number, childScale: number): (number, number)
-	local text = plainText(obj)
-	if text == "" then
-		return 0, 0
-	end
-	local ts = (get(obj, "TextSize", 14) or 14) * childScale
-	return measureText(text, ts, get(obj, "TextWrapped", false) == true, maxW)
+	local wrapped = get(obj, "TextWrapped", false) == true and w > 0
+	return TextMetrics.layout(face, text, textSize * childScale, if wrapped then w else nil, h, lineHeight)
 end
 
 -- Splits a UIListLayout with Wraps=true into lines. `room` is the main-axis space.
-local function wrapLines(sizes: { any }, vertical: boolean, room: number, gap: number): { any }
+local function wrapLines(mains: { number }, crosses: { number }, room: number, gap: number): { any }
 	local lines = {}
 	local line
-	for i, size in sizes do
-		local main = if vertical then size.Y else size.X
+	for i, main in mains do
 		if not line or line.main + gap + main > room + 1e-3 then
 			line = { main = -gap, cross = 0, items = {} }
 			table.insert(lines, line)
 		end
 		line.main += gap + main
-		line.cross = math.max(line.cross, if vertical then size.X else size.Y)
+		line.cross = math.max(line.cross, crosses[i])
 		table.insert(line.items, i)
 	end
 	return lines
 end
 
 -- Forward declaration helper for automatic sizing on list/grid containers.
-local function measureAutoChildren(obj: any, baseW: number, baseH: number, childScale: number, depth: number): (number, number)
-	if depth > 12 then
-		return baseW, baseH
-	end
-	local auto = enumName(get(obj, "AutomaticSize"), "None")
-	if auto == "None" then
-		return baseW, baseH
-	end
+local function measureAutoChildren(obj: any, parts: any, auto: string, baseW: number, baseH: number, childScale: number, depth: number): (number, number)
 	local w, h = baseW, baseH
-	if hasText(obj) then
-		local tw, th = estimateTextSize(obj, w, childScale)
+	local text = if hasText(obj) then plainText(obj) else ""
+	if text ~= "" then
+		local pad, padW, padH = parts.UIPadding, 0, 0
+		if pad then
+			padW = udimPx(get(pad, "PaddingLeft"), w, childScale) + udimPx(get(pad, "PaddingRight"), w, childScale)
+			padH = udimPx(get(pad, "PaddingTop"), h, childScale) + udimPx(get(pad, "PaddingBottom"), h, childScale)
+		end
+		-- The caller multiplies the box by the object's own UIScale, but text does not grow in proportion.
+		local own = if parts.UIScale then get(parts.UIScale, "Scale", 1) else 1
+		if type(own) ~= "number" or not (own > 0) then own = 1 end
+		local room = if auto == "Y" then w else math.huge
+		local limit = parts.UISizeConstraint and get(parts.UISizeConstraint, "MaxSize")
+		if limit then room = math.min(room, limit.X) end
+		local laid = layoutText(obj, text, math.max(1, room - padW) * own, math.huge, childScale * own)
+		local tw, th = laid.width / own + padW, laid.height / own + padH
 		if auto == "X" or auto == "XY" then
 			w = math.max(w, tw)
 		end
@@ -325,15 +444,16 @@ local function measureAutoChildren(obj: any, baseW: number, baseH: number, child
 	end
 	local guiChildren, layout = {}, nil
 	for _, c in children(obj) do
-		if isA(c, "GuiObject") and get(c, "Visible", true) ~= false then
+		local roles = rolesOf(c)
+		if roles.object and get(c, "Visible", true) ~= false then
 			table.insert(guiChildren, c)
-		elseif (isA(c, "UIListLayout") or isA(c, "UIGridLayout")) and layout == nil then
+		elseif roles.layout and layout == nil then
 			layout = c
 		end
 	end
 	if #guiChildren > 0 then
-		local childCtx = { size = Vector2.new(math.max(w, 1), math.max(h, 1)), scale = childScale, depth = depth + 1 }
-		local pad = findChildOfClass(obj, "UIPadding")
+		local roomW, roomH = math.max(w, 1), math.max(h, 1)
+		local pad = parts.UIPadding
 		local pl, pr, pt, pb = 0, 0, 0, 0
 		if pad then
 			pl = udimPx(get(pad, "PaddingLeft"), w, childScale)
@@ -341,36 +461,40 @@ local function measureAutoChildren(obj: any, baseW: number, baseH: number, child
 			pt = udimPx(get(pad, "PaddingTop"), h, childScale)
 			pb = udimPx(get(pad, "PaddingBottom"), h, childScale)
 		end
-		if layout and isA(layout, "UIListLayout") then
+		if layout and rolesOf(layout).list then
 			local vertical = enumName(get(layout, "FillDirection"), "Vertical") == "Vertical"
 			local gap = udimPx(get(layout, "Padding"), if vertical then h else w, childScale)
 			local total, cross = 0, 0
+			local mains, crosses = {}, {}
 			for i, c in guiChildren do
-				local cs = computeSize(c, childCtx)
-				local main = if vertical then cs.Y else cs.X
-				local cr = if vertical then cs.X else cs.Y
+				local sizeX, sizeY = computeSize(c, propsOf(c), roomW, roomH, childScale, depth + 1)
+				local main = if vertical then sizeY else sizeX
+				local cr = if vertical then sizeX else sizeY
+				mains[i], crosses[i] = main, cr
 				total += main + (if i > 1 then gap else 0)
 				cross = math.max(cross, cr)
 			end
 			local mainAxis = if vertical then "Y" else "X"
 			if get(layout, "Wraps", false) == true and string.find(auto, mainAxis, 1, true) == nil then
-				local sizes = {}
-				for i, c in guiChildren do sizes[i] = computeSize(c, childCtx) end
 				local room = if vertical then h - pt - pb else w - pl - pr
 				cross = -gap
-				for _, line in wrapLines(sizes, vertical, room, gap) do cross += gap + line.cross end
+				for _, line in wrapLines(mains, crosses, room, gap) do cross += gap + line.cross end
 			end
 			local cw = (if vertical then cross else total) + pl + pr
 			local ch = (if vertical then total else cross) + pt + pb
 			if auto == "X" or auto == "XY" then w = math.max(w, cw) end
 			if auto == "Y" or auto == "XY" then h = math.max(h, ch) end
-		elseif layout and isA(layout, "UIGridLayout") then
+		elseif layout and rolesOf(layout).grid then
 			local availW, availH = math.max(0, w - pl - pr), math.max(0, h - pt - pb)
 			local cellU, padU = get(layout, "CellSize"), get(layout, "CellPadding")
-			local cellW = if cellU then udimPx(cellU.X, availW, childScale) else 100
-			local cellH = if cellU then udimPx(cellU.Y, availH, childScale) else 100
-			local padX = if padU then udimPx(padU.X, availW, childScale) else 5
-			local padY = if padU then udimPx(padU.Y, availH, childScale) else 5
+			local cellW, cellH = 100, 100
+			if cellU then
+				cellW, cellH = udim2Px(cellU, availW, availH, childScale)
+			end
+			local padX, padY = 5, 5
+			if padU then
+				padX, padY = udim2Px(padU, availW, availH, childScale)
+			end
 			local horizontal = enumName(get(layout, "FillDirection"), "Horizontal") == "Horizontal"
 			local maxCells = get(layout, "FillDirectionMaxCells", 0)
 			local n = #guiChildren
@@ -392,15 +516,17 @@ local function measureAutoChildren(obj: any, baseW: number, baseH: number, child
 		else
 			local maxR, maxB = 0, 0
 			for _, c in guiChildren do
-				local cs = computeSize(c, childCtx)
+				local sizeX, sizeY = computeSize(c, propsOf(c), roomW, roomH, childScale, depth + 1)
 				local pos = get(c, "Position")
 				local ap = get(c, "AnchorPoint", ZERO2)
-				local ax = if pos then udimPx(pos.X, w, childScale) else 0
-				local ay = if pos then udimPx(pos.Y, h, childScale) else 0
-				local lx = ax - ap.X * cs.X
-				local ly = ay - ap.Y * cs.Y
-				maxR = math.max(maxR, lx + cs.X)
-				maxB = math.max(maxB, ly + cs.Y)
+				local ax, ay = 0, 0
+				if pos then
+					ax, ay = udim2Px(pos, w, h, childScale)
+				end
+				local lx = ax - ap.X * sizeX
+				local ly = ay - ap.Y * sizeY
+				maxR = math.max(maxR, lx + sizeX)
+				maxB = math.max(maxB, ly + sizeY)
 			end
 			if auto == "X" or auto == "XY" then w = math.max(w, maxR + pl + pr) end
 			if auto == "Y" or auto == "XY" then h = math.max(h, maxB + pt + pb) end
@@ -409,19 +535,65 @@ local function measureAutoChildren(obj: any, baseW: number, baseH: number, child
 	return w, h
 end
 
--- Size of a GuiObject before layout positioning. Returns size, childScale.
-computeSize = function(obj: any, ctx: any): (any, number)
-	local s = get(obj, "Size")
+-- Collect GuiObjects under a container (flattening Folders) plus the layout object and the first modifier of each class.
+local NO_PARTS = table.freeze({ objects = table.freeze({}) })
+
+local function addObject(parts: any, obj: any, roles: any)
+	table.insert(parts.objects, obj)
+	if roles.group then
+		parts.groups = true
+	end
+end
+
+local function addFolder(parts: any, folder: any)
+	for _, c in children(folder) do
+		local roles = rolesOf(c)
+		if roles.object then
+			addObject(parts, c, roles)
+		elseif roles.folder and not roles.layout then -- layouts inside folders don't affect outer siblings
+			addFolder(parts, c)
+		end
+	end
+end
+
+local function partsOf(container: any): any
+	local parts: any = NO_PARTS
+	local real = isInstance(container)
+	for _, c in children(container) do
+		local roles = if real then classRoles[c.__className] or rolesOf(c) else rolesOf(c)
+		if not roles.used then
+			continue
+		end
+		if parts == NO_PARTS then
+			parts = { objects = {}, real = real }
+		end
+		if roles.object then
+			addObject(parts, c, roles)
+		elseif roles.layout then
+			parts.layout = parts.layout or c
+		elseif roles.folder then
+			addFolder(parts, c)
+		end
+		if roles.modifiers then
+			for _, name in roles.modifiers do
+				parts[name] = parts[name] or c
+			end
+		end
+	end
+	return parts
+end
+
+-- Size of a GuiObject before layout positioning. Returns width, height, childScale and its parts.
+computeSize = function(obj: any, props: any, baseW: number, baseH: number, scale: number, depth: number): (number, number, number, any)
+	local s = props.Size or get(obj, "Size")
 	local w, h = 100, 100
 	if s then
-		local constraint = enumName(get(obj, "SizeConstraint"), "RelativeXY")
-		local baseX = if constraint == "RelativeYY" then ctx.size.Y else ctx.size.X
-		local baseY = if constraint == "RelativeXX" then ctx.size.X else ctx.size.Y
-		w = udimPx(s.X, baseX, ctx.scale)
-		h = udimPx(s.Y, baseY, ctx.scale)
+		local constraint = enumNames[props.SizeConstraint] or enumName(get(obj, "SizeConstraint"), "RelativeXY")
+		w, h = udim2Px(s, if constraint == "RelativeYY" then baseH else baseW, if constraint == "RelativeXX" then baseW else baseH, scale)
 	end
-	local childScale = ctx.scale
-	local uiScale = findChildOfClass(obj, "UIScale")
+	local parts = if props == NO_PROPS or #obj.__children > 0 then partsOf(obj) else NO_PARTS
+	local childScale = scale
+	local uiScale = parts.UIScale
 	local scaleFactor = 1
 	if uiScale then
 		local k = get(uiScale, "Scale", 1)
@@ -430,15 +602,20 @@ computeSize = function(obj: any, ctx: any): (any, number)
 			childScale *= k
 		end
 	end
-	w, h = measureAutoChildren(obj, w, h, ctx.scale, ctx.depth or 0)
-	local sizeC = findChildOfClass(obj, "UISizeConstraint")
+	if depth <= 12 then
+		local auto = enumNames[props.AutomaticSize] or enumName(get(obj, "AutomaticSize"), "None")
+		if auto ~= "None" then
+			w, h = measureAutoChildren(obj, parts, auto, w, h, scale, depth)
+		end
+	end
+	local sizeC = parts.UISizeConstraint
 	if sizeC then
 		local mn = get(sizeC, "MinSize", ZERO2)
 		local mx = get(sizeC, "MaxSize", Vector2.new(math.huge, math.huge))
 		w = math.clamp(w, mn.X, math.max(mn.X, mx.X))
 		h = math.clamp(h, mn.Y, math.max(mn.Y, mx.Y))
 	end
-	local ar = findChildOfClass(obj, "UIAspectRatioConstraint")
+	local ar = parts.UIAspectRatioConstraint
 	if ar then
 		local ratio = get(ar, "AspectRatio", 1)
 		if type(ratio) == "number" and ratio > 0 then
@@ -461,23 +638,37 @@ computeSize = function(obj: any, ctx: any): (any, number)
 	end
 	w *= scaleFactor
 	h *= scaleFactor
-	return Vector2.new(math.max(0, w), math.max(0, h)), childScale
+	return math.max(0, w), math.max(0, h), childScale, parts
 end
 
-local function sortItems(items: { any }, sortOrder: string)
+local function sortItems(items: { number }, insts: { any }, sortOrder: string)
+	local sorted, last = true, nil
+	if sortOrder == "LayoutOrder" or sortOrder == "Name" then
+		for i, at in items do
+			local v = propsOf(insts[at])[sortOrder]
+			if v == nil or (i > 1 and v ~= last and not (type(v) == type(last) and last < v)) then
+				sorted = false
+				break
+			end
+			last = v
+		end
+	end
+	if sorted then
+		return
+	end
 	table.sort(items, function(a, b)
 		if sortOrder == "LayoutOrder" then
-			local la, lb = get(a.inst, "LayoutOrder", 0), get(b.inst, "LayoutOrder", 0)
+			local la, lb = get(insts[a], "LayoutOrder", 0), get(insts[b], "LayoutOrder", 0)
 			if la ~= lb then
 				return la < lb
 			end
 		elseif sortOrder == "Name" then
-			local na, nb = tostring(get(a.inst, "Name", "")), tostring(get(b.inst, "Name", ""))
+			local na, nb = tostring(get(insts[a], "Name", "")), tostring(get(insts[b], "Name", ""))
 			if na ~= nb then
 				return na < nb
 			end
 		end
-		return a.treeIdx < b.treeIdx
+		return a < b
 	end)
 end
 
@@ -490,100 +681,108 @@ local function alignOffset(name: string, free: number, startName: string, endNam
 	return free / 2
 end
 
-local function applyListLayout(layout: any, items: { any }, ctx: any, result: any)
+local function visibleItems(first: number, last: number, insts: { any }): { number }
 	local visible = {}
-	for _, it in items do
-		if get(it.inst, "Visible", true) ~= false then
-			table.insert(visible, it)
+	for at = first, last do
+		if get(insts[at], "Visible", true) ~= false then
+			table.insert(visible, at)
 		end
 	end
-	sortItems(visible, enumName(get(layout, "SortOrder"), "LayoutOrder"))
+	return visible
+end
+
+local function applyListLayout(layout: any, first: number, last: number, ctx: any, solved: any)
+	local xs, ys, ws, hs = solved.x, solved.y, solved.w, solved.h
+	local visible = visibleItems(first, last, solved.inst)
+	sortItems(visible, solved.inst, enumName(get(layout, "SortOrder"), "LayoutOrder"))
 	local vertical = enumName(get(layout, "FillDirection"), "Vertical") == "Vertical"
 	local hAlign = enumName(get(layout, "HorizontalAlignment"), "Left")
 	local vAlign = enumName(get(layout, "VerticalAlignment"), "Top")
 	local padU = get(layout, "Padding")
-	local pad = udimPx(padU, if vertical then ctx.size.Y else ctx.size.X, ctx.scale)
+	local pad = udimPx(padU, if vertical then ctx.h else ctx.w, ctx.scale)
 	if get(layout, "Wraps", false) == true then
-		local sizes = {}
-		for i, it in visible do sizes[i] = it.size end
-		local lines = wrapLines(sizes, vertical, if vertical then ctx.size.Y else ctx.size.X, pad)
+		local mains, crosses = {}, {}
+		for i, at in visible do
+			mains[i] = if vertical then hs[at] else ws[at]
+			crosses[i] = if vertical then ws[at] else hs[at]
+		end
+		local lines = wrapLines(mains, crosses, if vertical then ctx.h else ctx.w, pad)
 		local mainMax, crossTotal = 0, -pad
 		for _, line in lines do
 			mainMax = math.max(mainMax, line.main)
 			crossTotal += pad + line.cross
 		end
 		crossTotal = math.max(0, crossTotal)
-		local crossAt = if vertical then alignOffset(hAlign, ctx.size.X - crossTotal, "Left", "Right")
-			else alignOffset(vAlign, ctx.size.Y - crossTotal, "Top", "Bottom")
+		local crossAt = if vertical then alignOffset(hAlign, ctx.w - crossTotal, "Left", "Right")
+			else alignOffset(vAlign, ctx.h - crossTotal, "Top", "Bottom")
 		for _, line in lines do
-			local mainAt = if vertical then alignOffset(vAlign, ctx.size.Y - line.main, "Top", "Bottom")
-				else alignOffset(hAlign, ctx.size.X - line.main, "Left", "Right")
+			local mainAt = if vertical then alignOffset(vAlign, ctx.h - line.main, "Top", "Bottom")
+				else alignOffset(hAlign, ctx.w - line.main, "Left", "Right")
 			for _, i in line.items do
-				local it = visible[i]
+				local at = visible[i]
 				if vertical then
-					local inset = alignOffset(hAlign, line.cross - it.size.X, "Left", "Right")
-					it.topLeft = ctx.pos + Vector2.new(crossAt + inset, mainAt)
-					mainAt += it.size.Y + pad
+					local inset = alignOffset(hAlign, line.cross - ws[at], "Left", "Right")
+					xs[at], ys[at] = ctx.x + (crossAt + inset), ctx.y + mainAt
+					mainAt += hs[at] + pad
 				else
-					local inset = alignOffset(vAlign, line.cross - it.size.Y, "Top", "Bottom")
-					it.topLeft = ctx.pos + Vector2.new(mainAt, crossAt + inset)
-					mainAt += it.size.X + pad
+					local inset = alignOffset(vAlign, line.cross - hs[at], "Top", "Bottom")
+					xs[at], ys[at] = ctx.x + mainAt, ctx.y + (crossAt + inset)
+					mainAt += ws[at] + pad
 				end
 			end
 			crossAt += line.cross + pad
 		end
-		result.contentSizes[layout] = if vertical then Vector2.new(crossTotal, mainMax) else Vector2.new(mainMax, crossTotal)
+		solved.contentSizes[layout] = if vertical then Vector2.new(crossTotal, mainMax) else Vector2.new(mainMax, crossTotal)
 		return
 	end
 	local total, cross = 0, 0
-	for i, it in visible do
-		local main = if vertical then it.size.Y else it.size.X
-		local c = if vertical then it.size.X else it.size.Y
+	for i, at in visible do
+		local main = if vertical then hs[at] else ws[at]
+		local c = if vertical then ws[at] else hs[at]
 		total += main + (if i > 1 then pad else 0)
 		cross = math.max(cross, c)
 	end
 	local cursor
 	if vertical then
-		cursor = alignOffset(vAlign, ctx.size.Y - total, "Top", "Bottom")
+		cursor = alignOffset(vAlign, ctx.h - total, "Top", "Bottom")
 	else
-		cursor = alignOffset(hAlign, ctx.size.X - total, "Left", "Right")
+		cursor = alignOffset(hAlign, ctx.w - total, "Left", "Right")
 	end
-	for _, it in visible do
+	for _, at in visible do
 		if vertical then
-			local x = alignOffset(hAlign, ctx.size.X - it.size.X, "Left", "Right")
-			it.topLeft = ctx.pos + Vector2.new(x, cursor)
-			cursor += it.size.Y + pad
+			local x = alignOffset(hAlign, ctx.w - ws[at], "Left", "Right")
+			xs[at], ys[at] = ctx.x + x, ctx.y + cursor
+			cursor += hs[at] + pad
 		else
-			local y = alignOffset(vAlign, ctx.size.Y - it.size.Y, "Top", "Bottom")
-			it.topLeft = ctx.pos + Vector2.new(cursor, y)
-			cursor += it.size.X + pad
+			local y = alignOffset(vAlign, ctx.h - hs[at], "Top", "Bottom")
+			xs[at], ys[at] = ctx.x + cursor, ctx.y + y
+			cursor += ws[at] + pad
 		end
 	end
-	result.contentSizes[layout] = if vertical then Vector2.new(cross, total) else Vector2.new(total, cross)
+	solved.contentSizes[layout] = if vertical then Vector2.new(cross, total) else Vector2.new(total, cross)
 end
 
-local function applyGridLayout(layout: any, items: { any }, ctx: any, result: any)
-	local visible = {}
-	for _, it in items do
-		if get(it.inst, "Visible", true) ~= false then
-			table.insert(visible, it)
-		end
-	end
-	sortItems(visible, enumName(get(layout, "SortOrder"), "LayoutOrder"))
+local function applyGridLayout(layout: any, first: number, last: number, ctx: any, solved: any)
+	local visible = visibleItems(first, last, solved.inst)
+	sortItems(visible, solved.inst, enumName(get(layout, "SortOrder"), "LayoutOrder"))
 	local cellU = get(layout, "CellSize")
 	local padU = get(layout, "CellPadding")
-	local cw = if cellU then udimPx(cellU.X, ctx.size.X, ctx.scale) else 100
-	local ch = if cellU then udimPx(cellU.Y, ctx.size.Y, ctx.scale) else 100
-	local px = if padU then udimPx(padU.X, ctx.size.X, ctx.scale) else 5
-	local py = if padU then udimPx(padU.Y, ctx.size.Y, ctx.scale) else 5
+	local cw, ch = 100, 100
+	if cellU then
+		cw, ch = udim2Px(cellU, ctx.w, ctx.h, ctx.scale)
+	end
+	local px, py = 5, 5
+	if padU then
+		px, py = udim2Px(padU, ctx.w, ctx.h, ctx.scale)
+	end
 	local horizontal = enumName(get(layout, "FillDirection"), "Horizontal") == "Horizontal"
 	local maxCells = get(layout, "FillDirectionMaxCells", 0)
 	local n = #visible
 	local perLine
 	if horizontal then
-		perLine = if cw + px > 0 then math.floor((ctx.size.X + px) / (cw + px)) else n
+		perLine = if cw + px > 0 then math.floor((ctx.w + px) / (cw + px)) else n
 	else
-		perLine = if ch + py > 0 then math.floor((ctx.size.Y + py) / (ch + py)) else n
+		perLine = if ch + py > 0 then math.floor((ctx.h + py) / (ch + py)) else n
 	end
 	perLine = math.max(1, perLine)
 	if type(maxCells) == "number" and maxCells > 0 then
@@ -603,12 +802,12 @@ local function applyGridLayout(layout: any, items: { any }, ctx: any, result: an
 	local contentH = math.max(0, rows * ch + math.max(0, rows - 1) * py)
 	local hAlign = enumName(get(layout, "HorizontalAlignment"), "Left")
 	local vAlign = enumName(get(layout, "VerticalAlignment"), "Top")
-	local ox = alignOffset(hAlign, ctx.size.X - contentW, "Left", "Right")
-	local oy = alignOffset(vAlign, ctx.size.Y - contentH, "Top", "Bottom")
+	local ox = alignOffset(hAlign, ctx.w - contentW, "Left", "Right")
+	local oy = alignOffset(vAlign, ctx.h - contentH, "Top", "Bottom")
 	local corner = enumName(get(layout, "StartCorner"), "TopLeft")
 	local mirrorX = corner == "TopRight" or corner == "BottomRight"
 	local mirrorY = corner == "BottomLeft" or corner == "BottomRight"
-	for i, it in visible do
+	for i, at in visible do
 		local idx = i - 1
 		local col, row
 		if horizontal then
@@ -624,155 +823,246 @@ local function applyGridLayout(layout: any, items: { any }, ctx: any, result: an
 		if mirrorY then
 			y = contentH - ch - y
 		end
-		it.size = Vector2.new(cw, ch)
-		it.topLeft = ctx.pos + Vector2.new(ox + x, oy + y)
+		solved.w[at], solved.h[at] = cw, ch
+		solved.x[at], solved.y[at] = ctx.x + (ox + x), ctx.y + (oy + y)
 	end
-	result.contentSizes[layout] = Vector2.new(contentW, contentH)
+	solved.contentSizes[layout] = Vector2.new(contentW, contentH)
 end
 
--- Collect GuiObjects under a container (flattening Folders) plus the layout object.
-local function collectGuiChildren(container: any, out: { any }, layoutOut: { any })
-	for _, c in children(container) do
-		if isA(c, "GuiObject") then
-			table.insert(out, c)
-		elseif isA(c, "UIGridLayout") or isA(c, "UIListLayout") then
-			if layoutOut[1] == nil then
-				layoutOut[1] = c
-			end
-		elseif isA(c, "Folder") then
-			local sub = {}
-			collectGuiChildren(c, sub, {}) -- layouts inside folders don't affect outer siblings
-			for _, s in sub do
-				table.insert(out, s)
-			end
+local COLUMNS = { "inst", "x", "y", "w", "h", "childScale", "parts", "ctx", "rot", "visible", "groupAlpha", "zIndex", "paintSeq" }
+
+local function newSolved(sg: any, displayOrder: number, sgIndex: number, room: number): any
+	local solved: any = {
+		sg = sg, displayOrder = displayOrder, sgIndex = sgIndex, global = false, shared = false, count = 0, painted = 0, lookups = 0,
+		contentSizes = {}, scrolls = {}, recs = {},
+	}
+	for _, name in COLUMNS do
+		solved[name] = table.create(room)
+	end
+	return solved
+end
+
+local function recordAt(solved: any, at: number): any
+	local rec = solved.recs[at]
+	if not rec then
+		local ctx = solved.ctx[at]
+		rec = {
+			inst = solved.inst[at],
+			screenGui = solved.sg,
+			absPos = Vector2.new(solved.x[at], solved.y[at]),
+			absSize = Vector2.new(solved.w[at], solved.h[at]),
+			absRot = solved.rot[at],
+			effectiveVisible = solved.visible[at],
+			groupAlpha = solved.groupAlpha[at],
+			zIndex = solved.zIndex[at],
+			effectiveZIndex = if solved.global then solved.zIndex[at] else solved.paintSeq[at],
+			clipRect = ctx.clip,
+			scroll = ctx.scroll,
+			treeSeq = at,
+			paintSeq = solved.paintSeq[at],
+			displayOrder = solved.displayOrder,
+			sgIndex = solved.sgIndex,
+			childScale = solved.childScale[at],
+			spin = ctx.spin, -- rotated ancestors, nearest first: { x, y, deg, up }
+		}
+		solved.recs[at] = rec
+	end
+	return rec
+end
+
+local function sortByZIndex(items: { number }, zIndex: { number }): { number }
+	table.sort(items, function(a, b)
+		if zIndex[a] ~= zIndex[b] then
+			return zIndex[a] < zIndex[b]
 		end
-	end
+		return a < b
+	end)
+	return items
 end
 
-function GuiLayout:_processContainer(container: any, ctx: any, sg: any, result: any, state: any)
-	local guiChildren, layoutBox = {}, {}
-	collectGuiChildren(container, guiChildren, layoutBox)
-	local layout = layoutBox[1]
-
-	local items = {}
-	for i, obj in guiChildren do
-		local size, childScale = computeSize(obj, ctx)
-		local item = { inst = obj, size = size, childScale = childScale, treeIdx = i }
-		local pos = get(obj, "Position")
-		local ap = get(obj, "AnchorPoint", ZERO2)
-		local anchor = ctx.pos
+function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
+	local objects, real = parts.objects, parts.real
+	local first, last = solved.count + 1, solved.count + #objects
+	solved.count = last
+	local insts, xs, ys, ws, hs = solved.inst, solved.x, solved.y, solved.w, solved.h
+	local scales, inners, contexts = solved.childScale, solved.parts, solved.ctx
+	local originX, originY, baseW, baseH, scale = ctx.x, ctx.y, ctx.w, ctx.h, ctx.scale
+	local at = first
+	for _, obj in objects do
+		local props = if real then obj.__props else propsOf(obj)
+		local w, h, childScale, inner = computeSize(obj, props, baseW, baseH, scale, 0)
+		local pos = props.Position or get(obj, "Position")
+		local ap = props.AnchorPoint or get(obj, "AnchorPoint", ZERO2)
+		local x, y = originX, originY
 		if pos then
-			anchor = ctx.pos
-				+ Vector2.new(udimPx(pos.X, ctx.size.X, ctx.scale), udimPx(pos.Y, ctx.size.Y, ctx.scale))
+			local px, py = udim2Px(pos, baseW, baseH, scale)
+			x, y = x + px, y + py
 		end
-		item.topLeft = anchor - Vector2.new(ap.X * size.X, ap.Y * size.Y)
-		table.insert(items, item)
+		insts[at] = obj
+		xs[at] = x - ap.X * w
+		ys[at] = y - ap.Y * h
+		ws[at] = w
+		hs[at] = h
+		scales[at] = childScale
+		inners[at] = inner
+		contexts[at] = ctx
+		at += 1
 	end
 
+	local layout = parts.layout
 	if layout then
-		if isA(layout, "UIGridLayout") then
-			applyGridLayout(layout, items, ctx, result)
+		if rolesOf(layout).grid then
+			applyGridLayout(layout, first, last, ctx, solved)
 		else
-			applyListLayout(layout, items, ctx, result)
+			applyListLayout(layout, first, last, ctx, solved)
 		end
 	end
 
 	-- Record geometry in tree order (needed for Global ZIndex ordering).
-	for _, it in items do
-		state.treeSeq += 1
-		local obj = it.inst
-		local groupAlpha = ctx.groupAlpha or 1
-		if isA(obj, "CanvasGroup") then
+	local rots, visibles, alphas, zIndex = solved.rot, solved.visible, solved.groupAlpha, solved.zIndex
+	local baseRot, baseVisible, baseAlpha = ctx.rot, ctx.visible, ctx.groupAlpha or 1
+	at = first
+	for _, obj in objects do
+		local props = if real then obj.__props else propsOf(obj)
+		local groupAlpha = baseAlpha
+		if parts.groups and rolesOf(obj).group then
 			groupAlpha *= 1 - math.clamp(get(obj, "GroupTransparency", 0), 0, 1)
 		end
-		local rec = {
-			inst = obj,
-			screenGui = sg,
-			absPos = it.topLeft,
-			absSize = it.size,
-			absRot = ctx.rot + (get(obj, "Rotation", 0) or 0),
-			effectiveVisible = ctx.visible and get(obj, "Visible", true) ~= false and groupAlpha > 0.001,
-			groupAlpha = groupAlpha,
-			zIndex = get(obj, "ZIndex", 1),
-			effectiveZIndex = 0,
-			clipRect = ctx.clip,
-			scroll = ctx.scroll,
-			treeSeq = state.treeSeq,
-			paintSeq = 0,
-			displayOrder = state.displayOrder,
-			sgIndex = state.sgIndex,
-			childScale = it.childScale,
-			spin = ctx.spin, -- rotated ancestors, nearest first: { x, y, deg, up }
-		}
-		it.rec = rec
-		result.records[obj] = rec
-		table.insert(state.recs, rec)
+		rots[at] = baseRot + (props.Rotation or get(obj, "Rotation", 0) or 0)
+		local visible = baseVisible
+		if visible then
+			visible = props.Visible
+			if visible == nil then
+				visible = get(obj, "Visible", true)
+			end
+			visible = visible ~= false and groupAlpha > 0.001
+		end
+		visibles[at] = visible
+		alphas[at] = groupAlpha
+		zIndex[at] = props.ZIndex or get(obj, "ZIndex", 1)
+		at += 1
 	end
 
 	-- Recurse; Sibling mode paints children sorted by ZIndex after their parent.
-	local ordered = table.clone(items)
-	table.sort(ordered, function(a, b)
-		if a.rec.zIndex ~= b.rec.zIndex then
-			return a.rec.zIndex < b.rec.zIndex
+	local ordered = nil
+	for at = first + 1, last do
+		local a, b = zIndex[at - 1], zIndex[at]
+		if a ~= b and not (type(a) == "number" and type(b) == "number" and a < b) then
+			ordered = table.create(last - first + 1)
+			for item = first, last do
+				table.insert(ordered, item)
+			end
+			sortByZIndex(ordered, zIndex)
+			break
 		end
-		return a.treeIdx < b.treeIdx
-	end)
-	for _, it in ordered do
-		local rec = it.rec
-		local obj = it.inst
-		state.paintSeq += 1
-		rec.paintSeq = state.paintSeq
-		local w, h = rec.absSize.X, rec.absSize.Y
-		local myRect = rect(rec.absPos.X, rec.absPos.Y, w, h)
-		local contentPos, contentSize = rec.absPos, rec.absSize
-		local isScroll = isA(obj, "ScrollingFrame")
+	end
+	local paintSeq = solved.paintSeq
+	for item = first, last do
+		at = if ordered then ordered[item - first + 1] else item
+		solved.painted += 1
+		paintSeq[at] = solved.painted
+		local obj, inner = insts[at], inners[at]
+		if #inner.objects == 0 and not inner.layout and propsOf(obj).ClipsDescendants ~= nil then
+			continue
+		end
+		local x, y, w, h, childScale = xs[at], ys[at], ws[at], hs[at], scales[at]
+		local contentX, contentY, contentW, contentH = x, y, w, h
+		local isScroll = rolesOf(obj).scrolls
+		local scroll = ctx.scroll
 		if isScroll then
 			local canvas = get(obj, "CanvasSize")
 			local cpos = get(obj, "CanvasPosition", ZERO2)
-			local cwid = if canvas then udimPx(canvas.X, w, it.childScale) else w
-			local chei = if canvas then udimPx(canvas.Y, h, it.childScale) else h
-			contentSize = Vector2.new(if cwid > 0 then cwid else w, if chei > 0 then chei else h)
-			contentPos = contentPos - cpos
-		end
-		local scroll = ctx.scroll
-		if isScroll then
+			local cwid, chei = w, h
+			if canvas then
+				cwid, chei = udim2Px(canvas, w, h, childScale)
+			end
+			contentW, contentH = if cwid > 0 then cwid else w, if chei > 0 then chei else h
+			contentX, contentY = x - cpos.X, y - cpos.Y
 			local auto = enumName(get(obj, "AutomaticCanvasSize"), "None")
 			scroll = if get(obj, "ScrollingEnabled", true) == false then nil else {
-				rec = rec, canvas = rect(contentPos.X, contentPos.Y, contentSize.X, contentSize.Y),
+				rec = at, canvas = rect(contentX, contentY, contentW, contentH),
 				autoX = auto == "X" or auto == "XY", autoY = auto == "Y" or auto == "XY",
 			}
+			if scroll then
+				table.insert(solved.scrolls, scroll)
+			end
 		end
-		local padding = findChildOfClass(obj, "UIPadding")
+		local padding = inner.UIPadding
 		if padding then
-			local l = udimPx(get(padding, "PaddingLeft"), contentSize.X, it.childScale)
-			local r = udimPx(get(padding, "PaddingRight"), contentSize.X, it.childScale)
-			local t = udimPx(get(padding, "PaddingTop"), contentSize.Y, it.childScale)
-			local b = udimPx(get(padding, "PaddingBottom"), contentSize.Y, it.childScale)
-			contentPos = contentPos + Vector2.new(l, t)
-			contentSize = Vector2.new(math.max(0, contentSize.X - l - r), math.max(0, contentSize.Y - t - b))
+			local l = udimPx(get(padding, "PaddingLeft"), contentW, childScale)
+			local r = udimPx(get(padding, "PaddingRight"), contentW, childScale)
+			local t = udimPx(get(padding, "PaddingTop"), contentH, childScale)
+			local b = udimPx(get(padding, "PaddingBottom"), contentH, childScale)
+			contentX, contentY = contentX + l, contentY + t
+			contentW, contentH = math.max(0, contentW - l - r), math.max(0, contentH - t - b)
 		end
 		local clip = ctx.clip
 		local spin = ctx.spin
 		local turn = (get(obj, "Rotation", 0) or 0) % 360
 		if turn ~= 0 then
-			spin = { x = rec.absPos.X + w / 2, y = rec.absPos.Y + h / 2, deg = turn, up = spin }
+			spin = { x = x + w / 2, y = y + h / 2, deg = turn, up = spin }
 		end
 		-- Roblox ignores ClipsDescendants when the object or an ancestor is rotated.
 		if not spin and (isScroll or get(obj, "ClipsDescendants", false) == true) then
-			clip = intersect(clip, myRect)
+			clip = intersect(clip, rect(x, y, w, h))
 		end
-		self:_processContainer(obj, {
-			pos = contentPos,
-			size = contentSize,
-			scale = it.childScale,
-			visible = rec.effectiveVisible,
-			rot = rec.absRot,
+		self:_processContainer(inner, {
+			x = contentX,
+			y = contentY,
+			w = contentW,
+			h = contentH,
+			scale = childScale,
+			visible = visibles[at],
+			rot = rots[at],
 			clip = clip,
 			spin = spin,
 			scroll = scroll,
-			groupAlpha = rec.groupAlpha,
-		}, sg, result, state)
+			groupAlpha = alphas[at],
+		}, solved)
 	end
+end
+
+-- One LayerCollector's records in paint order (Sibling or Global ZIndex).
+local function paintOrder(solved: any): { any }
+	if solved.order then
+		return solved.order
+	end
+	local order = table.create(solved.count)
+	if solved.global then
+		local items = table.create(solved.count)
+		for at = 1, solved.count do
+			table.insert(items, at)
+		end
+		for _, at in sortByZIndex(items, solved.zIndex) do
+			table.insert(order, recordAt(solved, at))
+		end
+	else
+		for at = 1, solved.count do
+			order[solved.paintSeq[at]] = recordAt(solved, at)
+		end
+	end
+	solved.order = order
+	return order
+end
+
+function GuiLayout:_solveObjects(root: any, ctx: any, solved: any)
+	self:_processContainer(partsOf(root), ctx, solved)
+	solved.global = enumName(get(root, "ZIndexBehavior"), "Sibling") == "Global"
+	if solved.global then
+		for _, z in solved.zIndex do
+			if type(z) ~= "number" or z ~= z then
+				paintOrder(solved)
+				break
+			end
+		end
+	end
+	for _, scroll in solved.scrolls do
+		scroll.rec = recordAt(solved, scroll.rec)
+	end
+end
+
+local function isFixed(v: any): boolean
+	return type(v) == "table" and table.isfrozen(v)
 end
 
 local function cacheKey(viewport: any, guiInset: any?, safe: any?): string
@@ -794,24 +1084,6 @@ local function screenInsetMode(sg: any): string
 		return "DeviceSafeInsets"
 	end
 	return mode
-end
-
--- Appends one LayerCollector's records to `order` in paint order (Sibling or Global ZIndex).
-local function appendPaintOrder(sg: any, recs: { any }, order: { any })
-	local global = enumName(get(sg, "ZIndexBehavior"), "Sibling") == "Global"
-	table.sort(recs, function(a, b)
-		if not global then
-			return a.paintSeq < b.paintSeq
-		end
-		if a.zIndex ~= b.zIndex then
-			return a.zIndex < b.zIndex
-		end
-		return a.treeSeq < b.treeSeq
-	end)
-	for _, r in recs do
-		r.effectiveZIndex = if global then r.zIndex else r.paintSeq
-		table.insert(order, r)
-	end
 end
 
 function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: any?, displayOrder: number)
@@ -836,23 +1108,17 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 			math.max(0, viewport.Y - inset.Y - sb)
 		)
 	end
-	local solved = { records = {}, contentSizes = {}, order = {} }
-	local state = {
-		treeSeq = 0,
-		paintSeq = 0,
-		recs = {},
-		displayOrder = displayOrder,
-		sgIndex = 0,
-	}
-	self:_processContainer(sg, {
-		pos = Vector2.new(rootRect.x, rootRect.y),
-		size = Vector2.new(rootRect.w, rootRect.h),
+	local solved = newSolved(sg, displayOrder, 0, self._counts[sg] or 0)
+	self:_solveObjects(sg, {
+		x = rootRect.x,
+		y = rootRect.y,
+		w = rootRect.w,
+		h = rootRect.h,
 		scale = 1,
 		visible = enabled,
 		rot = 0,
 		clip = rect(0, 0, viewport.X, viewport.Y),
-	}, sg, solved, state)
-	appendPaintOrder(sg, state.recs, solved.order)
+	}, solved)
 	solved.screen = {
 		rect = rootRect,
 		inset = inset,
@@ -863,23 +1129,32 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 		internal = isInternal(sg),
 	}
 	-- Remember every descendant (layouts and constraints too) so removing one dirties this screen.
+	local owner, solvedScreens, real = self._owner, self._screenCache, isInstance(sg)
 	local function own(node: any)
-		self._owner[node] = sg
-		for _, c in children(node) do
+		local previous = owner[node]
+		if previous and previous ~= sg and solvedScreens[previous] then
+			solvedScreens[previous].shared = true
+		end
+		owner[node] = sg
+		for _, c in if real then node.__children else children(node) do
 			own(c)
 		end
 	end
 	own(sg)
+	self._counts[sg] = solved.count
 	return solved
 end
 
-function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
+function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 	viewport = viewport or DEFAULT_VIEWPORT
 	local safe = self.safeInsets
-	local key = cacheKey(viewport, guiInset, safe)
 	local cached = self._cache[playerGui]
+	if cached and cached.fixed and safe == nil and rawequal(viewport, cached.viewport) and rawequal(guiInset, cached.guiInset) then
+		return cached
+	end
+	local key = cacheKey(viewport, guiInset, safe)
 	if cached and cached.key == key then
-		return cached.result
+		return cached
 	end
 
 	local result = {
@@ -904,6 +1179,7 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 		return a.idx < b.idx
 	end)
 
+	local screens, solvedOf = {}, {}
 	for sgIndex, entry in screenGuis do
 		local sg = entry.inst
 		local solved = self._screenCache[sg]
@@ -913,26 +1189,67 @@ function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
 			self._screenCache[sg] = solved
 		end
 		result.screens[sg] = solved.screen
-		for obj, rec in solved.records do
-			result.records[obj] = rec
-		end
 		for layout, size in solved.contentSizes do
 			result.contentSizes[layout] = size
 		end
-		for _, rec in solved.order do
-			rec.sgIndex = sgIndex
-			table.insert(result.order, rec)
+		if solved.sgIndex ~= sgIndex then
+			solved.sgIndex = sgIndex
+			for _, rec in solved.recs do
+				rec.sgIndex = sgIndex
+			end
 		end
+		table.insert(screens, solved)
+		solvedOf[sg] = solved
 	end
 
-	self._cache[playerGui] = { key = key, result = result }
+	local shared = false
+	for _, solved in screens do
+		shared = shared or solved.shared
+	end
+	cached = {
+		key = key, result = result, screens = screens, solvedOf = solvedOf, listed = false, mapped = false, shared = shared,
+		viewport = viewport, guiInset = guiInset, fixed = safe == nil and isFixed(viewport) and (guiInset == nil or isFixed(guiInset)),
+	}
+	self._cache[playerGui] = cached
+	return cached
+end
+
+function GuiLayout:_listed(playerGui: any, viewport: any?, guiInset: any?)
+	local assembled = self:_assemble(playerGui, viewport, guiInset)
+	local result = assembled.result
+	if not assembled.listed then
+		for _, solved in assembled.screens do
+			local order = paintOrder(solved)
+			table.move(order, 1, #order, #result.order + 1, result.order)
+		end
+		assembled.listed = true
+	end
+	return result, assembled
+end
+
+local function recordsOf(assembled: any): any
+	local records = assembled.result.records
+	if not assembled.mapped then
+		for _, solved in assembled.screens do
+			for at, inst in solved.inst do
+				records[inst] = recordAt(solved, at)
+			end
+		end
+		assembled.mapped = true
+	end
+	return records
+end
+
+function GuiLayout:computeAll(playerGui: any, viewport: any?, guiInset: any?)
+	local result, assembled = self:_listed(playerGui, viewport, guiInset)
+	recordsOf(assembled)
 	return result
 end
 
 local function onScreen(inst: any, playerGui: any): boolean
 	local node = inst
 	while node do
-		local parent = get(node, "Parent")
+		local parent = parentOf(node)
 		if parent == playerGui then
 			return isA(node, "ScreenGui")
 		end
@@ -941,14 +1258,45 @@ local function onScreen(inst: any, playerGui: any): boolean
 	return false
 end
 
+function GuiLayout:_find(inst: any, assembled: any): any?
+	if assembled.mapped or assembled.shared then
+		return recordsOf(assembled)[inst]
+	end
+	local solved = assembled.solvedOf[self._owner[inst]]
+	if solved == nil or not rolesOf(inst).object then
+		return nil
+	end
+	local at
+	if solved.slots then
+		at = solved.slots[inst]
+	elseif solved.lookups < 50 then
+		solved.lookups += 1
+		for slot = solved.count, 1, -1 do
+			if rawequal(solved.inst[slot], inst) then
+				at = slot
+				break
+			end
+		end
+	else
+		solved.slots = {}
+		for slot, obj in solved.inst do
+			solved.slots[obj] = slot
+		end
+		at = solved.slots[inst]
+	end
+	return if at then recordAt(solved, at) else nil
+end
+
 -- Record lookup; recomputes once if the instance is missing from a stale cache.
 function GuiLayout:_record(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local res = self:computeAll(playerGui, viewport, guiInset)
-	local rec = res.records[inst]
+	local assembled = self:_assemble(playerGui, viewport, guiInset)
+	local res = assembled.result
+	local rec = self:_find(inst, assembled)
 	if rec == nil and res.screens[inst] == nil and res.contentSizes[inst] == nil and onScreen(inst, playerGui) then
 		self:invalidate()
-		res = self:computeAll(playerGui, viewport, guiInset)
-		rec = res.records[inst]
+		assembled = self:_assemble(playerGui, viewport, guiInset)
+		res = assembled.result
+		rec = self:_find(inst, assembled)
 	end
 	return rec, res
 end
@@ -970,12 +1318,15 @@ function GuiLayout:getScreenPosition(inst: any, playerGui: any, viewport: any?, 
 end
 
 function GuiLayout:getAbsolutePosition(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local p = self:getScreenPosition(inst, playerGui, viewport, guiInset)
-	local res = self:computeAll(playerGui, viewport, guiInset)
-	if res.records[inst] == nil and res.screens[inst] == nil then
-		return ZERO2
+	local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+	if rec then
+		return rec.absPos - res.topInset
 	end
-	return p - res.topInset
+	local scr = res.screens[inst]
+	if scr then
+		return Vector2.new(scr.rect.x, scr.rect.y) - res.topInset
+	end
+	return ZERO2
 end
 
 function GuiLayout:getAbsoluteSize(inst: any, playerGui: any, viewport: any?, guiInset: any?)
@@ -1000,7 +1351,7 @@ function GuiLayout:getAbsoluteContentSize(layoutInst: any, playerGui: any, viewp
 	return res.contentSizes[layoutInst] or ZERO2
 end
 
--- Estimated rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
+-- Rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
 function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiInset: any?): (number, number, boolean)
 	local text = plainText(obj)
 	if text == "" then
@@ -1008,19 +1359,13 @@ function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiIns
 	end
 	local rec = self:_record(obj, playerGui, viewport, guiInset)
 	if not rec then
-		local tw, th = estimateTextSize(obj, 0, 1)
-		return tw, th, true
+		local laid = layoutText(obj, text, 0, math.huge, 1)
+		return laid.width, laid.height, true
 	end
 	local sc = rec.childScale or 1
 	local w, h = textArea(obj, rec.absSize.X, rec.absSize.Y, sc)
-	local tw, th
-	if get(obj, "TextScaled", false) == true then
-		local ts = scaledTextSize(obj, text, w, h, sc)
-		tw, th = measureText(text, ts, get(obj, "TextWrapped", false) == true, w)
-	else
-		tw, th = estimateTextSize(obj, w, sc)
-	end
-	return tw, th, tw <= w + 1 and th <= h + 1
+	local laid = layoutText(obj, text, w, h, sc)
+	return laid.width, laid.height, laid.fits and laid.width <= w + 1
 end
 
 function GuiLayout:getTextBounds(obj: any, playerGui: any, viewport: any?, guiInset: any?)
@@ -1100,7 +1445,7 @@ end
 -- BasePlayerGui:GetGuiObjectsAtPosition. Unlike hitTest (screen space, like GetMouseLocation),
 -- x/y are AbsolutePosition space (top-bar inset excluded). Top-most first; Active is ignored.
 function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local sx, sy = x + res.topInset.X, y + res.topInset.Y
 	local out = {}
 	for i = #res.order, 1, -1 do
@@ -1115,7 +1460,7 @@ function GuiLayout:getGuiObjectsAtPosition(playerGui: any, x: number, y: number,
 end
 
 function GuiLayout:hitTest(playerGui: any, x: number, y: number, viewport: any?, guiInset: any?): any?
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	for i = #res.order, 1, -1 do
 		local rec = res.order[i]
 		if rec.effectiveVisible and screenEnabled(res, rec) and isInteractive(rec.inst) then
@@ -1193,6 +1538,7 @@ local function recordToDrawItem(rec: any): any
 	end
 	local text, textColor, textTransparency, textSize = "", { 0, 0, 0 }, 1, 0
 	local textScaled, textWrapped, richText, xAlign, yAlign = false, false, false, "Center", "Center"
+	local textLayout = nil
 	if hasText(inst) then
 		text = tostring(get(inst, "Text", ""))
 		textColor = color3Array(get(inst, "TextColor3"), { 0, 0, 0 })
@@ -1203,6 +1549,13 @@ local function recordToDrawItem(rec: any): any
 		richText = get(inst, "RichText", false) == true
 		xAlign = enumName(get(inst, "TextXAlignment"), "Center")
 		yAlign = enumName(get(inst, "TextYAlignment"), "Center")
+		local plain = plainText(inst)
+		if plain ~= "" then
+			local tw, th, left, top = textArea(inst, w, h, sc)
+			local laid = layoutText(inst, plain, tw, th, sc)
+			textLayout = { text = plain, lines = laid.lines, widths = laid.widths, em = laid.em, step = laid.step, height = laid.height,
+				font = laid.font, area = { left, top, tw, th } }
+		end
 	end
 	local clip = rec.clipRect
 	local shown = visibleRect(rec)
@@ -1233,6 +1586,7 @@ local function recordToDrawItem(rec: any): any
 		richText = richText,
 		textXAlign = xAlign,
 		textYAlign = yAlign,
+		textLayout = textLayout,
 		interactive = shown.w > 0 and shown.h > 0 and isInteractive(inst),
 		internal = isInternal(rec.screenGui) or nil,
 		groupAlpha = rec.groupAlpha or 1,
@@ -1261,7 +1615,7 @@ local function recordToDrawItem(rec: any): any
 end
 
 function GuiLayout:buildDrawList(playerGui: any, viewport: any?, guiInset: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local out = {}
 	for _, rec in res.order do
 		if rec.effectiveVisible and screenEnabled(res, rec) then
@@ -1274,27 +1628,19 @@ end
 -- Draw list for a SurfaceGui in canvas pixels. Uncached: never touches self._cache.
 function GuiLayout:buildSurfaceDrawList(surfaceGui: any, canvasSizeOverride: any?): { any }
 	local canvas = canvasSizeOverride or get(surfaceGui, "CanvasSize", Vector2.new(800, 600))
-	local result = { records = {}, contentSizes = {}, order = {} }
-	local state = {
-		treeSeq = 0,
-		paintSeq = 0,
-		recs = {},
-		displayOrder = 0,
-		sgIndex = 1,
-		inset = ZERO2,
-		viewport = canvas,
-	}
-	self:_processContainer(surfaceGui, {
-		pos = ZERO2,
-		size = canvas,
+	local solved = newSolved(surfaceGui, 0, 1, 0)
+	self:_solveObjects(surfaceGui, {
+		x = 0,
+		y = 0,
+		w = canvas.X,
+		h = canvas.Y,
 		scale = 1,
 		visible = get(surfaceGui, "Enabled", true) ~= false,
 		rot = 0,
 		clip = rect(0, 0, canvas.X, canvas.Y),
-	}, surfaceGui, result, state)
-	appendPaintOrder(surfaceGui, state.recs, result.order)
+	}, solved)
 	local out = {}
-	for _, rec in result.order do
+	for _, rec in paintOrder(solved) do
 		if rec.effectiveVisible then
 			table.insert(out, recordToDrawItem(rec))
 		end
@@ -1302,38 +1648,27 @@ function GuiLayout:buildSurfaceDrawList(surfaceGui: any, canvasSizeOverride: any
 	return out
 end
 
--- shortcut: 0.54em average glyph width, not real font metrics; use measured advances if it misfires.
-local function textOverflows(rec: any, text: string): boolean
+-- Text that sticks out of its box, or wrapped lines that Roblox leaves out.
+local function textOverflows(rec: any): boolean
+	local text = plainText(rec.inst)
 	if (utf8.len(text) or #text) <= 2 then
 		return false -- icon glyphs
 	end
-	if get(rec.inst, "RichText", false) == true then
-		text = (string.gsub(text, "<[^>]*>", ""))
-	end
-	local w, h = rec.absSize.X, rec.absSize.Y
-	local textSize = get(rec.inst, "TextSize", 14) * (rec.childScale or 1)
-	local wrapped = get(rec.inst, "TextWrapped", false) == true
-	local lines, widest = 0, 0
-	for _, line in string.split(text, "\n") do
-		local width = (utf8.len(line) or #line) * textSize * 0.54
-		widest = math.max(widest, width)
-		lines += if wrapped then math.max(1, math.ceil(width / math.max(1, w))) else 1
-	end
-	if not wrapped and widest > w * 1.15 + 6 then
-		return true
-	end
-	return lines * textSize * 1.1 > h * 1.25 + 6
+	local sc = rec.childScale or 1
+	local w, h = textArea(rec.inst, rec.absSize.X, rec.absSize.Y, sc)
+	local laid = layoutText(rec.inst, text, w, h, sc)
+	return not laid.fits or laid.width > w * 1.03 + 2 or laid.needed > h * 1.25 + 6
 end
 
 local BACKDROP_SHARE = 0.85 -- elements this large are backdrops, not content
 
 local function isAncestor(a: any, b: any): boolean
-	local node = get(b, "Parent")
+	local node = parentOf(b)
 	while node ~= nil do
 		if node == a then
 			return true
 		end
-		node = get(node, "Parent")
+		node = parentOf(node)
 	end
 	return false
 end
@@ -1361,7 +1696,7 @@ end
 -- opts (optional): { mode = "touch"|"gamepad"|"desktop", isConsole, touchControlsEnabled,
 --   safeInsets = { top, bottom, left, right } }. Without opts only the device-agnostic rules run.
 function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: any?): { any }
-	local res = self:computeAll(playerGui, viewport, guiInset)
+	local res = self:_listed(playerGui, viewport, guiInset)
 	local vp = res.viewport
 	local issues = {}
 	local function push(severity, kind, rec, message)
@@ -1428,7 +1763,7 @@ function GuiLayout:audit(playerGui: any, viewport: any?, guiInset: any?, opts: a
 				indexOf[rec] = index
 				table.insert(list, rec)
 			end
-			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec, textStr) then
+			if get(inst, "TextScaled", false) ~= true and w > 4 and h > 4 and textOverflows(rec) then
 				push("warning", "text_overflow", rec, string.format("text does not fit in %.0fx%.0f", w, h))
 			end
 		end
@@ -1631,14 +1966,8 @@ function GuiLayout:_auditDevice(res: any, opts: any, push: any)
 				local text = plainText(inst)
 				local chars = utf8.len(text) or #text
 				if chars > 2 then
-					local size = get(inst, "TextSize", 14) * (rec.childScale or 1)
-					if get(inst, "TextScaled", false) == true then
-						if get(inst, "TextWrapped", false) == true then
-							size = scaledTextSize(inst, text, rec.absSize.X, rec.absSize.Y, rec.childScale or 1)
-						else
-							size = math.min(rec.absSize.Y * 0.8, rec.absSize.X / math.max(1, chars * 0.52))
-						end
-					end
+					local w, h = textArea(inst, rec.absSize.X, rec.absSize.Y, rec.childScale or 1)
+					local size = layoutText(inst, text, w, h, rec.childScale or 1).size
 					if size < minText then
 						push("warning", "console_small_text", rec, string.format("text renders at %.0fpx, under %dpx on a 10ft TV", size, minText))
 					end

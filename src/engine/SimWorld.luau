@@ -5,6 +5,7 @@ local Scheduler=require("../core/Scheduler")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local Types=require("../core/Types")
+local Bytecode=require("../core/Bytecode")
 local Physics=require("./Physics")
 local TweenEngine=require("./TweenEngine")
 local GuiLayout=require("./GuiLayout")
@@ -64,14 +65,25 @@ local function notifyTag(ctx,obj,tag,added)
 	local sig=ctx.tagEvents[if added then "Added" else "Removed"][tag]
 	if sig then sig:Fire(obj) end
 end
+local function within(node,root)
+	while node do
+		if node==root then return true end
+		node=rawget(node,"__parent")
+	end
+	return false
+end
+local function treeSize(obj)
+	local n=1
+	for _,child in obj.__children do n+=treeSize(child) end
+	return n
+end
 local function tagMutation(ctx,kind,obj,key,value)
 	if kind=="tag" and obj:IsDescendantOf(ctx.game) then notifyTag(ctx,obj,key,value)
 	elseif kind=="parent" then
-		local before=value and (value==ctx.game or value:IsDescendantOf(ctx.game)) or false
-		local after=key and (key==ctx.game or key:IsDescendantOf(ctx.game)) or false
+		local before,after=within(value,ctx.game),within(key,ctx.game)
 		if before~=after then
 			local stats=ctx.vm.services and ctx.vm.services.Stats
-			if stats then stats:_rawSet("InstanceCount",stats.InstanceCount+(if after then 1 else -1)*(#obj:_rawDescendants()+1),true) end
+			if stats then stats.__props.InstanceCount+=(if after then 1 else -1)*treeSize(obj) end
 		end
 	end
 end
@@ -158,7 +170,7 @@ local function newVM(world,role,id)
 	end
 	ctx.onMutate=function(kind,obj,key,value,old)
 		if ctx.snapshotMutation then ctx.snapshotMutation(kind,obj,key,value) end
-		if ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
+		if kind~="prop" and ctx.tagEvents then tagMutation(ctx,kind,obj,key,value) end
 		if kind=="create" and effectClass[obj.__className] then
 			ctx.hasEffects=true
 			ctx.effects[obj]=true
@@ -312,7 +324,8 @@ local function environment(world,vm,obj)
 	end
 	env.loadstring=function(code,name)
 		if world.loadChains then breadcrumb(world,vm,"compile",obj,name or "loadstring",#code) end
-		local ok,fn=pcall(luau.load,code,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
+		local chunk=if obj and type(code)=="string" and string.byte(code)~=0 then Bytecode.get(code) or code else code
+		local ok,fn=pcall(luau.load,chunk,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
 		if ok then
 			if obj then vm.sources[debug.info(fn,"s")]=obj end
 			if world.loadChains then
@@ -765,6 +778,9 @@ function World:auditMap(opts) return SceneAudits.auditMap(self.server.workspace,
 function World:auditVfx(opts)
 	return SceneAudits.auditVfx(self,opts)
 end
+function World:auditGeometry(opts)
+	return SceneAudits.auditGeometry(self,opts)
+end
 
 function World:removePlayer(key)
 	local client=assert(self:getClient(key),"Player not found")
@@ -988,7 +1004,9 @@ local function promptInReach(vm,prompt,here)
 	-- Runs for every prompt in the game, every frame: read raw and leave the ancestor walk for last.
 	local props=prompt.__props
 	local at=props.Enabled and promptPosition(prompt)
-	if at and (at-here).Magnitude<=props.MaxActivationDistance and prompt:IsDescendantOf(vm.workspace) then return at end
+	if not at then return nil end
+	local gap=vector.create(at.X-here.X,at.Y-here.Y,at.Z-here.Z)
+	if math.sqrt(gap.x*gap.x+gap.y*gap.y+gap.z*gap.z)<=props.MaxActivationDistance and within(prompt,vm.workspace) then return at end
 	return nil
 end
 local function promptInSight(client,prompt,at,here)
@@ -2151,33 +2169,38 @@ function World:auditUI(index,opts)
 				table.insert(issues,{severity="warning",kind="safe_margin_bottom",path=row.path,rect=row.rect,message="Control extends into bottom safe margin"})
 			end
 		end
-		return issues
+		local geom = nil
+		if opts.auditGeometry then
+			local gOpts = if type(opts.auditGeometry) == "table" then table.clone(opts.auditGeometry) else {}
+			gOpts.client = index or 1
+			gOpts.viewportsOnly = true
+			geom = self:auditGeometry(gOpts)
+		end
+		return issues, geom
 	end
 	local prevViewport=c.viewport
 	if not opts.viewport or opts.responsive==false or (vp-prevViewport).Magnitude<=1e-3 then return audit() end
-	local ok,issues=pcall(function()
+	local ok,issues,geom=pcall(function()
 		c:setViewport(vp)
 		return audit()
 	end)
 	local restored,restoreError=pcall(c.setViewport,c,prevViewport)
 	if not ok then error(issues,0) end
 	if not restored then error(restoreError,0) end
-	return issues
+	return issues,geom
 end
--- Audit one client as a device preset (or its current device when preset is nil) with the
--- touch/console rules on, then restore the client's previous device state.
 function World:auditDevice(index,preset,opts)
 	if type(index)=="string" then index,preset,opts=1,index,preset end
 	opts=opts or {}
 	local c=assert(self:getClient(index),"No client")
 	local saved=c:getDeviceState()
-	local ok,issues=pcall(function()
+	local ok,issues,geom=pcall(function()
 		if preset then
 			c:setDevicePreset(preset)
 			if opts.stepFrame~=false then self:stepFrames(opts.settleFrames or 1,60) end
 		end
 		self.scheduler:flushDeferred()
-		return self:auditUI(index,{deviceRules=true,safeMarginBottom=opts.safeMarginBottom})
+		return self:auditUI(index,{deviceRules=true,safeMarginBottom=opts.safeMarginBottom,auditGeometry=opts.auditGeometry})
 	end)
 	local state=c:getDeviceState()
 	if preset then
@@ -2186,7 +2209,7 @@ function World:auditDevice(index,preset,opts)
 		if ok and not restored then error(restoreError,0) end
 	end
 	if not ok then error(issues,0) end
-	return issues,state
+	return issues,state,geom
 end
 function World:getHapticLog()
 	local out={}

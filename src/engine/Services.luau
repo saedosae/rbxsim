@@ -5,6 +5,7 @@ local Instance=require("../core/Instance")
 local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local Types=require("../core/Types")
+local TextMetrics=require("./TextMetrics")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
 local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
@@ -521,15 +522,11 @@ local function platform(s,ctx,w)
 		assert(res.Success,res.StatusMessage)
 		return res.Body
 	end
-	function s.TextService:GetTextSize(text,size,_,bounds)
-		local limit=if bounds and bounds.X>0 then bounds.X else math.huge
-		local width,lines=0,0
-		for line in (text.."\n"):gmatch("(.-)\n") do
-			local length=(utf8.len(line) or #line)*size*.54
-			width=math.max(width,math.min(length,limit))
-			lines+=math.max(1,math.ceil(length/limit))
-		end
-		return V2.new(math.ceil(width),math.ceil(lines*size*1.1))
+	function s.TextService:GetTextSize(text,size,font,bounds)
+		local limit=if bounds and bounds.X>0 then bounds.X else nil
+		if font==E.Font.SourceSansItalic then font=E.Font.SourceSans end -- Studio measures it as upright
+		local laid=TextMetrics.layout(TextMetrics.face(font),text,size,limit)
+		return V2.new(laid.width,laid.height)
 	end
 	function s.TextService:GetTextBoundsAsync(p) return self:GetTextSize(p.Text,p.Size,p.Font,V2.new(p.Width or 0,0)) end
 	function s.TextService:FilterStringAsync(str)

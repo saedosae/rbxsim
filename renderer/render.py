@@ -17,7 +17,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import html
+import io
 import json
 import math
 import os
@@ -29,6 +32,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -36,6 +40,13 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import numpy as np
 
 NEAR = 0.1
+SMALL_TRIANGLE = 200
+TILE_WIDTH, TILE_HEIGHT = 256, 64
+PACKED = b"rbxsim packed snapshots\n"
+PART_COLUMNS = 22
+FACES_PER_PART = 128
+PACKED_SHAPES = ("Block", "Ball", "Cylinder", "Wedge", "CornerWedge")
+BOX_CORNERS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
 
 # --------------------------------------------------------------------------
 # Small math / colour helpers
@@ -88,12 +99,16 @@ def lerp(a, b, t):
 
 
 def mix3(a, b, t):
-    return tuple(lerp(a[i], b[i], t) for i in range(3))
+    return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t
 
 
 def c255(c):
     """0..1 rgb triple -> 0..255 int triple."""
-    return tuple(int(round(clamp(x, 0.0, 1.0) * 255.0)) for x in c[:3])
+    return tuple([int(round(clamp(x, 0.0, 1.0) * 255.0)) for x in c[:3]])
+
+
+def darker(col):
+    return tuple([int(v * 0.35) for v in col])
 
 
 def _mix3(a, b, c, wb, wc):
@@ -180,6 +195,9 @@ FONT_CANDIDATES = [
     r"C:\Windows\Fonts\consola.ttf",
 ]
 
+LARGEST_FONT = 1500.0  # larger letters take seconds to draw
+SYMBOL_FONT = r"C:\Windows\Fonts\seguisym.ttf"
+
 _font_cache = threading.local()
 
 
@@ -202,6 +220,51 @@ def load_font(size):
     f = ImageFont.load_default()
     cache[size] = f
     return f
+
+
+def roblox_font_dir():
+    """Fonts of an installed Roblox, or None: other fonts are then stretched to the same widths."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "Versions")
+    try:
+        dirs = [os.path.join(base, name, "content", "fonts") for name in os.listdir(base)]
+        return max((d for d in dirs if os.path.isdir(os.path.join(d, "families"))), key=os.path.getmtime, default=None)
+    except OSError:
+        return None
+
+
+ROBLOX_FONTS = roblox_font_dir()
+
+
+def load_layout_font(layout):
+    """Font for a laid-out text, sized so that its widest line is as wide as in Roblox."""
+    lines, widths = _as_list(layout["lines"]), _as_list(layout["widths"])
+    at = max(range(len(widths)), key=widths.__getitem__)
+    size = min(LARGEST_FONT, max(1.0, float(layout["em"])))
+    # Roblox's fonts have no symbols or emoji; the system font has some of them.
+    own = ROBLOX_FONTS and all(ord(ch) < 0x250 for line in lines for ch in line)
+    path = os.path.join(ROBLOX_FONTS, layout["font"]) if own else None
+    if not path or not os.path.exists(path):
+        path = next((p for p in ([] if own else [SYMBOL_FONT]) + FONT_CANDIDATES if os.path.exists(p)), None)
+    if not path:
+        return load_font(size)
+    cache = getattr(_font_cache, "layouts", None)
+    if cache is None:
+        cache = _font_cache.layouts = {}
+
+    def face(px):
+        px = round(px, 1)
+        if (path, px) not in cache:
+            cache[path, px] = ImageFont.truetype(path, px)
+        return cache[path, px]
+
+    font = face(size)
+    for _ in range(4):  # letters are placed on whole pixels, so the width does not follow the size exactly
+        drawn = text_width(font, lines[at])
+        if drawn <= 0 or widths[at] <= 0 or abs(drawn - widths[at]) <= 1:
+            break
+        size = min(LARGEST_FONT, max(1.0, size * min(1.25, max(0.5, widths[at] / drawn))))
+        font = face(size)
+    return font
 
 
 def text_width(font, text):
@@ -356,14 +419,16 @@ def cornerwedge_faces(hx, hy, hz):
     v = [
         (-hx, -hy, -hz),
         (hx, -hy, -hz),
-        (-hx, hy, -hz),
+        (hx, -hy, hz),
         (-hx, -hy, hz),
+        (hx, hy, -hz),
     ]
     return [
-        [v[0], v[1], v[2]],  # back (z-)
-        [v[0], v[3], v[1]],  # bottom (y-)
-        [v[0], v[2], v[3]],  # left (x-)
-        [v[1], v[3], v[2]],  # slope
+        [v[0], v[1], v[2], v[3]],
+        [v[0], v[4], v[1]],
+        [v[1], v[4], v[2]],
+        [v[2], v[4], v[3]],
+        [v[3], v[4], v[0]],
     ]
 
 
@@ -375,8 +440,9 @@ def shape_local_faces(shape, size):
     if s == "cylinder":
         return cylinder_faces(hx, hy, hz)
     if s == "meshcylinder":
-        # SpecialMesh cylinders are upright, with size and scale in local axes.
         return [[(y, x, z) for x, y, z in face] for face in cylinder_faces(hy, hx, hz, elliptical=True)]
+    if s == "specialcylinder":
+        return cylinder_faces(hx, hy, hz, elliptical=True)
     if s in ("meshsphere", "meshhead"):
         rings = [
             [(hx * math.cos(a) * math.cos(b), hy * math.sin(a), hz * math.cos(a) * math.sin(b))
@@ -396,8 +462,16 @@ def shape_local_faces(shape, size):
     return None  # ball / sphere handled separately
 
 
+@functools.lru_cache(maxsize=4096)
+def shape_mesh(shape, size):
+    ids = {}
+    faces = [[ids.setdefault(point, len(ids)) for point in face] for face in shape_local_faces(shape, size) or ()]
+    points = list(ids)
+    return points, faces, tuple([sum(axis) / len(points) for axis in zip(*points)])
+
+
 MESH_SHAPES = {"Sphere": "MeshSphere", "Head": "MeshHead", "Cylinder": "MeshCylinder",
-               "Wedge": "Wedge", "Brick": "Block"}
+               "SpecialCylinder": "SpecialCylinder", "Wedge": "Wedge", "Brick": "Block"}
 MATTE_MATERIALS = {"Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"}
 SHINY_MATERIALS = {"Metal", "DiamondPlate", "Glass", "Ice", "ForceField"}
 DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
@@ -410,13 +484,25 @@ DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
 
 
 class Renderer:
-    def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False):
+    def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False,
+                 highlight_geom=False, geom_gap=None):
         self.snap = snap
         vp = (snap.get("meta") or {}).get("viewport", [1280, 720])
         self.width = int(width or vp[0])
         self.height = int(height or vp[1])
         self.debug_ui = debug_ui
         self.no_telemetry = no_telemetry
+        self.highlight_geom = bool(highlight_geom)
+        self.geom_gap = float(geom_gap) if geom_gap is not None else None
+        self._is_viewport_renderer = False
+        self._effective_geom_gap = 0.025
+        self._track_trans_zfight = False
+        self.part_id_buf = None
+        self.nbuf = None
+        self.zfight_mask = None
+        self._trans_zbuf = None
+        self._trans_part_id = None
+        self._trans_nbuf = None
 
         cam = snap["camera"]
         self.cpos = tuple(float(x) for x in cam["pos"])
@@ -439,6 +525,8 @@ class Renderer:
         self.fog_start = float(light.get("fogStart", 0.0))
         self.fog_end = float(light.get("fogEnd", 100000.0))
 
+        self._lit = {}
+        self._layer = None
         self.sun = sun_direction(self.clock)
         self.sun_color = sun_color(self.clock)
         self.night = clamp(-self.sun[1] / 0.3)
@@ -491,13 +579,13 @@ class Renderer:
 
     def _project_cs(self, cs):
         cx, cy, depth = cs
-        nx = cx / (depth * self.tanHalfV * self.aspect)
-        ny = cy / (depth * self.tanHalfV)
-        px = (nx * 0.5 + 0.5) * self.width
-        py = (0.5 - ny * 0.5) * self.height
+        scale = depth * self.tanHalfV
+        px = (cx / (scale * self.aspect) * 0.5 + 0.5) * self.width
+        py = (0.5 - cy / scale * 0.5) * self.height
         LIM = 1e6
-        px = max(-LIM, min(LIM, px))
-        py = max(-LIM, min(LIM, py))
+        if not (-LIM <= px <= LIM and -LIM <= py <= LIM):
+            px = max(-LIM, min(LIM, px))
+            py = max(-LIM, min(LIM, py))
         return (px, py, depth)
 
     def clip_near(self, poly):
@@ -556,6 +644,9 @@ class Renderer:
     def lit_color(self, base01, n, material, pos=None, nearby=None):
         if material in ("Neon", "Glow"):
             return base01
+        key = (base01, n, material) if nearby is None and material not in SHINY_MATERIALS else None
+        if key in self._lit:
+            return self._lit[key]
         diffuse = max(0.0, n[0] * self.sun[0] + n[1] * self.sun[1] + n[2] * self.sun[2])
         if material in MATTE_MATERIALS:
             diffuse *= 0.88 + 0.24 * diffuse
@@ -582,8 +673,11 @@ class Renderer:
             view_len = max(1e-6, math.hypot(*view))
             half = tuple(self.sun[i] + view[i] / view_len for i in range(3))
             spec = 0.28 * max(0.0, sum(a * b for a, b in zip(n, half)) / max(1e-6, math.hypot(*half))) ** 18
-        return tuple(1 - math.exp(-(ambient_base[i] * self.ambient[i]
-                                   + base01[i] * (sun[i] + local[i]) + spec)) for i in range(3))
+        lit = tuple([1 - math.exp(-(ambient_base[i] * self.ambient[i]
+                                   + base01[i] * (sun[i] + local[i]) + spec)) for i in (0, 1, 2)])
+        if key:
+            self._lit[key] = lit
+        return lit
 
     def horizon_row(self):
         hx, hz = self.look[0], self.look[2]
@@ -599,23 +693,115 @@ class Renderer:
 
     # -- top level ---------------------------------------------------------
 
+    def _compute_parts_span(self):
+        parts = _as_list(self.snap.get("parts"))
+        if not parts:
+            return 6.0
+        lo = [math.inf, math.inf, math.inf]
+        hi = [-math.inf, -math.inf, -math.inf]
+        for p in parts:
+            pos = p.get("pos")
+            if not pos:
+                continue
+            size = p.get("visualSize") or p.get("size") or [1, 1, 1]
+            r = 0.5 * math.hypot(float(size[0]), float(size[1]), float(size[2]))
+            for i in range(3):
+                v = float(pos[i])
+                if v - r < lo[i]:
+                    lo[i] = v - r
+                if v + r > hi[i]:
+                    hi[i] = v + r
+        if lo[0] == math.inf:
+            return 6.0
+        return math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+
+    def _geom_gap_at_depth(self, depth):
+        base = np.float32(self._effective_geom_gap)
+        if self._is_viewport_renderer:
+            return base
+        return np.clip(np.maximum(base, depth * np.float32(0.0004)), base, np.float32(0.08))
+
     def _reset_buffers(self, rgba):
         self.opaque_edges = []
         self.trans_faces = []
         self.billboards = []
-        self.highlights = _as_list((self.snap.get("fx") or {}).get("highlights"))
-        self.highlight_of = {part: i for i, h in enumerate(self.highlights) for part in h["parts"]}
+        self.highlights = list(_as_list((self.snap.get("fx") or {}).get("highlights")))
+        if self.highlight_geom:
+            overlay = self.snap.get("geomOverlay") or {}
+            if self.geom_gap is not None:
+                self._effective_geom_gap = self.geom_gap
+            elif overlay.get("gap") is not None:
+                self._effective_geom_gap = float(overlay["gap"])
+            elif self._is_viewport_renderer:
+                self._effective_geom_gap = clamp(self._compute_parts_span() * 0.0035, 0.018, 0.06)
+            else:
+                self._effective_geom_gap = 0.025
+            comp_parts = _as_list(overlay.get("componentClipParts"))
+            if comp_parts:
+                self.highlights.append({
+                    "parts": list(comp_parts),
+                    "fill": [1.0, 0.15, 0.18],
+                    "fillTransparency": 0.72,
+                    "outline": [1.0, 0.12, 0.18],
+                    "outlineTransparency": 0.0,
+                    "alwaysOnTop": True,
+                })
+            turn_parts = _as_list(overlay.get("turntableClipParts"))
+            if turn_parts:
+                self.highlights.append({
+                    "parts": list(turn_parts),
+                    "fill": [0.1, 0.9, 1.0],
+                    "fillTransparency": 0.72,
+                    "outline": [0.0, 0.95, 1.0],
+                    "outlineTransparency": 0.0,
+                    "alwaysOnTop": True,
+                })
+            self.part_id_buf = np.full((self.height, self.width), -1, dtype=np.int32)
+            self.nbuf = np.zeros((self.height, self.width, 3), dtype=np.float32)
+            self.zfight_mask = np.zeros((self.height, self.width), dtype=bool)
+            self._track_trans_zfight = True
+        else:
+            self.part_id_buf = None
+            self.nbuf = None
+            self.zfight_mask = None
+            self._track_trans_zfight = False
+        self._trans_zbuf = None
+        self._trans_part_id = None
+        self._trans_nbuf = None
+        self.highlight_of = {}
+        for i, h in enumerate(self.highlights):
+            for part in h["parts"]:
+                self.highlight_of.setdefault(part, []).append(i)
         self.highlight_shapes = [[] for _ in self.highlights]
         self.rgba = rgba
         self.emissive = None
         self.zbuf = np.zeros((self.height, self.width), dtype=np.float32)
+        self.owner = np.zeros((self.height, self.width), dtype=np.int32)
+        self.part_index = 0
+        self.faces, self.face_colors, self.glowing = {}, {}, set()
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
+        self._flat_z = memoryview(self.zbuf).cast("B").cast("f")
+        self._flat_owner = memoryview(self.owner).cast("B").cast("i")
+
+    def _draw_zfight_overlay(self):
+        if not self.highlight_geom or self.zfight_mask is None or not self.zfight_mask.any():
+            return
+        ys, xs = np.nonzero(self.zfight_mask)
+        checker = (((xs // 4) + (ys // 4)) & 1) == 0
+        ym1, xm1 = ys[checker], xs[checker]
+        ym2, xm2 = ys[~checker], xs[~checker]
+        if ym1.size:
+            self.rgba[ym1, xm1] = (255, 0, 220, 255)
+        if ym2.size:
+            self.rgba[ym2, xm2] = (40, 0, 55, 255)
 
     def _draw_translucent(self):
         for _, kind, payload in sorted(self.trans_faces, key=lambda t: -t[0]):
             if kind == "poly":
                 self._raster_poly_alpha(*payload)
+            elif kind == "poly_back":
+                self._raster_poly_alpha(*payload, draw_color=False)
             elif kind == "ball":
                 self._raster_ball(*payload, is_opaque=False)
             elif kind == "beam":
@@ -639,6 +825,7 @@ class Renderer:
         self.draw_fx()
         self._draw_translucent()
         self._draw_highlights()
+        self._draw_zfight_overlay()
         for _, payload in sorted(self.on_top, key=lambda t: -t[0]):
             self._raster_surface(*payload)
         if self.emissive is not None:
@@ -710,13 +897,97 @@ class Renderer:
     # -- parts -------------------------------------------------------------
 
     def draw_parts(self):
-        for part in _as_list(self.snap.get("parts")):
+        parts = self.snap.get("parts")
+        if isinstance(parts, dict) and "rows" in parts:
+            self._draw_packed_parts(parts)
+            self._color_faces()
+            return
+        for self.part_index, part in enumerate(_as_list(parts)):
             self.add_part(part)
+        self._color_faces()
+
+    def _face_id(self, number):
+        return self.part_index * FACES_PER_PART + number + 1
+
+    def _face_color(self, face):
+        if face not in self.face_colors:
+            color, n, material, world, nearby, depth = self.faces[face]
+            self.face_colors[face] = self._shade(color, n, material, self._face_center(world), nearby, depth)
+        return self.face_colors[face]
+
+    def _color_faces(self):
+        used = np.flatnonzero(np.bincount(self.owner.ravel())).tolist()
+        colors = np.zeros((used[-1] + 1, 4), dtype=np.uint8)
+        glows = np.zeros(len(colors), dtype=bool)
+        for face in used:
+            if face:
+                colors[face] = (*self._face_color(face), 255)
+                glows[face] = face in self.glowing
+        np.copyto(self.rgba.view(np.uint32)[:, :, 0], colors.view(np.uint32)[self.owner, 0], where=self.owner > 0)
+        if glows.any():
+            self.emissive = np.where(glows[self.owner][:, :, None], self.rgba[:, :, :3], np.uint8(0))
+
+    def _draw_packed_parts(self, parts):
+        rows, details = parts["rows"], parts["details"]
+        half = rows[:, 3:6] * 0.5
+        ball = rows[:, 19] == 1
+        half[ball] = half[ball].max(axis=1, keepdims=True)
+        for i, detail in details.items():
+            if detail.get("visualSize"):
+                half[int(i)] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
+                ball[int(i)] = False
+        camera = np.array([self.right, self.up, self.look]).T
+        center = (rows[:, :3] - self.cpos) @ camera
+        cx, cy, cz = center.T
+        slack = 1e-6 * (1 + np.abs(center).sum(axis=1) + half.sum(axis=1))
+        rad = np.sqrt((half ** 2).sum(axis=1)) + slack
+        outside = ((cz + rad < NEAR)
+                   | (np.abs(cx) > cz * self.tanHalfH + rad * self.secH)
+                   | (np.abs(cy) > cz * self.tanHalfV + rad * self.secV))
+        index = np.flatnonzero(~outside)
+        if not index.size:
+            return
+        axes = rows[index, 6:15].reshape(-1, 3, 3)
+        axes[ball[index]] = np.eye(3)
+        reach = (axes @ camera) * half[index][:, :, None]
+        corners = center[index][:, None, :] + BOX_CORNERS @ reach
+        near = corners[:, :, 2].min(axis=1) - slack[index]
+        depth = np.maximum(corners[:, :, 2], NEAR)
+        x = (corners[:, :, 0] / (depth * self.tanHalfH) * 0.5 + 0.5) * self.width
+        y = (0.5 - corners[:, :, 1] / (depth * self.tanHalfV) * 0.5) * self.height
+        left, top = [np.clip(np.floor(v.min(axis=1)) - 2, 0, end) for v, end in ((x, self.width), (y, self.height))]
+        right, bottom = [np.clip(np.ceil(v.max(axis=1)) + 2, 0, end) for v, end in ((x, self.width), (y, self.height))]
+        testable = near > NEAR
+        nearest = np.where(testable, 1 / np.maximum(near, NEAR), np.inf)
+        bounds = np.stack([left, right, top, bottom], axis=1)
+        bounds[~testable] = 0, 1, 0, 1
+        order = np.argsort(near, kind="stable")
+        done = []
+        shape_owners = [[] for _ in self.highlights]
+        for i, x0, x1, y0, y1, w, r in zip(index[order].tolist(), *bounds[order].astype(np.int64).T.tolist(),
+                                           nearest[order].tolist(), rows[index[order]].tolist()):
+            part_id = str(int(r[21])) if r[21] >= 0 else ""
+            marks = self.highlight_of.get(part_id, ())
+            if not marks and (x0 >= x1 or y0 >= y1 or self._covered(x0, x1, y0, y1, w)):
+                continue
+            self.part_index, self.opaque_edges, self.trans_faces = i, [], []
+            self.add_part({"pos": r[0:3], "size": r[3:6], "right": r[6:9], "up": r[9:12], "look": r[12:15],
+                           "color": r[15:18], "transparency": r[18], "shape": PACKED_SHAPES[int(r[19])],
+                           "material": parts["materials"][int(r[20])], "id": part_id, **details.get(str(i), {})})
+            done.append((i, self.opaque_edges, self.trans_faces))
+            for highlight in marks:
+                owners = shape_owners[highlight]
+                owners.extend([i] * (len(self.highlight_shapes[highlight]) - len(owners)))
+        done.sort(key=lambda entry: entry[0])
+        self.opaque_edges = [edge for entry in done for edge in entry[1]]
+        self.trans_faces = [face for entry in done for face in entry[2]]
+        for shapes, owners in zip(self.highlight_shapes, shape_owners):
+            shapes[:] = [shape for _, shape in sorted(zip(owners, shapes), key=lambda pair: pair[0])]
 
     def add_part(self, part):
         shape = part.get("shape", "Block")
-        pos = tuple(float(x) for x in part["pos"])
-        size = tuple(float(x) for x in part.get("size", [1, 1, 1]))
+        pos = tuple(map(float, part["pos"]))
+        size = tuple(map(float, part.get("size", [1, 1, 1])))
         mesh = part.get("mesh") or {}
         if mesh.get("kind") in MESH_SHAPES:
             shape = MESH_SHAPES[mesh["kind"]]
@@ -728,10 +999,10 @@ class Renderer:
                 or abs(cx) > cz * self.tanHalfH + rad * self.secH
                 or abs(cy) > cz * self.tanHalfV + rad * self.secV):
             return
-        right = tuple(float(x) for x in part.get("right", [1, 0, 0]))
-        up = tuple(float(x) for x in part.get("up", [0, 1, 0]))
-        look = tuple(float(x) for x in part.get("look", [0, 0, -1]))
-        color = tuple(float(x) for x in part.get("color", [0.8, 0.8, 0.8]))
+        right = tuple(map(float, part.get("right", [1, 0, 0])))
+        up = tuple(map(float, part.get("up", [0, 1, 0])))
+        look = tuple(map(float, part.get("look", [0, 0, -1])))
+        color = tuple(map(float, part.get("color", [0.8, 0.8, 0.8])))
         transparency = float(part.get("transparency", 0.0))
         alpha = int(round((1.0 - transparency) * 255.0))
         if alpha <= 0:
@@ -739,61 +1010,74 @@ class Renderer:
         material = part.get("mat") or part.get("material") or ""
         emissive = material in ("Neon", "Glow")
         nearby = self.nearby_lights(pos, rad)
-        highlighted = self.highlight_of.get(part.get("id"))
-        silhouette = None if highlighted is None else self.highlight_shapes[highlighted]
+        hl_indices = self.highlight_of.get(part.get("id"))
+        silhouettes = [self.highlight_shapes[i] for i in hl_indices] if hl_indices else None
 
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
-            local_faces = shape_local_faces(shape, size)
+            points, local_faces, inside = shape_mesh(shape, size)
         if not local_faces:
-            self.add_ball(pos, size, color, alpha, material, nearby, silhouette)
+            self.add_ball(pos, size, color, alpha, material, nearby, silhouettes, part_id=self.part_index)
             return
 
         decals = _as_list(part.get("decals"))
         smooth = shape in ("MeshSphere", "MeshHead")
-        for lf in local_faces:
-            world = [self.local_to_world(pos, right, up, look, lp) for lp in lf]
-            n = self._face_normal(world, pos)
+        corners = [self.local_to_world(pos, right, up, look, point) for point in points]
+        inside = self.local_to_world(pos, right, up, look, inside)
+        cam_corners = [self.camspace(point) for point in corners]
+        in_front = all([c[2] >= NEAR for c in cam_corners])
+        if in_front:
+            screen = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in cam_corners]
+        for number, lf in enumerate(local_faces):
+            world = [corners[i] for i in lf]
+            n = self._face_normal(world, inside)
             if n is None:
                 continue
-            # backface cull (n is outward normal; front faces have n·v < 0)
             vx = world[0][0] - self.cpos[0]
             vy = world[0][1] - self.cpos[1]
             vz = world[0][2] - self.cpos[2]
-            if n[0] * vx + n[1] * vy + n[2] * vz >= 0:
+            backfacing = (n[0] * vx + n[1] * vy + n[2] * vz) >= 0
+            if backfacing and not (alpha < 255 and self.highlight_geom):
                 continue
-            cspoly = [self.camspace(wp) for wp in world]
-            clipped = self.clip_near(cspoly)
-            if len(clipped) < 3:
-                continue
-            verts = []
-            for c in clipped:
-                p = self._project_cs(c)
-                verts.append((p[0], p[1], 1.0 / c[2]))
+            clipped = [cam_corners[i] for i in lf]
+            if in_front:
+                verts = [screen[i] for i in lf]
+            else:
+                clipped = self.clip_near(clipped)
+                if len(clipped) < 3:
+                    continue
+                verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in clipped]
             # A pixel's screen footprint extends from its index to the next index.
-            if (max(v[0] for v in verts) < 0 or min(v[0] for v in verts) >= self.width
-                    or max(v[1] for v in verts) < 0 or min(v[1] for v in verts) >= self.height):
+            xs, ys = [v[0] for v in verts], [v[1] for v in verts]
+            if max(xs) < 0 or min(xs) >= self.width or max(ys) < 0 or min(ys) >= self.height:
                 continue
-            if silhouette is not None:
-                silhouette.append(verts)
-            center = tuple(sum(p[i] for p in world) / len(world) for i in range(3))
-            base_lit = self.lit_color(color, n, material, center, nearby)
-            depth = sum(c[2] for c in clipped) / len(clipped)
-            fogf = self.fog_factor(depth)
-            tlit = mix3(base_lit, self.fog_color, fogf)
-            col = c255(tlit)
-            outline = None if smooth or emissive else tuple(int(v * 0.35) for v in col)
-
+            if backfacing:
+                depth = sum([c[2] for c in clipped]) / len(clipped)
+                self.trans_faces.append((depth, "poly_back", (verts, (0, 0, 0), alpha, None, None, False, self.part_index, n)))
+                continue
+            for shapes in silhouettes or ():
+                shapes.append(verts)
+            if self._covered(int(min(xs)) - 1, int(max(xs)) + 3, int(min(ys)) - 1, int(max(ys)) + 3, max([v[2] for v in verts])):
+                continue
+            depth = sum([c[2] for c in clipped]) / len(clipped)
             if alpha >= 255:
-                slope = self._face_slope(verts)
+                face = self._face_id(number)
+                self.faces[face] = color, n, material, world, nearby, depth
+                if emissive:
+                    self.glowing.add(face)
                 v0 = verts[0]
                 for i in range(1, len(verts) - 1):
-                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], col, emissive)
-                if outline is not None:
+                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], face, n)
+                if not smooth and not emissive:
+                    slope = self._face_slope(verts)
                     for k in range(len(verts)):
-                        self.opaque_edges.append((verts[k], verts[(k + 1) % len(verts)], outline, slope))
+                        self.opaque_edges.append((verts[k], verts[(k + 1) % len(verts)], face, slope))
             else:
-                self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, None, emissive)))
+                col = self._shade(color, n, material, self._face_center(world), nearby, depth)
+                outline = None if smooth or emissive else darker(col)
+                self.trans_faces.append((depth, "poly", (verts, col, alpha, outline, None, emissive, self.part_index, n)))
+            if decals:
+                center = self._face_center(world)
             for decal in decals:
                 local_normal = DECAL_NORMALS.get(decal.get("face"))
                 if local_normal is None:
@@ -805,6 +1089,13 @@ class Renderer:
                 self.add_fx_quad(patch, decal.get("color", [1, 1, 1]),
                                  0.38 * clamp(decal.get("alpha", 1)) * alpha / 255,
                                  bias=0.0002, sort_depth=depth - 1e-4)
+
+    @staticmethod
+    def _face_center(world):
+        return tuple(sum(p[i] for p in world) / len(world) for i in range(3))
+
+    def _shade(self, color, n, material, center, nearby, depth):
+        return c255(mix3(self.lit_color(color, n, material, center, nearby), self.fog_color, self.fog_factor(depth)))
 
     @staticmethod
     def _face_slope(verts):
@@ -876,18 +1167,12 @@ class Renderer:
             x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0),
         )
 
-    def _write_emission(self, y0, y1, x0, x1, mask, col, emissive, alpha=255):
+    def _blend_emission(self, y0, y1, x0, x1, mask, col, alpha):
         if self.emissive is None:
-            if not emissive:
-                return
             self.emissive = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        region = self.emissive[y0:y1, x0:x1]
-        if alpha == 255:
-            region[mask] = col if emissive else 0
-        elif emissive:
-            self._blend_rgb(region, mask, col, alpha)
+        self._blend_rgb(self.emissive[y0:y1, x0:x1], mask, col, alpha)
 
-    def _raster_tri_opaque(self, v0, v1, v2, col, emissive=False):
+    def _raster_tri_opaque(self, v0, v1, v2, face, normal=None):
         x0, y0, w0 = v0
         x1, y1, w1 = v1
         x2, y2, w2 = v2
@@ -903,6 +1188,59 @@ class Renderer:
         maxy = min(self.height - 1, int(math.ceil(max(y0, y1, y2))))
         if minx > maxx or miny > maxy:
             return
+        if not self.highlight_geom and (maxx - minx + 1) * (maxy - miny + 1) <= SMALL_TRIANGLE:
+            self._raster_tri_small(x0, y0, w0, x1, y1, w1, x2, y2, w2, 1.0 / area,
+                                   minx, maxx, miny, maxy, face)
+            return
+        nearest = max(w0, w1, w2)
+        for left, right, top, bottom in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+            if not self._covered(left, right + 1, top, bottom + 1, nearest):
+                self._raster_tri_tile(x0, y0, w0, x1, y1, w1, x2, y2, w2, area, left, right, top, bottom, face, normal)
+
+    @staticmethod
+    def _tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+        if maxx - minx < TILE_WIDTH and maxy - miny < TILE_HEIGHT:
+            yield minx, maxx, miny, maxy
+            return
+        edges = ((x2 - x1, y2 - y1, x1, y1), (x0 - x2, y0 - y2, x2, y2), (x1 - x0, y1 - y0, x0, y0))
+        for top in range(miny, maxy + 1, TILE_HEIGHT):
+            bottom = min(maxy, top + TILE_HEIGHT - 1)
+            for left in range(minx, maxx + 1, TILE_WIDTH):
+                right = min(maxx, left + TILE_WIDTH - 1)
+                for dx, dy, ex, ey in edges:
+                    if (max(dx * (top + 0.5 - ey), dx * (bottom + 0.5 - ey))
+                            < min(dy * (left + 0.5 - ex), dy * (right + 0.5 - ex))):
+                        break
+                else:
+                    yield left, right, top, bottom
+
+    def _raster_tri_small(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, scale, minx, maxx, miny, maxy, face):
+        dx0, dy0, dx1, dy1, dx2, dy2 = x2 - x1, y2 - y1, x0 - x2, y0 - y2, x1 - x0, y1 - y0
+        columns = [(dy0 * (x + 0.5 - x1), dy1 * (x + 0.5 - x2), dy2 * (x + 0.5 - x0))
+                   for x in range(minx, maxx + 1)]
+        zbuf, owner = self._flat_z, self._flat_owner
+        for row in range(miny, maxy + 1):
+            y = row + 0.5
+            r0, r1, r2 = dx0 * (y - y1), dx1 * (y - y2), dx2 * (y - y0)
+            i = row * self.width + minx - 1
+            inside = False
+            for c0, c1, c2 in columns:
+                i += 1
+                if r0 >= c0 and r1 >= c1 and r2 >= c2:
+                    inside = True
+                    invz = ((r0 - c0) * w0 + (r1 - c1) * w1 + (r2 - c2) * w2) * scale
+                    before = zbuf[i]
+                    if invz > before * 0.9999998:
+                        zbuf[i] = invz
+                        now = zbuf[i]
+                        if now > before or now == before and owner[i] > face:
+                            owner[i] = face
+                        else:
+                            zbuf[i] = before
+                elif inside:
+                    break
+
+    def _raster_tri_tile(self, x0, y0, w0, x1, y1, w1, x2, y2, w2, area, minx, maxx, miny, maxy, face, normal=None):
         xs = self._xs[minx:maxx + 1][None, :]
         ys = self._ys[miny:maxy + 1][:, None]
         e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
@@ -913,11 +1251,57 @@ class Renderer:
             return
         invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        owner = self.owner[miny:maxy + 1, minx:maxx + 1]
+        vis = self._nearer(mask, invz, subz, owner, face)
+        if self.highlight_geom:
+            self._mark_zfight(mask, vis, invz, subz, minx, maxx, miny, maxy, normal)
+        np.copyto(subz, invz, where=vis)
+        np.copyto(owner, face, where=vis)
+
+    def _mark_zfight(self, mask, win, invz, subz, minx, maxx, miny, maxy, normal):
+        has_prev = mask & (subz > np.float32(0.0))
+        fight = None
+        if has_prev.any() and normal is not None:
+            safe_invz = np.where(has_prev, np.maximum(invz, np.float32(1e-7)), np.float32(1.0))
+            safe_subz = np.where(has_prev, subz, np.float32(1.0))
+            z_new = np.float32(1.0) / safe_invz
+            z_old = np.float32(1.0) / safe_subz
+            cos_view = np.float32(max(0.15, abs(normal[0] * self.look[0] + normal[1] * self.look[1] + normal[2] * self.look[2])))
+            gap_at_depth = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+            near_tie = has_prev & ((np.abs(z_new - z_old) * cos_view) < gap_at_depth)
+            if near_tie.any():
+                part_ids = self.part_id_buf[miny:maxy + 1, minx:maxx + 1]
+                nbuf = self.nbuf[miny:maxy + 1, minx:maxx + 1]
+                ndot = (
+                    nbuf[:, :, 0] * np.float32(normal[0])
+                    + nbuf[:, :, 1] * np.float32(normal[1])
+                    + nbuf[:, :, 2] * np.float32(normal[2])
+                )
+                fight = near_tie & (part_ids != self.part_index) & (ndot > np.float32(0.999))
+        zf = self.zfight_mask[miny:maxy + 1, minx:maxx + 1]
+        self.part_id_buf[miny:maxy + 1, minx:maxx + 1][win] = self.part_index
+        if normal is not None:
+            self.nbuf[miny:maxy + 1, minx:maxx + 1][win] = normal
+        zf[win if fight is None else (win & ~fight)] = False
+        if fight is not None:
+            zf[fight] = True
+
+    def _covered(self, x0, x1, y0, y1, nearest):
+        if self.highlight_geom:
+            return False
+        nearest = nearest * 1.001 + 1e-8
+        x0, x1, y0, y1 = max(0, x0), min(self.width, x1), max(0, y0), min(self.height, y1)
+        if self._flat_z[(y0 + y1 >> 1) * self.width + (x0 + x1 >> 1)] <= nearest:
+            return False
+        return np.minimum.reduce(self.zbuf[y0:y1, x0:x1], axis=None) > nearest
+
+    @staticmethod
+    def _nearer(mask, invz, subz, owner, face):
         vis = mask & (invz > subz)
-        if vis.any():
-            subz[vis] = invz[vis]
-            self.rgba[miny:maxy + 1, minx:maxx + 1][vis] = (col[0], col[1], col[2], 255)
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive)
+        tie = mask & (invz == subz)
+        if tie.any():
+            vis |= tie & (owner > face)
+        return vis
 
     def _edge_pixels_visible(self, va, vb, slope):
         seg = self._clip_line_2d(va[0], va[1], va[2], vb[0], vb[1], vb[2])
@@ -944,8 +1328,7 @@ class Renderer:
         """_edge_pixels_visible for every opaque edge at once (a big map has 100k+ edges)."""
         if not self.opaque_edges:
             return
-        table = np.array([(*v0, *v1, *slope, *outline) for v0, v1, outline, slope in self.opaque_edges],
-                         dtype=np.float64)
+        table = np.array([(*v0, *v1, *slope, face) for v0, v1, face, slope in self.opaque_edges], dtype=np.float64)
         x0, y0, w0, x1, y1, w1 = table[:, :6].T
         dx, dy = x1 - x0, y1 - y0
         t0, t1 = np.zeros(len(table)), np.ones(len(table))
@@ -962,7 +1345,8 @@ class Renderer:
         xb, yb, wb = x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0)
         segments = np.stack([xa, ya, wa, xb - xa, yb - ya, wb - wa], axis=1)[keep]
         slopes = table[keep, 6:10]
-        colors = np.column_stack([table[keep, 10:13], np.full(len(segments), 255.0)]).astype(np.uint8)
+        faces = table[keep, 10].astype(np.int64)
+        colors = np.zeros((int(table[:, 10].max()) + 1, 4), dtype=np.uint8)
         steps = np.maximum(1, np.ceil(np.maximum(np.abs(segments[:, 3]), np.abs(segments[:, 4])) * 1.5)).astype(np.int64)
         ends = np.cumsum(steps + 1)
         first = 0
@@ -982,11 +1366,15 @@ class Renderer:
             iw_c = np.minimum(max_w, np.maximum(
                 min_w, ew + dw_dx * (px + 0.5 - ex) + dw_dy * (py + 0.5 - ey))).astype(np.float32)
             vis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf[py, px]
+            shown = faces[edge[vis]]
+            for face in np.flatnonzero(np.bincount(shown)).tolist():
+                colors[face] = (*darker(self._face_color(face)), 255)
             # Where edges share a pixel the last one wins, as when they were drawn one by one.
-            self.rgba[py[vis], px[vis]] = colors[edge[vis]]
+            self.rgba[py[vis], px[vis]] = colors[shown]
             first = last
 
-    def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False):
+    def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False,
+                           part_id=-1, normal=None, draw_color=True):
         if len(verts) < 3 or alpha <= 0:
             return
         if slope is None:
@@ -1001,8 +1389,6 @@ class Renderer:
         bh = maxy - miny + 1
         hit = np.zeros((bh, bw), dtype=bool)
         invz_map = np.zeros((bh, bw), dtype=np.float32)
-        xs = self._xs[minx:maxx + 1][None, :]
-        ys = self._ys[miny:maxy + 1][:, None]
         v0 = verts[0]
         for i in range(1, len(verts) - 1):
             x0, y0, w0 = v0
@@ -1014,15 +1400,72 @@ class Renderer:
                 area = -area
             if area < 1e-4:
                 continue
-            e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
-            e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
-            e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
-            tmask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
-            if tmask.any():
-                tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
-                hit |= tmask
-                invz_map[tmask] = tinvz[tmask]
-        vis = hit & (invz_map > self.zbuf[miny:maxy + 1, minx:maxx + 1])
+            for left, right, top, bottom in self._tiles(x0, y0, x1, y1, x2, y2, minx, maxx, miny, maxy):
+                xs = self._xs[left:right + 1][None, :]
+                ys = self._ys[top:bottom + 1][:, None]
+                e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+                e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+                e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+                tmask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
+                if tmask.any():
+                    tinvz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+                    tile = np.s_[top - miny:bottom - miny + 1, left - minx:right - minx + 1]
+                    hit[tile] |= tmask
+                    invz_map[tile][tmask] = tinvz[tmask]
+        subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
+        if self._track_trans_zfight and normal is not None and part_id >= 0 and hit.any():
+            zf = self.zfight_mask[miny:maxy + 1, minx:maxx + 1]
+            cos_view = np.float32(max(0.15, abs(normal[0] * self.look[0] + normal[1] * self.look[1] + normal[2] * self.look[2])))
+            if draw_color:
+                has_opaque = hit & (subz > np.float32(0.0))
+                if has_opaque.any():
+                    z_new = np.float32(1.0) / np.where(has_opaque, np.maximum(invz_map, np.float32(1e-7)), np.float32(1.0))
+                    z_old = np.float32(1.0) / np.where(has_opaque, subz, np.float32(1.0))
+                    gap = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+                    near_op = has_opaque & ((np.abs(z_new - z_old) * cos_view) < gap)
+                    if near_op.any():
+                        owner = self.part_id_buf[miny:maxy + 1, minx:maxx + 1]
+                        nbuf = self.nbuf[miny:maxy + 1, minx:maxx + 1]
+                        ndot = (
+                            nbuf[:, :, 0] * np.float32(normal[0])
+                            + nbuf[:, :, 1] * np.float32(normal[1])
+                            + nbuf[:, :, 2] * np.float32(normal[2])
+                        )
+                        fight_op = near_op & (owner != part_id) & (ndot > np.float32(0.999))
+                        if fight_op.any():
+                            zf[fight_op] = True
+            vis_front = hit & (invz_map >= subz)
+            if vis_front.any():
+                if self._trans_zbuf is None:
+                    self._trans_zbuf = np.zeros((self.height, self.width), dtype=np.float32)
+                    self._trans_part_id = np.full((self.height, self.width), -1, dtype=np.int32)
+                    self._trans_nbuf = np.zeros((self.height, self.width, 3), dtype=np.float32)
+                tz = self._trans_zbuf[miny:maxy + 1, minx:maxx + 1]
+                has_t = vis_front & (tz > np.float32(0.0))
+                if has_t.any():
+                    z_new = np.float32(1.0) / np.where(has_t, np.maximum(invz_map, np.float32(1e-7)), np.float32(1.0))
+                    z_old = np.float32(1.0) / np.where(has_t, tz, np.float32(1.0))
+                    gap = self._geom_gap_at_depth(np.minimum(z_new, z_old))
+                    near_t = has_t & ((np.abs(z_new - z_old) * cos_view) < gap)
+                    if near_t.any():
+                        t_owner = self._trans_part_id[miny:maxy + 1, minx:maxx + 1]
+                        t_nbuf = self._trans_nbuf[miny:maxy + 1, minx:maxx + 1]
+                        t_ndot = (
+                            t_nbuf[:, :, 0] * np.float32(normal[0])
+                            + t_nbuf[:, :, 1] * np.float32(normal[1])
+                            + t_nbuf[:, :, 2] * np.float32(normal[2])
+                        )
+                        fight_t = near_t & (t_owner != part_id) & (np.abs(t_ndot) > np.float32(0.999))
+                        if fight_t.any():
+                            zf[fight_t] = True
+                t_win = vis_front & (invz_map > tz)
+                if t_win.any():
+                    tz[t_win] = invz_map[t_win]
+                    self._trans_part_id[miny:maxy + 1, minx:maxx + 1][t_win] = part_id
+                    self._trans_nbuf[miny:maxy + 1, minx:maxx + 1][t_win] = (normal[0], normal[1], normal[2])
+        if not draw_color:
+            return
+        vis = hit & (invz_map > subz)
         sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
         if outline is not None:
             rim = np.zeros_like(vis)
@@ -1036,7 +1479,7 @@ class Renderer:
             self._blend_rgb(sub_rgb, rim, outline, alpha)
         self._blend_rgb(sub_rgb, vis, col, alpha)
         if emissive:
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, True, alpha)
+            self._blend_emission(miny, maxy + 1, minx, maxx + 1, vis, col, alpha)
 
     @staticmethod
     def _blend_rgb(rgb, mask, color, alpha):
@@ -1046,7 +1489,7 @@ class Renderer:
         rgb[mask] = np.clip(dst * (1.0 - a) + src * a + 0.5, 0, 255).astype(np.uint8)
 
     def _raster_ball(self, px, py, r, depth, radius, col, alpha, outline, spec, offx, offy,
-                     emissive=False, is_opaque=False):
+                     emissive=False, is_opaque=False, part_id=-1):
         minx = max(0, int(math.floor(px - r - 1.0)))
         maxx = min(self.width - 1, int(math.ceil(px + r + 1.0)))
         miny = max(0, int(math.floor(py - r - 1.0)))
@@ -1062,20 +1505,26 @@ class Renderer:
         dz_norm = np.sqrt(np.maximum(0.0, 1.0 - r2 / max(r * r, 1e-6)))
         invz = (1.0 / np.maximum(NEAR, depth - radius * dz_norm)).astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
-        vis = inside & (invz > subz)
+        owner = self.owner[miny:maxy + 1, minx:maxx + 1]
+        face = self._face_id(0)
+        vis = self._nearer(inside, invz, subz, owner, face) if is_opaque else inside & (invz > subz)
         if not vis.any():
             return
         sr = r * 0.5
         smask = vis & (((dx - offx) ** 2 + (dy - offy) ** 2) <= (sr * sr))
         rmask = vis & (r2 >= max(0.0, r - 1.0) ** 2) if outline is not None and r >= 2.2 else None
         if is_opaque:
+            if self.highlight_geom:
+                self.zfight_mask[miny:maxy + 1, minx:maxx + 1][vis] = False
+                self.part_id_buf[miny:maxy + 1, minx:maxx + 1][vis] = part_id
+                self.nbuf[miny:maxy + 1, minx:maxx + 1][vis] = (0.0, 0.0, 0.0)
             subz[vis] = invz[vis]
-            sub = self.rgba[miny:maxy + 1, minx:maxx + 1]
-            sub[vis] = (col[0], col[1], col[2], 255)
-            if smask.any():
-                sub[smask] = (spec[0], spec[1], spec[2], 255)
-            if rmask is not None and rmask.any():
-                sub[rmask] = (outline[0], outline[1], outline[2], 255)
+            for number, (mask, tone) in enumerate(((vis, col), (smask, spec), (rmask, outline))):
+                if mask is not None and mask.any():
+                    owner[mask] = face + number
+                    self.face_colors[face + number] = tone
+                    if emissive:
+                        self.glowing.add(face + number)
         else:
             sub_rgb = self.rgba[miny:maxy + 1, minx:maxx + 1, :3]
             src = np.empty((np.count_nonzero(vis), 3), dtype=np.uint8)
@@ -1084,10 +1533,10 @@ class Renderer:
             if rmask is not None:
                 src[rmask[vis]] = outline
             self._blend_rgb(sub_rgb, vis, src, alpha)
-        if is_opaque or emissive:
-            self._write_emission(miny, maxy + 1, minx, maxx + 1, vis, col, emissive, alpha)
+        if emissive and not is_opaque:
+            self._blend_emission(miny, maxy + 1, minx, maxx + 1, vis, col, alpha)
 
-    def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouette=None):
+    def add_ball(self, pos, size, color, alpha, material="", nearby=None, silhouettes=None, part_id=-1):
         if alpha <= 0:
             return
         radius = max(size) / 2.0
@@ -1098,8 +1547,9 @@ class Renderer:
         r = radius * self.scale / depth
         if r < 0.6:
             return
-        if silhouette is not None:
-            silhouette.append((px, py, r, depth, radius))
+        if silhouettes is not None:
+            for sh in silhouettes:
+                sh.append((px, py, r, depth, radius))
         n_cam = (self.cpos[0] - pos[0], self.cpos[1] - pos[1], self.cpos[2] - pos[2])
         nl = math.sqrt(n_cam[0] ** 2 + n_cam[1] ** 2 + n_cam[2] ** 2)
         if nl > 0:
@@ -1108,7 +1558,7 @@ class Renderer:
         fogf = self.fog_factor(depth)
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
-        outline = (int(col[0] * 0.35), int(col[1] * 0.35), int(col[2] * 0.35))
+        outline = darker(col)
         # spec highlight offset toward sun (screen-space)
         sx = self.sun[0] * self.right[0] + self.sun[1] * self.right[1] + self.sun[2] * self.right[2]
         sy = self.sun[0] * self.up[0] + self.sun[1] * self.up[1] + self.sun[2] * self.up[2]
@@ -1124,7 +1574,7 @@ class Renderer:
             outline = None
         if alpha >= 255:
             self._raster_ball(px, py, r, depth, radius, col, alpha, outline, spec, offx, offy,
-                              emissive=emissive, is_opaque=True)
+                              emissive=emissive, is_opaque=True, part_id=part_id)
         else:
             payload = (px, py, r, depth, radius, col, alpha, outline, spec, offx, offy, emissive)
             self.trans_faces.append((depth, "ball", payload))
@@ -1196,10 +1646,18 @@ class Renderer:
                 # Keep off geometry in front; the 3% slack keeps the outline where feet meet the floor.
                 outline &= near * np.float32(1.03) >= zbuf
             rgb = self.rgba[y0:y1, x0:x1, :3]
+            alpha_ch = self.rgba[y0:y1, x0:x1, 3]
             for mask, key, default in ((shown, "fill", 0.5), (outline, "outline", 0.0)):
                 alpha = round(255 * clamp(1 - highlight.get(key + "Transparency", default)))
-                if alpha > 0:
-                    self._blend_rgb(rgb, mask, c255(highlight.get(key, [1, 1, 1])), alpha)
+                if alpha > 0 and mask.any():
+                    sa = alpha / 255.0
+                    da = alpha_ch[mask].astype(np.float32) / 255.0
+                    out_a = sa + da * (1.0 - sa)
+                    src = np.asarray(c255(highlight.get(key, [1, 1, 1])), dtype=np.float32)
+                    dst = rgb[mask].astype(np.float32)
+                    out_rgb = (src * sa + dst * (da * (1.0 - sa))[:, None]) / np.maximum(out_a, 1e-6)[:, None]
+                    rgb[mask] = np.clip(out_rgb + 0.5, 0, 255).astype(np.uint8)
+                    alpha_ch[mask] = np.clip(out_a * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
     # -- FX ----------------------------------------------------------------
 
@@ -1309,6 +1767,15 @@ class Renderer:
         items = _as_list(sg.get("items"))
         if cw <= 0 or ch <= 0 or not items:
             return
+        z_off = float(sg.get("zOffset", 0.0))
+        avg_depth = sum(p[2] for p in pts) / 4.0
+        payload = (pts, functools.partial(self._surface_texture, cw, ch, items), on_top)
+        if on_top:
+            self.on_top.append((avg_depth - z_off * 1e-3, payload))
+        else:
+            self.trans_faces.append((avg_depth - 1e-4 - z_off * 1e-3, "surface", payload))
+
+    def _surface_texture(self, cw, ch, items):
         k = min(1.0, 1024.0 / max(cw, ch))
         tex = Image.new("RGBA", (max(1, int(round(cw * k))), max(1, int(round(ch * k)))), (0, 0, 0, 0))
         for item in items:
@@ -1320,15 +1787,9 @@ class Renderer:
             for key in ("cornerRadius", "strokeThickness", "textStrokeThickness", "textSize"):
                 g[key] = float(item.get(key, 0)) * k
             tex = self.draw_gui_item(tex, g)
-        z_off = float(sg.get("zOffset", 0.0))
-        avg_depth = sum(p[2] for p in pts) / 4.0
-        payload = (pts, np.array(tex), on_top)
-        if on_top:
-            self.on_top.append((avg_depth - z_off * 1e-3, payload))
-        else:
-            self.trans_faces.append((avg_depth - 1e-4 - z_off * 1e-3, "surface", payload))
+        return np.array(tex)
 
-    def _raster_surface(self, pts, tex, on_top):
+    def _raster_surface(self, pts, texture, on_top):
         minx = max(0, int(math.floor(min(p[0] for p in pts))))
         maxx = min(self.width - 1, int(math.ceil(max(p[0] for p in pts))))
         miny = max(0, int(math.floor(min(p[1] for p in pts))))
@@ -1366,6 +1827,7 @@ class Renderer:
             mask &= invz * np.float32(1.001) >= subz
         if not mask.any():
             return
+        tex = texture()
         th, tw = tex.shape[:2]
         texels = tex[
             np.clip((v[mask] * th).astype(np.int64), 0, th - 1),
@@ -1535,11 +1997,16 @@ class Renderer:
             text = str(g["text"])
             if g.get("richText"):
                 text = strip_richtext(text)
-            font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
-            rows = text.split("\n")
-            text_w = max(text_width(font, row) for row in rows)
-            half_w = max(half_w, min(text_w, canvas.width))
-            half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") or g.get("textScaled") else 0)))
+            layout = g.get("textLayout")
+            if layout:
+                half_w = max(half_w, min(max(_as_list(layout["widths"])), canvas.width))
+                half_h = max(half_h, float(layout["height"]))
+            else:
+                font = load_font(self._gui_font_size(float(g.get("textSize", 14)), bool(g.get("textScaled")), text, w, h))
+                rows = text.split("\n")
+                text_w = max(text_width(font, row) for row in rows)
+                half_w = max(half_w, min(text_w, canvas.width))
+                half_h = max(half_h, line_height(font) * len(rows) * (1 + (text_w / max(1.0, w) if g.get("textWrapped") or g.get("textScaled") else 0)))
         reach = math.ceil(math.hypot(half_w, half_h) + float(g.get("strokeThickness", 0))
                           + float(g.get("textStrokeThickness", 0))) + 4
         reach = min(reach, 2048)  # bounds the tile's memory for absurdly large objects
@@ -1612,13 +2079,15 @@ class Renderer:
                 or scene):
             return canvas
 
-        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        if self._layer is None or self._layer.size != canvas.size:
+            self._layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        layer = self._layer
         d = ImageDraw.Draw(layer)
 
         if bg_a > 0:
             self._rounded(d, [x0, y0, x1, y1], radius, fill=bg + (bg_a,))
         if scene:
-            content = render_viewport(scene, w, h, group_alpha)
+            content = render_viewport(scene, w, h, group_alpha, highlight_geom=self.highlight_geom)
             if radius > 0:
                 corners = Image.new("L", content.size, 0)
                 self._rounded(ImageDraw.Draw(corners), [0, 0, content.width - 1, content.height - 1],
@@ -1644,12 +2113,20 @@ class Renderer:
             self._rounded(d, [x0, y0, x1, y1], max(2, radius), outline=(170, 190, 215, round(36 * image_alpha)), width=1)
 
         if text and t_a > 0:
-            fs = self._gui_font_size(tsize, tscaled, text, w, h)
-            font = load_font(fs)
-            max_w = max(10.0, w - 4.0)
-            lines = wrap_text(text, font, max_w) if twrap else text.split("\n")
-            lh = line_height(font)
-            total_h = lh * len(lines)
+            layout, drop = g.get("textLayout"), 0
+            if layout:
+                text = layout["text"]
+                font, lines, lh = load_layout_font(layout), _as_list(layout["lines"]), float(layout["step"])
+                total_h = float(layout["height"])
+                drop = (total_h - (len(lines) - 1) * lh - line_height(font)) / 2.0
+                left, top, w, h = [float(v) for v in layout["area"]]
+                x0, y0 = x0 + left, y0 + top
+                x1, y1 = x0 + w, y0 + h
+            else:
+                font = load_font(self._gui_font_size(tsize, tscaled, text, w, h))
+                lines = wrap_text(text, font, max(10.0, w - 4.0)) if twrap else text.split("\n")
+                lh = line_height(font)
+                total_h = lh * len(lines)
             limit, end = g.get("maxGraphemes"), 0
             for i, ln in enumerate(lines):
                 tw = text_width(font, ln)
@@ -1665,9 +2142,10 @@ class Renderer:
                     ty = y1 - total_h + i * lh
                 else:
                     ty = y0 + (h - total_h) / 2.0 + i * lh
+                ty += drop
                 if limit is not None:
                     # Laid out from the full text above; only the glyphs past the limit are left out.
-                    start = text.find(ln, end)  # wrapped lines are consecutive slices of the text
+                    start = max(end, text.find(ln, end))  # wrapped lines are consecutive slices of the text
                     end = start + len(ln)
                     ln = "".join(graphemes(ln)[:max(0, limit - len(graphemes(text[:start])))])
                     if not ln:
@@ -1681,7 +2159,11 @@ class Renderer:
 
         if clip:
             self._apply_clip(layer, clip)
-        return Image.alpha_composite(canvas, layer)
+        box = layer.getbbox(alpha_only=False)
+        if box:
+            canvas.alpha_composite(layer.crop(box), box[:2])
+            layer.paste((0, 0, 0, 0), box)
+        return canvas
 
     def _rounded(self, d, box, radius, **kw):
         try:
@@ -1696,16 +2178,12 @@ class Renderer:
         width, height = layer.size
         x1 = min(width, int(round(cx0 + cw)))
         y1 = min(height, int(round(cy0 + ch)))
-        if x1 <= x0 or y1 <= y0:
-            arr = np.array(layer)
-            arr[:] = 0
-            layer.paste(Image.fromarray(arr))
+        if (x0, y0, x1, y1) == (0, 0, width, height):
             return
-        arr = np.array(layer)
-        mask = np.zeros((height, width), dtype=bool)
-        mask[y0:y1, x0:x1] = True
-        arr[~mask] = 0
-        layer.paste(Image.fromarray(arr))
+        kept = layer.crop((x0, y0, x1, y1)) if x0 < x1 and y0 < y1 else None
+        layer.paste((0, 0, 0, 0), (0, 0, width, height))
+        if kept:
+            layer.paste(kept, (x0, y0))
 
     def _gui_font_size(self, tsize, tscaled, text, w, h):
         fs = int(tsize)
@@ -1785,10 +2263,15 @@ class Renderer:
 
 
 class ViewportRenderer(Renderer):
-    """Parts only, on a transparent background, under the frame's single directional light."""
-
-    def __init__(self, scene, width, height):
-        super().__init__({"camera": scene["camera"], "parts": scene["parts"]}, width, height, no_telemetry=True)
+    def __init__(self, scene, width, height, highlight_geom=False, geom_gap=None):
+        snap = {
+            "camera": scene["camera"],
+            "parts": scene["parts"],
+            "geomOverlay": scene.get("geomOverlay"),
+            "fx": scene.get("fx"),
+        }
+        super().__init__(snap, width, height, no_telemetry=True, highlight_geom=highlight_geom, geom_gap=geom_gap)
+        self._is_viewport_renderer = True
         direction = [-float(v) for v in scene.get("lightDirection", [-1, -1, -1])]
         length = math.hypot(*direction) or 1.0
         self.sun = tuple(v / length for v in direction)
@@ -1805,26 +2288,32 @@ class ViewportRenderer(Renderer):
         self._reset_buffers(np.zeros((self.height, self.width, 4), dtype=np.uint8))
         self.draw_parts()
         self._draw_opaque_edges()
-        if not self.trans_faces:
-            return Image.fromarray(self.rgba, "RGBA")
-        # Glass over nothing: draw over black and over white to recover colour and coverage.
-        opaque = self.rgba
-        results = []
-        for backdrop in (0, 255):
-            self.rgba = opaque.copy()
-            self.rgba[opaque[:, :, 3] == 0, :3] = backdrop
-            self._draw_translucent()
-            results.append(self.rgba[:, :, :3].astype(np.float32))
-        black, white = results
-        alpha = np.clip(255 - (white - black).max(axis=2), 0, 255)
-        rgb = np.clip(black * 255 / np.maximum(alpha, 1)[:, :, None], 0, 255)
-        return Image.fromarray(np.dstack([rgb, alpha]).astype(np.uint8), "RGBA")
+        if self.trans_faces:
+            opaque = self.rgba
+            results = []
+            for idx, backdrop in enumerate((0, 255)):
+                self.rgba = opaque.copy()
+                self.rgba[opaque[:, :, 3] == 0, :3] = backdrop
+                self._track_trans_zfight = self.highlight_geom and idx == 0
+                self._draw_translucent()
+                results.append(self.rgba[:, :, :3].astype(np.float32))
+            black, white = results
+            alpha = np.clip(255 - (white - black).max(axis=2), 0, 255)
+            rgb = np.clip(black * 255 / np.maximum(alpha, 1)[:, :, None], 0, 255)
+            self.rgba = np.dstack([rgb, alpha]).astype(np.uint8)
+        if self.highlight_geom:
+            self._draw_highlights()
+            self._draw_zfight_overlay()
+        return Image.fromarray(self.rgba, "RGBA")
 
 
-def render_viewport(scene, w, h, group_alpha):
+def render_viewport(scene, w, h, group_alpha, highlight_geom=False):
     width, height = max(1, round(w)), max(1, round(h))
-    k = min(1.0, 512.0 / max(width, height))  # large frames are upscaled
-    image = ViewportRenderer(scene, max(1, round(width * k)), max(1, round(height * k))).image()
+    k = min(1.0, 512.0 / max(width, height))
+    image = ViewportRenderer(
+        scene, max(1, round(width * k)), max(1, round(height * k)),
+        highlight_geom=highlight_geom,
+    ).image()
     if image.size != (width, height):
         image = image.resize((width, height), Image.Resampling.BILINEAR)
     tint = list(scene.get("imageColor", [1, 1, 1])) + [group_alpha * clamp(1 - scene.get("imageTransparency", 0))]
@@ -1833,12 +2322,123 @@ def render_viewport(scene, w, h, group_alpha):
     return image
 
 
+def _rotate_part_y(part, cx, cz, c, s):
+    out = dict(part)
+    pos = part["pos"]
+    dx, dz = float(pos[0]) - cx, float(pos[2]) - cz
+    out["pos"] = [cx + dx * c + dz * s, float(pos[1]), cz - dx * s + dz * c]
+    for key, default in (("right", [1, 0, 0]), ("up", [0, 1, 0]), ("look", [0, 0, -1])):
+        v = part.get(key, default)
+        vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+        out[key] = [vx * c + vz * s, vy, -vx * s + vz * c]
+    return out
+
+
+def make_viewport_sheet(scenes, out, width=None, height=None, max_viewports=16, highlight_geom=False):
+    if not scenes:
+        return
+    chosen = scenes[:max(1, max_viewports)]
+    tile_w = int(width or 320)
+    tile_h = int(height or 320)
+    angles = (0, 90, 180, 270)
+    cols = len(angles)
+    rows = len(chosen)
+    sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), (18, 20, 26))
+
+    def render_row(scene):
+        pivot = scene.get("pivot") or [0.0, 0.0, 0.0]
+        cx, cz = float(pivot[0]), float(pivot[2])
+        stage_ids = set(scene.get("stagePartIds") or [])
+        bg_c = c255(scene.get("bgColor", [0.09, 0.1, 0.13]))
+        bg_a = clamp(1.0 - float(scene.get("bgTransparency", 0.0)))
+        base_bg = tuple(int(round(22 * (1.0 - bg_a) + bg_c[i] * bg_a)) for i in range(3))
+        name = str(scene.get("name") or scene.get("path") or "ViewportFrame")
+        errs = int(scene.get("errors") or 0)
+        warns = int(scene.get("warnings") or 0)
+        no_cam = bool(scene.get("cameraUnavailable"))
+        src_aspect = scene.get("aspect")
+        rw, rh = tile_w, tile_h
+        if isinstance(src_aspect, (int, float)) and math.isfinite(src_aspect) and 0.1 < src_aspect < 10.0:
+            tile_aspect = tile_w / max(1.0, float(tile_h))
+            if abs(src_aspect - tile_aspect) > 0.05:
+                if src_aspect > tile_aspect:
+                    rh = max(16, int(round(tile_w / src_aspect)))
+                else:
+                    rw = max(16, int(round(tile_h * src_aspect)))
+        ox = (tile_w - rw) // 2
+        oy = (tile_h - rh) // 2
+        tiles = []
+        for deg in angles:
+            if deg == 0:
+                rot_parts = scene.get("parts") or []
+            else:
+                rad = math.radians(deg)
+                c, s = math.cos(rad), math.sin(rad)
+                rot_parts = [
+                    p if p.get("id") in stage_ids else _rotate_part_y(p, cx, cz, c, s)
+                    for p in (scene.get("parts") or [])
+                ]
+            rot_scene = dict(scene, parts=rot_parts)
+            vr = ViewportRenderer(rot_scene, rw, rh, highlight_geom=highlight_geom)
+            fg = vr.image()
+            tile = Image.new("RGBA", (tile_w, tile_h), (16, 18, 24, 255))
+            inner = Image.new("RGBA", (rw, rh), base_bg + (255,))
+            inner.alpha_composite(fg)
+            tile.paste(inner, (ox, oy))
+            tile_rgb = tile.convert("RGB")
+            tags = [f"{name} {deg}deg"]
+            if errs > 0:
+                tags.append(f"err={errs}")
+            elif warns > 0:
+                tags.append(f"warn={warns}")
+            if vr.zfight_mask is not None and vr.zfight_mask.any():
+                tags.append("ZF")
+            if no_cam:
+                tags.append("no_cam")
+            label = " | ".join(tags)
+            font = load_font(11)
+            tw, th = text_width(font, label), line_height(font)
+            draw = ImageDraw.Draw(tile_rgb)
+            draw.rounded_rectangle([2, 4, min(tile_w - 2, tw + 10), th + 9], radius=3, fill=(12, 14, 18))
+            badge_col = (255, 110, 120) if errs > 0 else (255, 235, 110)
+            draw.text((6, 6), label, fill=badge_col, font=font)
+            tiles.append(tile_rgb)
+        return tiles
+
+    with ThreadPoolExecutor(max_workers=min(rows, 4)) as pool:
+        for r_idx, tiles in enumerate(pool.map(render_row, chosen)):
+            for c_idx, tile in enumerate(tiles):
+                sheet.paste(tile, (c_idx * tile_w, r_idx * tile_h))
+    if isinstance(out, (str, os.PathLike)):
+        sheet.save(out)
+    else:
+        sheet.save(out, format="PNG")
+    trunc_note = f", truncated from {len(scenes)}" if len(scenes) > rows else ""
+    print(f"wrote {out} ({rows} viewport(s), {rows * cols} tiles{trunc_note})")
+    return {"renderedViewports": rows, "totalViewports": len(scenes), "truncated": len(scenes) > rows}
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 
+def load_packed(f):
+    snaps = []
+    while line := f.readline():
+        snap = json.loads(line)
+        parts = snap["parts"]
+        if "count" in parts:
+            rows = np.frombuffer(f.read(parts["count"] * PART_COLUMNS * 8), dtype="<f8")
+            parts["rows"] = rows.reshape(-1, PART_COLUMNS) + 0.0
+        snaps.append(snap)
+    return snaps
+
+
 def load_snapshots(path):
+    with open(path, "rb") as f:
+        if f.read(len(PACKED)) == PACKED:
+            return load_packed(f)
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
     try:
@@ -1876,7 +2476,7 @@ def _dims(snap, width, height):
     return (width or vp[0], height or vp[1])
 
 
-def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemetry=False):
+def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemetry=False, highlight_geom=False):
     n = len(snaps)
     if n == 0:
         return
@@ -1891,7 +2491,7 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemet
 
     def render_panel(fi):
         snap = snaps[fi]
-        img = Renderer(snap, cw, ch, debug_ui, no_telemetry=True).render().convert("RGB")
+        img = Renderer(snap, cw, ch, debug_ui, no_telemetry=True, highlight_geom=highlight_geom).render().convert("RGB")
         raw_label = snap.get("label")
         if raw_label is None:
             raw_label = (snap.get("camera") or {}).get("label")
@@ -1916,14 +2516,14 @@ def make_sheet(snaps, out, cols, max_frames, width, height, debug_ui, no_telemet
     print(f"wrote {out} ({k} frames)")
 
 
-def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False):
+def make_mp4(snaps, out, fps, width, height, debug_ui, no_telemetry=False, highlight_geom=False):
     tmp = tempfile.mkdtemp(prefix="rbxsim_mp4_")
     try:
         cw, ch = None, None
         for i, s in enumerate(snaps):
             if cw is None:
                 cw, ch = _dims(s, width, height)
-            img = Renderer(s, cw, ch, debug_ui, no_telemetry).render().convert("RGB")
+            img = Renderer(s, cw, ch, debug_ui, no_telemetry, highlight_geom=highlight_geom).render().convert("RGB")
             img.save(os.path.join(tmp, f"frame_{i:05d}.png"))
         ff = find_ffmpeg()
         cmd = [
@@ -1966,31 +2566,110 @@ def diff_images(path_a, path_b, out_path=None, threshold=4):
     }
 
 
+def flicker_diff_images(path_a, path_b, out_path=None, threshold=16, min_pixels=24):
+    a = Image.open(path_a).convert("RGB")
+    b = Image.open(path_b).convert("RGB")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    arr_a = np.array(a, dtype=np.int16)
+    arr_b = np.array(b, dtype=np.int16)
+    diff_signed = arr_b - arr_a
+    raw_max = np.max(np.abs(diff_signed), axis=2)
+    raw_mask = raw_max > threshold
+    h, w = arr_a.shape[:2]
+    pad_a = np.pad(arr_a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    pad_b = np.pad(arr_b, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    a_min = np.full((h, w, 3), 255, dtype=np.int16)
+    a_max = np.zeros((h, w, 3), dtype=np.int16)
+    b_min = np.full((h, w, 3), 255, dtype=np.int16)
+    b_max = np.zeros((h, w, 3), dtype=np.int16)
+    for dy in range(3):
+        for dx in range(3):
+            sl_a = pad_a[dy:dy + h, dx:dx + w]
+            sl_b = pad_b[dy:dy + h, dx:dx + w]
+            np.minimum(a_min, sl_a, out=a_min)
+            np.maximum(a_max, sl_a, out=a_max)
+            np.minimum(b_min, sl_b, out=b_min)
+            np.maximum(b_max, sl_b, out=b_max)
+    out_b = np.max(np.maximum(0, np.maximum(a_min - arr_b, arr_b - a_max)), axis=2)
+    out_a = np.max(np.maximum(0, np.maximum(b_min - arr_a, arr_a - b_max)), axis=2)
+    shift_tol_mask = raw_mask & (np.minimum(out_b, out_a) > threshold)
+    stripe_mask = np.zeros((h, w), dtype=bool)
+    df = diff_signed.astype(np.int32)
+    thr2 = int(threshold) * int(threshold)
+    if w >= 3:
+        dot_l = np.sum(df[:, 1:-1] * df[:, :-2], axis=2)
+        dot_r = np.sum(df[:, 1:-1] * df[:, 2:], axis=2)
+        stripe_mask[:, 1:-1] |= raw_mask[:, 1:-1] & raw_mask[:, :-2] & raw_mask[:, 2:] & (dot_l < -thr2) & (dot_r < -thr2)
+    if h >= 3:
+        dot_u = np.sum(df[1:-1, :] * df[:-2, :], axis=2)
+        dot_d = np.sum(df[1:-1, :] * df[2:, :], axis=2)
+        stripe_mask[1:-1, :] |= raw_mask[1:-1, :] & raw_mask[:-2, :] & raw_mask[2:, :] & (dot_u < -thr2) & (dot_d < -thr2)
+    flicker_mask = shift_tol_mask | stripe_mask
+    flicker_pixels = int(flicker_mask.sum())
+    shift_pixels = int(shift_tol_mask.sum())
+    stripe_pixels = int(stripe_mask.sum())
+    raw_pixels = int(raw_mask.sum())
+    total_pixels = int(h * w)
+    if out_path:
+        vis = (arr_a // 2).astype(np.uint8)
+        edge_shift = raw_mask & ~flicker_mask
+        vis[edge_shift] = (140, 125, 45)
+        vis[flicker_mask] = (255, 0, 220)
+        Image.fromarray(vis, "RGB").save(out_path)
+    return {
+        "flickerDetected": flicker_pixels >= int(min_pixels),
+        "flickerPixels": flicker_pixels,
+        "shiftTolerantPixels": shift_pixels,
+        "stripePixels": stripe_pixels,
+        "rawChangedPixels": raw_pixels,
+        "totalPixels": total_pixels,
+        "flickerPercent": round(100.0 * flicker_pixels / max(1, total_pixels), 4),
+        "rawChangedPercent": round(100.0 * raw_pixels / max(1, total_pixels), 4),
+        "threshold": int(threshold),
+        "minPixels": int(min_pixels),
+        "out": out_path,
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="rbxsim headless visual renderer")
     p.add_argument("--input", help="snapshot .json or .jsonl sequence")
     p.add_argument("--diff", nargs=2, metavar=("PNG_A", "PNG_B"), help="visual pixel-diff two PNGs (prints JSON)")
-    p.add_argument("--threshold", type=int, default=4, help="pixel diff threshold (0-255)")
-    p.add_argument("--out", help="output PNG for --diff (alias for --png)")
+    p.add_argument("--flicker-diff", nargs=2, metavar=("PNG_A", "PNG_B"), help="GPU micro-nudge flicker diff two PNGs (prints JSON)")
+    p.add_argument("--threshold", type=int, default=None, help="pixel diff threshold (0-255)")
+    p.add_argument("--min-pixels", type=int, default=24, help="minimum flicker pixels to flag GPU Z-fighting")
+    p.add_argument("--out", help="output PNG for --diff / --flicker-diff (alias for --png)")
     p.add_argument("--png", help="render a single frame to this PNG")
     p.add_argument("--sheet", help="render a contact-sheet grid of frames")
+    p.add_argument("--viewport-sheet", help="render 4-angle turntable sheet of ViewportFrame scenes")
     p.add_argument("--mp4", help="render all frames to H.264 MP4 via ffmpeg")
     p.add_argument("--fps", type=int, default=15, help="MP4 frame rate")
     p.add_argument("--width", type=int, help="override viewport width")
     p.add_argument("--height", type=int, help="override viewport height")
     p.add_argument("--frame", type=int, default=0, help="frame index for --png")
     p.add_argument("--cols", type=int, default=3, help="contact-sheet columns")
-    p.add_argument("--max-frames", type=int, default=12, help="contact-sheet max frames")
+    p.add_argument("--max-frames", type=int, default=None, help="contact-sheet max frames or viewports")
     p.add_argument("--debug-ui", action="store_true", help="draw UI debug overlays")
+    p.add_argument("--highlight-geom", action="store_true", help="highlight coplanar Z-fights and geometry clips")
     p.add_argument("--no-telemetry", action="store_true", help="omit the t/frame/errors pill")
     args = p.parse_args(argv)
 
-    if not args.diff and not args.input:
-        p.error("either --input or --diff is required")
+    if not args.diff and not args.flicker_diff and not args.input:
+        p.error("either --input, --diff, or --flicker-diff is required")
 
     if args.diff:
         out_path = args.out or args.png
-        result = diff_images(args.diff[0], args.diff[1], out_path=out_path, threshold=args.threshold)
+        thresh = 4 if args.threshold is None else args.threshold
+        result = diff_images(args.diff[0], args.diff[1], out_path=out_path, threshold=thresh)
+        print(json.dumps(result))
+        return 0
+
+    if args.flicker_diff:
+        out_path = args.out or args.png
+        thresh = 16 if args.threshold is None else args.threshold
+        result = flicker_diff_images(args.flicker_diff[0], args.flicker_diff[1],
+                                     out_path=out_path, threshold=thresh, min_pixels=args.min_pixels)
         print(json.dumps(result))
         return 0
 
@@ -1999,22 +2678,45 @@ def main(argv=None):
         print("No snapshots loaded from " + args.input, file=sys.stderr)
         return 2
 
+    if args.viewport_sheet:
+        max_vp = 16 if args.max_frames is None else args.max_frames
+        make_viewport_sheet(snaps, args.viewport_sheet, args.width, args.height,
+                            max_viewports=max_vp, highlight_geom=args.highlight_geom)
+
     if args.png:
         idx = min(args.frame, len(snaps) - 1)
         w, h = _dims(snaps[idx], args.width, args.height)
-        img = Renderer(snaps[idx], w, h, args.debug_ui, args.no_telemetry).render()
+        img = Renderer(snaps[idx], w, h, args.debug_ui, args.no_telemetry,
+                       highlight_geom=args.highlight_geom).render()
         img.convert("RGB").save(args.png)
         print(f"wrote {args.png} ({w}x{h}, frame {idx})")
 
     if args.sheet:
-        make_sheet(snaps, args.sheet, args.cols, args.max_frames,
-                   args.width, args.height, args.debug_ui, args.no_telemetry)
+        max_f = 12 if args.max_frames is None else args.max_frames
+        make_sheet(snaps, args.sheet, args.cols, max_f,
+                   args.width, args.height, args.debug_ui, args.no_telemetry,
+                   highlight_geom=args.highlight_geom)
 
     if args.mp4:
-        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui, args.no_telemetry)
+        make_mp4(snaps, args.mp4, args.fps, args.width, args.height, args.debug_ui,
+                 args.no_telemetry, highlight_geom=args.highlight_geom)
 
     return 0
 
 
+def serve():
+    """One JSON list of arguments per line in, one JSON reply per line out, so a run's pictures share one start-up."""
+    global _warned_old_billboards
+    for line in sys.stdin.buffer:
+        _warned_old_billboards = False
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
+            try:
+                ok = main(json.loads(line)) == 0
+            except (Exception, SystemExit):
+                ok = False
+        print(json.dumps({"ok": ok, "stdout": out.getvalue(), "stderr": err.getvalue()}), flush=True)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(serve() if sys.argv[1:] == ["--serve"] else main())

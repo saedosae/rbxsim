@@ -20,7 +20,7 @@ Measured on the author's games (timings depend on hardware):
 ## Requirements
 
 - Lune 0.10.4
-- Python 3 with `Pillow` and `numpy` for rendering; `ffmpeg` for MP4
+- Python 3 with `Pillow` 10 or later and `numpy` for rendering; `ffmpeg` for MP4
 - `luau-lsp`, only for `gate --analyze`
 
 ## Quick start
@@ -48,7 +48,8 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 | [`src/core/`](src/core/) | Datatypes, deterministic scheduler, signals, Instance model, class defaults |
 | [`src/engine/`](src/engine/) | Rojo/model loader with sandboxed overlays, services, physics, tweens, GUI layout, replication, `SimWorld`, prototype templates, agent tools |
 | [`src/visual/`](src/visual/) | Frame snapshots and the HTTP server behind `serve` |
-| [`renderer/render.py`](renderer/render.py) | Pillow + NumPy software renderer (PNG, contact sheet, MP4, pixel diff) |
+| [`src/studio/`](src/studio/) | Read-only Studio Play Solo geometry visual overlay (`GeomOverlay.luau`) and `studioctl` fallback runner (`studio_geom_check.py`) |
+| [`renderer/render.py`](renderer/render.py) | Pillow + NumPy software renderer (PNG, contact sheet, `--viewport-sheet`, `--highlight-geom`, MP4, pixel diff, `--flicker-diff`) |
 | [`viewer/index.html`](viewer/index.html) | Zero-build browser inspector |
 | [`scenarios/`](scenarios/) | Example end-to-end scripts for specific games |
 | [`tests/`](tests/) | Spec suite and renderer z-buffer check |
@@ -71,26 +72,26 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 - **Deterministic time and physics:** virtual-clock scheduler (`os.time()` and `DateTime.now()` follow it), OBB and 3D DDA raycasts, SAT overlaps, collision groups, gravity, restitution, angular velocity, legacy and constraint movers, `Motor6D` chains. `--signal-behavior deferred` queues signal listeners like `SignalBehavior.Deferred`.
 - **Missing APIs are visible:** touching a real Roblox member the simulator lacks raises `[rbxsim-gap]` and is listed under `SIM GAPS` / `simGaps`; a typo raises the normal "not a valid member".
 - **Animation and VFX:** `AnimationTrack` plays `KeyframeSequence`/`Pose` clips with priority and weight blending, markers and looping. A deterministic particle engine covers `ParticleEmitter`, `Trail`, `Fire`, `Smoke`, `Sparkles` and `Explosion`.
-- **Scene audits:** `sim:auditAnimation(rig)` (`joint_snap`, `floor_clip`, `detached_limb`), `sim:auditMap()` (`floating_prop`, `z_fighting`, `blocked_spawn`, `loose_unanchored`), `sim:auditVfx()` (instance and particle budgets, `Highlight` warn above 31 per view, fail above 255).
+- **Scene audits:** `sim:auditAnimation(rig)` (`joint_snap`, `floor_clip`, `detached_limb`), `sim:auditMap()` (`floating_prop`, `z_fighting`, `blocked_spawn`, `loose_unanchored`), `sim:auditVfx()` (instance and particle budgets, `Highlight` warn above 31 per view, fail above 255), `sim:auditGeometry()` (exact SAT/polygon Z-fighting, clipping, duplicate, buried-dead, near-plane frustum, and 5-deg turntable checks across Server/Client Workspace and live `ViewportFrame`s in `PlayerGui` and `Workspace`, plus responsive `auditUI`/`auditDevice` viewport checks).
 - The GUI supports `UDim2`, `UIScale`, list and grid layouts, clipping, and hit-testing. `sim:setViewport(width, height)` and `sim:auditUI(clientIdx, { viewport = size })` update responsive layout listeners. `PlayerGui:GetGuiObjectsAtPosition(x, y)` returns objects top-most first; `SizeConstraint`, `TextBounds`/`TextFits`, `UIGradient` and `CanvasGroup.GroupTransparency` are honoured. Audits check safe areas, `small_touch_target`, `text_overflow`, `overlapping_text`, and `occluded_interactive`.
 - Input includes mouse and keyboard, touch, gamepad, and `client:setTextBox(path, value)` with focus events.
 - Consoles: `client:setControllerProfile("xbox"|"ps5"|"ps4"|"switch"|"generic")` drives `GetStringForKeyCode` (PlayStation reports `ButtonCross`, `ButtonCircle`, ...) and `GetImageForKeyCode`; `setConsole(bool)` sets `IsTenFootInterface`. Gamepad1..8 are separate: `connectGamepad(n)`, `disconnectGamepad(n)`, `pressGamepad(btn, hold, n)`, `setGamepadStick("L"|"R", x, y, n)`, `setGamepadTrigger("L2"|"R2", z, n)`. Only Gamepad1 drives engine GUI navigation, which follows `NextSelection*`, `SelectionGroup` + `SelectionBehavior*=Stop`, and sinks `ButtonA` on a selected button. `HapticService` (`sim:getHapticLog()`) and `GamepadService` are stubbed.
 - Mobile: touch gestures keep one `InputObject` per finger from Begin to End (`tapScreen`, `touchDrag`, `touchPinch`, `touchHold` advance simulated time). Touch mode adds a `PlayerGui.TouchGui` (thumbstick + jump) that follows `GuiService.TouchControlsEnabled`; `setTouchMoveVector(x, z)` feeds `PlayerModule:GetControls():GetMoveVector()` and walks the default avatar. `setSafeInsets(top, bottom, left, right)` and `setDevicePreset(desktop|phone_se|phone_notch|tablet|xbox_720|ps5_720|ps5_1080|switch_720)` apply `ScreenInsets` safe areas; `sim:auditDevice(1, preset)` adds the `notch_unsafe`, `thumbstick_overlap`, `tv_overscan` and `console_small_text` rules.
 - Headless rendering supports Z-buffered PNG, contact sheets, H.264 MP4, and pixel diff. `renderer/render.py` and `viewer/index.html` render `SurfaceGui` content in perspective on 3D part faces.
-- **Browser viewer:** Explorer, Properties, Network, UI Audit and live `Config` Tune tabs, free camera, viewport presets, Server/Client Luau console, `Snap` button.
+- **Browser viewer:** Explorer, Properties, Network, UI Audit and live `Config` Tune tabs, free camera, viewport presets, Server/Client Luau console, `Geom` (`Alt+G`) Z-fight/clip highlight mode (`?geom=1`), `Snap` button.
 
 ## CLI reference
 
 | Command | Purpose |
 |---|---|
 | `proto <dir> [--template basic\|arena\|tycoon] [--port N] [--force]` | Scaffold a playable Rojo project. Refuses to overwrite without `--force`. |
-| `gate <project> [--overlay DIR]... [--analyze] [--strict-analyze] [--luau-lsp PATH] [--mobile-touch] [--scenario FILE] [--act STR]... [--capture-dir DIR] [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--baseline none\|boot\|FILE] [--write-baseline FILE] [--fuzz-remotes] [--diff-overlay] [--probe-module PATH] [--isolate] [--chunk-warn-lines N] [--console] [--device-matrix] [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate\|deferred] [--max-frame-instances N] [--no-smoke] [--no-studio\|--prod] [--json]` | Analyzer, 2-player boot with profiler, responsive UI audits, captures, and the one-shot agent loop (baselines, remote fuzzing, overlay diff). |
+| `gate <project> [--overlay DIR]... [--analyze] [--strict-analyze] [--luau-lsp PATH] [--mobile-touch] [--scenario FILE] [--act STR]... [--capture-dir DIR] [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--baseline none\|boot\|FILE] [--write-baseline FILE] [--fuzz-remotes] [--diff-overlay] [--probe-module PATH] [--isolate] [--chunk-warn-lines N] [--console] [--device-matrix] [--audit-map] [--strict-map] [--audit-vfx] [--audit-geometry] [--strict-geometry] [--geom-budget N] [--all-viewports] [--highlight-geom] [--signal-behavior immediate\|deferred] [--max-frame-instances N] [--no-smoke] [--no-studio\|--prod] [--json]` | Analyzer, 2-player boot with profiler, responsive UI and geometry audits, captures, and the one-shot agent loop (baselines, remote fuzzing, overlay diff). |
 | `inspect <project> [--seconds S] [--act STR]... [--diff-act] [--filter TEXT] [--max-gui N] [--audit] [--latency MS] [--fail-datastore PAT]... [--json]` | Dump GUI rects, workspace models and bounds, players and leaderstats, remote traffic, and diagnostics. `--diff-act` reports what the `--act` script changed. |
 | `diff <project> --overlay DIR... \| --against-flag "<opt> [val]"... [--seconds S] [--act STR]... [--resolutions WxH,...] [--capture-dir DIR] [--json]` | Compare the project with and without a patch or a single flag. Writes `baseline.png`, `patched.png`, `diff.png`. |
 | `fuzz <project> [--seed N] [--steps N] [--exploit-remotes] [--no-churn] [--act STR]... [--allow-remote PAT]... [--deny-remote PAT]... [--remote-types all\|event\|function] [--latency MS] [--no-studio\|--prod] [--json]` | Seeded button clicks, player churn and hostile remote arguments. `--act` reaches controls behind navigation first. |
-| `test <project> <scenario.luau> [--allow-errors]` | Run a deterministic scenario script. |
+| `test <project> <scenario.luau>... [--allow-errors] [--jobs N]` | Run a deterministic scenario script, or several of them, N at a time (at most 4), with `--jobs N`. |
 | `boot <project> [--players N] [--seconds S] [--profile] [--audit-resolutions WxH,...]` | Boot, advance time, fail on runtime errors. |
-| `capture <project> [--png F] [--sheet F] [--mp4 F] [--view client:1] [--resolution WxH] [--overview] [--no-hud] [--act STR]... [--map-sheet F \| --anim-sheet F \| --vfx-sheet F] [--frames N] [--step S]` | Render what the game looks like. `--no-hud` hides screen GUI in client captures. `--map-sheet` defaults to `--view server` (pure 3D map views) with tiles labeled `Overview`, `Top-Down`, `North`, `East`, `South`, `West`. |
+| `capture <project> [--png F] [--sheet F] [--mp4 F] [--view client:1] [--resolution WxH] [--overview] [--no-hud] [--highlight-geom] [--all-viewports] [--act STR]... [--map-sheet F \| --anim-sheet F \| --vfx-sheet F \| --viewport-sheet F] [--frames N] [--step S]` | Render what the game looks like. `--no-hud` hides screen GUI in client captures. `--highlight-geom` overlays coplanar Z-fights (magenta checkerboard) and `component_clip`/`turntable_clip` outlines (red/cyan). `--viewport-sheet` renders 4 turntable angles (`0/90/180/270 deg`) per populated `ViewportFrame`. `--map-sheet` defaults to `--view server` with tiles labeled `Overview`, `Top-Down`, `North`, `East`, `South`, `West`. |
 | `serve <project> [--port N] [--players N] [--no-watch]` | Live inspector with hot reload. |
 | `eval <project> [--dm server\|client] (--code S \| --file F)` | Evaluate Luau in one VM. |
 | `selftest` | Run the spec suite. |
@@ -106,14 +107,14 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 
 ### Baseline-aware gate
 
-Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` fail only on new ones:
+Record the issues you already know about once, then let `--strict-ui` / `--strict-waits` / `--strict-geometry` fail only on new ones:
 
 ```sh
-rbxsim gate . --write-baseline .rbxsim/baseline.json   # records ui[] and waits[] (suppresses strict UI/wait failures only)
-rbxsim gate . --strict --overlay ../staged             # fails only on new UI issues / waits
+rbxsim gate . --audit-geometry --write-baseline .rbxsim/baseline.json   # records ui[], waits[], and optional geom[]
+rbxsim gate . --strict --strict-geometry --overlay ../staged            # fails only on new UI/wait/geometry errors (and budget truncation)
 ```
 
-`.rbxsim/baseline.json` is picked up automatically when no `--baseline` is given; `--baseline none` disables tracking and `--baseline boot` audits the unpatched project in the same run (requires `--overlay`, otherwise exit 2). Baselines are `version: 1` JSON; fingerprints carry resolution, kind and instance path but no pixels, so a 1px layout drift stays "known". A bad version fails cleanly with exit 1.
+`.rbxsim/baseline.json` is picked up automatically when no `--baseline` is given; `--baseline none` disables tracking and `--baseline boot` audits the unpatched project in the same run (requires `--overlay`, otherwise exit 2). Baselines are `version: 1` JSON; fingerprints carry resolution, kind and instance path (or target, kind, sorted pair and optional resolution for `geom`) with no pixels, so a 1px layout drift stays "known". Older baselines without `geom` stay compatible and treat geometry issues as new until re-written with `--audit-geometry`. A bad version fails cleanly with exit 1.
 
 ### One-shot agent gate
 
@@ -165,7 +166,7 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 | `addPlayer[:Name]`, `removePlayer:NameOrIndex` | Player churn |
 | `eval:luau`, `evalServer:luau` | Run code on the client or server |
 | `assert:expr`, `assertClient:expr` | Fail the run unless the server or client expression is truthy |
-| `auditMap`, `auditVfx`, `auditAnim:rigPath[:frames]` | Run a scene audit and return its issues |
+| `auditMap`, `auditVfx`, `auditGeometry[:viewports]`, `auditAnim:rigPath[:frames]` | Run a scene audit and return its issues |
 | `camera:px,py,pz:lx,ly,lz[:fov]`, `camera:overview`, `camera:clear` | Aim, frame the scene, or clear the camera override |
 | `audit`, `audit:WxH` | Return issue count and details at the current or requested viewport |
 | `fireRemote:nameOrPath[:jsonArgs]` | Fire a simulated remote event. A JSON array supplies positional arguments and any other JSON value is one argument |

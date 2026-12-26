@@ -1,6 +1,7 @@
 local D = require("./Datatypes")
 local r = require("@lune/roblox")
 local Types = require("./Types")
+local Fonts = require("./Fonts")
 local Signal = require("./Signal")
 local V, CF, E = D.Vector3, D.CFrame, D.Enum
 local Instance = {__type="Instance"}
@@ -55,16 +56,16 @@ local function fire(dict, key, ...)
 	if dict[key] then dict[key]:Fire(...) end
 end
 
-local function mutate(self, kind, ...)
+local function mutate(self, kind, key, value, old)
 	local callback = self.__ctx.onMutate
-	if callback then callback(kind, self, ...) end
+	if callback then callback(kind, self, key, value, old) end
 end
 
 -- Queues a server change for the clients. Called before the listeners of that change run, so what they
 -- change in turn arrives after it.
-local function replicate(self, ...)
+local function replicate(self, kind, key, value, old)
 	local callback = self.__ctx.onReplicate
-	if callback then callback(self, ...) end
+	if callback then callback(self, kind, key, value, old) end
 end
 
 function Instance.new(className, context)
@@ -91,13 +92,19 @@ function Instance.new(className, context)
 end
 
 function Instance:__tostring() return self.__props.Name end
-function Methods:IsA(class) return Types.isA(self.__className, class) end
+local ancestry = Types.ancestry
+function Methods:IsA(class)
+	local known = ancestry[self.__className]
+	local answer = known and known[class]
+	if answer == nil then return Types.isA(self.__className, class) end
+	return answer
+end
 function Methods:GetChildren() return table.clone(self.__children) end
 
 local function collect(self, out)
 	for _, child in self.__children do
 		table.insert(out, child)
-		collect(child, out)
+		if #child.__children > 0 then collect(child, out) end
 	end
 	return out
 end
@@ -127,7 +134,7 @@ local function ancestor(self, key, test)
 	local node = self.Parent
 	while node do
 		if test(node, key) then return node end
-		node = node.Parent
+		node = rawget(node, "__parent")
 	end
 	return nil
 end
@@ -139,7 +146,7 @@ local function nameArg(name)
 	if type(name) == "number" then return tostring(name) end
 	error(if name == nil then "Argument 1 missing or nil" else "invalid argument #1 (string expected, got " .. D.scriptTypeof(name) .. ")", 3)
 end
-local function exact(node, key) return node.ClassName == key end
+local function exact(node, key) return node.__className == key end
 function Methods:FindFirstChild(name, recursive) return find(self, nameArg(name), recursive, named) end
 function Methods:FindFirstChildOfClass(class) return find(self, class, false, exact) end
 function Methods:FindFirstChildWhichIsA(class, recursive) return find(self, class, recursive, Methods.IsA) end
@@ -151,16 +158,22 @@ function Methods:IsDescendantOf(other)
 	local node = self.Parent
 	while node do
 		if node == other then return true end
-		node = node.Parent
+		node = rawget(node, "__parent")
 	end
 	return false
 end
 function Methods:IsAncestorOf(other) return other:IsDescendantOf(self) end
 function Methods:GetFullName()
-	local names, node = {self.Name}, self.Parent
-	while node and node.ClassName ~= "DataModel" do
-		table.insert(names, 1, node.Name)
-		node = node.Parent
+	local name, depth, node = self.Name, 1, self.Parent
+	while node and node.__className ~= "DataModel" do
+		depth += 1
+		node = rawget(node, "__parent")
+	end
+	local names = table.create(depth)
+	names[depth], node = name, self.Parent
+	for i = depth - 1, 1, -1 do
+		names[i] = node.__props.Name
+		node = rawget(node, "__parent")
 	end
 	return table.concat(names, ".")
 end
@@ -263,14 +276,16 @@ local function die(humanoid)
 end
 
 local function changed(self, key, value, old)
-	if self:IsA("ValueBase") then
-		if key == "Value" then fire(self.__signals, "Changed", value) end
-	else
-		fire(self.__signals, "Changed", key)
+	if self.__signals.Changed then
+		if not Types.isA(self.__className, "ValueBase") then
+			fire(self.__signals, "Changed", key)
+		elseif key == "Value" then
+			fire(self.__signals, "Changed", value)
+		end
 	end
-	fire(self.__propSignals, key)
+	if self.__propSignals[key] then fire(self.__propSignals, key) end
 	if key == "Name" and self.Parent then fire(self.Parent.__signals, "__ChildRenamed", self) end
-	if key == "Health" and self:IsA("Humanoid") then
+	if key == "Health" and Types.isA(self.__className, "Humanoid") then
 		fire(self.__signals, "HealthChanged", value)
 		if old > 0 and value <= 0 then
 			local dying = self.__ctx.dying
@@ -280,10 +295,13 @@ local function changed(self, key, value, old)
 end
 
 local function listening(node, event)
-	local out = {}
+	local out = nil
 	while node do
 		local sig = node.__signals[event]
-		if sig and #sig.connections > 0 then table.insert(out, sig) end
+		if sig and #sig.connections > 0 then
+			out = out or {}
+			table.insert(out, sig)
+		end
 		node = rawget(node, "__parent")
 	end
 	return out
@@ -394,7 +412,7 @@ local function announceAncestry(node, moved, parent)
 			if rawget(child, "__parent") == node then announceAncestry(child, moved, parent) end
 		end
 	end
-	fire(node.__signals, "AncestryChanged", moved, parent)
+	if node.__signals.AncestryChanged then fire(node.__signals, "AncestryChanged", moved, parent) end
 	if node.__className == "Tool" then updateTool(node, true) end
 end
 
@@ -417,20 +435,20 @@ function Instance.markSpatial(index, nodes)
 end
 
 local function setParent(self, parent, silent, destroying)
-	local old = self.Parent
+	local old = rawget(self, "__parent")
 	if old == parent then return end
 	assert(not parent or (type(parent) == "table" and rawget(parent,"__rbxType") == "Instance"), "invalid Parent")
 	if parent and self.__destroyed or rawget(self, "__destroying") and not self.__destroyed then
 		error(string.format("The Parent property of %s is locked, current parent: %s, new parent %s", self.Name,
 			if old then old.Name else "NULL", if parent then parent.Name else "NULL"), 3)
 	end
-	assert(not parent or (self ~= parent and not parent:IsDescendantOf(self)), "cyclic Parent")
+	assert(not isLive(parent, self), "cyclic Parent")
 	local holder = if destroying then nil else old
 	while holder do
 		if rawget(holder, "__destroying") then error("trying to set locked parent!", 3) end
 		holder = rawget(holder, "__parent")
 	end
-	if refused(self, parent) then return end
+	if rawget(self, "__parentChanging") and refused(self, parent) then return end
 	rawset(self, "__parentChanging", true)
 	local ctx = self.__ctx
 	ctx.moving = (ctx.moving or 0) + 1
@@ -442,7 +460,7 @@ local function setParent(self, parent, silent, destroying)
 	if old then
 		if not silent then
 			local signals = listening(old, "DescendantRemoving")
-			if #signals > 0 or left then announce(self, signals, left, false) end
+			if signals or left then announce(self, signals or {}, left, false) end
 			if parent and parent:IsDescendantOf(self) then
 				rawset(self, "__parentChanging", nil)
 				ctx.moving -= 1
@@ -491,7 +509,7 @@ local function setParent(self, parent, silent, destroying)
 	if old then fire(old.__signals, "ChildRemoved", self) end
 	if parent then
 		local signals = listening(parent, "DescendantAdded")
-		if #signals > 0 or entered then announce(self, signals, entered, true) end
+		if signals or entered then announce(self, signals or {}, entered, true) end
 		fire(parent.__signals, "ChildAdded", self)
 	end
 	if self.__className == "Tool" then updateTool(self) end
@@ -582,7 +600,7 @@ function Methods:ClearAllChildren()
 end
 
 local function destroy(self, doomed)
-	if self.__destroyed or self.__destroying then return end
+	if self.__destroyed or rawget(self, "__destroying") then return end
 	rawset(self, "__destroying", true)
 	fire(self.__signals, "Destroying")
 	local stays = refused(self, nil)
@@ -591,10 +609,12 @@ local function destroy(self, doomed)
 		setParent(self, nil, false, true)
 	end
 	rawset(self, "__destroying", nil)
-	for _, child in self:GetChildren() do
-		if not doomed or doomed[child] then destroy(child, doomed) end
+	if #self.__children > 0 then
+		for _, child in self:GetChildren() do
+			if not doomed or doomed[child] then destroy(child, doomed) end
+		end
 	end
-	if not stays then
+	if not stays and next(self.__tags) ~= nil then
 		for _, tag in self:GetTags() do self:RemoveTag(tag) end
 	end
 	for _, dict in {self.__signals, self.__attrSignals, self.__propSignals} do
@@ -724,11 +744,20 @@ end
 
 Instance.recordGap = recordGap
 
+local direct = {}
+local derived = {ContentText=true, WorldPivot=true, Mass=true, CenterOfMass=true, AssemblyMass=true, AssemblyRootPart=true,
+	AssemblyCenterOfMass=true, WorldCFrame=true, WorldPosition=true}
 function Instance:__index(key)
-	if type(key) == "string" and key:sub(1,2) == "__" then return nil end
+	if key == "Parent" then return rawget(self, "__parent") end
+	local known = direct[key]
+	if known == true then
+		local value = self.__props[key]
+		if value ~= nil then return value end
+	elseif known then return known
+	elseif key == "ClassName" then return self.__className end
+	if type(key) == "string" and string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then return nil end
 	local method = methodFor(self.__className, key)
 	if method then return method end
-	if key == "Parent" or key == "ClassName" then return Methods._rawGet(self, key) end
 	local getter = layoutGetters[key]
 	local layout = self.__ctx.layoutProvider
 	if getter and layout and layout[getter] then
@@ -763,7 +792,10 @@ function Instance:__index(key)
 		return if key == "WorldCFrame" then cf else cf.Position
 	end
 	local value = readProp(props, key)
-	if value ~= nil then return value end
+	if value ~= nil then
+		if type(key) == "string" and Methods[key] == nil and not getter and not derived[key] then direct[key] = true end
+		return value
+	end
 	if self.__signals[key] or hasEvent(self.ClassName, key) then return signal(self, self.__signals, key) end
 	if Types.hasProperty(self.ClassName, key) then
 		if Types.isNewerProperty(self.__className, key) then
@@ -797,31 +829,47 @@ function Instance:__index(key)
 	error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.ClassName, self:GetFullName()), 2)
 end
 
-local palette = {}
+local palette, reds, greens, blues = {}, {}, {}, {}
 local brickCache = {}
 local function nearestBrick(color)
 	local key = math.floor(color.R * 255 + 0.5) * 65536 + math.floor(color.G * 255 + 0.5) * 256 + math.floor(color.B * 255 + 0.5)
 	if brickCache[key] then return brickCache[key] end
 	if #palette == 0 then
-		for i = 1, 128 do table.insert(palette, r.BrickColor.palette(i)) end
+		for i = 1, 128 do
+			local brick = r.BrickColor.palette(i)
+			local c = brick.Color
+			palette[i], reds[i], greens[i], blues[i] = brick, c.R, c.G, c.B
+		end
 	end
+	local red, green, blue = color.R, color.G, color.B
 	local best, distance = nil, math.huge
-	for _, brick in palette do
-		local c = brick.Color
-		local d = (color.R-c.R)^2 + (color.G-c.G)^2 + (color.B-c.B)^2
+	for i, brick in palette do
+		local d = (red-reds[i])^2 + (green-greens[i])^2 + (blue-blues[i])^2
 		if d < distance then best, distance = brick, d end
 	end
 	brickCache[key] = best
 	return best
 end
 
+local function writes(names)
+	local kind = {}
+	for name in ("WorldPivot Health CameraMinZoomDistance CameraMaxZoomDistance CameraType CameraSubject Character CFrame Grip " .. names):gmatch("%S+") do
+		kind[name] = true
+	end
+	return kind
+end
+local spatialKind = writes("Position Orientation Rotation Size Color BrickColor Velocity RotVelocity AssemblyLinearVelocity AssemblyAngularVelocity")
+local soundKind, scriptKind, guiKind, plainKind = writes("Playing IsPlaying"), writes("Enabled Disabled RunContext"), writes(""), writes("")
+local textKind = writes("Font FontFace")
 local setKinds = {}
 local function setKind(className)
 	local kind = setKinds[className]
 	if kind == nil then
-		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then "Spatial"
-			elseif Types.isA(className, "Sound") then "Sound"
-			elseif Types.isA(className, "BaseScript") then "Script" else ""
+		kind = if Types.isA(className, "BasePart") or Types.isA(className, "Attachment") then spatialKind
+			elseif Types.isA(className, "Sound") then soundKind
+			elseif Types.isA(className, "BaseScript") then scriptKind
+			elseif className == "TextLabel" or className == "TextButton" or className == "TextBox" then textKind
+			elseif isGui(className) then guiKind else plainKind
 		setKinds[className] = kind
 	end
 	return kind
@@ -841,14 +889,60 @@ function Instance.setCharacter(player, character, respawned)
 	mutate(player, "prop", "Character", character, old)
 end
 
+local items = {}
+local function convert(value)
+	local result = D.fromRoblox(value)
+	if rawequal(result, value) and typeof(value) == "EnumItem" then items[value] = true end
+	return result
+end
+
 local partMoved = {"AssemblyCenterOfMass", "Orientation", "Rotation"}
 local attachmentMoved = {"Orientation", "Rotation"}
+local function announceMove(self)
+	if not self.__signals.Changed and next(self.__propSignals) == nil then return end
+	changed(self, "CFrame")
+	changed(self, "Position")
+	for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
+		if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
+	end
+end
+local function place(props, cf)
+	if props.CFrame == cf then return false end
+	local position = cf.Position
+	if not rawequal(props.Position, position) then props.Position = position end
+	props.CFrame = cf
+	return true
+end
 function Methods:_rawSet(key, value, silent)
-	value = D.fromRoblox(value)
+	local item = nil
+	if type(value) == "userdata" then
+		item = items[value]
+		if not item then value = D.fromRoblox(value) end
+	end
 	if key == "Parent" then return setParent(self, value, silent) end
 	local props = self.__props
 	local kind = setKind(self.__className)
-	local old = if kind == "Spatial" then readProp(props, key) else props[key]
+	if not kind[key] then
+		local old = props[key]
+		if item and rawequal(old, value) or old == value then return end
+		props[key] = value
+		if kind == guiKind or kind == textKind then invalidate(self, key) end
+		if silent then return end
+		replicate(self, "prop", key, value, old)
+		changed(self, key, value, old)
+		mutate(self, "prop", key, value, old)
+		return
+	end
+	if key == "CFrame" and value and kind == spatialKind then
+		local old = props.CFrame
+		if not place(props, value) or silent then return end
+		replicate(self, "prop", key, value, old)
+		announceMove(self)
+		mutate(self, "prop", key, value, old)
+		return
+	end
+	if key == "Font" and kind == textKind and value ~= nil and value.Name == "Unknown" then return end
+	local old = if kind == spatialKind then readProp(props, key) else props[key]
 	if key == "WorldPivot" then self.__pivotSet = true end
 	local ctx = self.__ctx
 	local limited = not (ctx.receiving == self and ctx.receivingKey == key and ctx.receivingValue == value)
@@ -863,71 +957,65 @@ function Methods:_rawSet(key, value, silent)
 	end
 	if old == value then return end
 	if key == "Character" and self.__className == "Player" and not silent then return Instance.setCharacter(self, value) end
-	local updates, moved = {}, false
-	local function sync(k, v)
-		if k ~= key and props[k] ~= v then
-			table.insert(updates, {k, v, props[k]})
-			props[k] = v
-		end
-	end
-	if kind == "Spatial" then
+	local moved, twin, twinValue, twinOld = false, nil, nil, nil
+	if kind == spatialKind then
 		local cf
-		if key == "CFrame" then cf = value
-		elseif key == "Position" then cf = props.CFrame.Rotation + value
+		if key == "Position" then cf = props.CFrame.Rotation + value
 		elseif key == "Orientation" or key == "Rotation" then
 			local angles = if key == "Orientation" then CF.fromOrientation else CF.Angles
 			cf = angles(math.rad(value.X), math.rad(value.Y), math.rad(value.Z)) + props.Position
-		elseif key == "Color" and not silent then sync("BrickColor", nearestBrick(value))
-		elseif key == "BrickColor" then sync("Color", value.Color)
-		elseif key == "Velocity" then sync("AssemblyLinearVelocity", value)
-		elseif key == "AssemblyLinearVelocity" then sync("Velocity", value)
-		elseif key == "RotVelocity" then sync("AssemblyAngularVelocity", value)
-		elseif key == "AssemblyAngularVelocity" then sync("RotVelocity", value)
+		elseif key == "Color" and not silent then twin, twinValue = "BrickColor", nearestBrick(value)
+		elseif key == "BrickColor" then twin, twinValue = "Color", value.Color
+		elseif key == "Velocity" then twin, twinValue = "AssemblyLinearVelocity", value
+		elseif key == "AssemblyLinearVelocity" then twin, twinValue = "Velocity", value
+		elseif key == "RotVelocity" then twin, twinValue = "AssemblyAngularVelocity", value
+		elseif key == "AssemblyAngularVelocity" then twin, twinValue = "RotVelocity", value
 		end
 		if cf then
-			sync("CFrame", cf)
-			sync("Position", cf.Position)
+			place(props, cf)
 			moved = true
 		end
-	elseif kind == "Sound" and (key == "Playing" or key == "IsPlaying") then
-		sync("Playing", value)
-		sync("IsPlaying", value)
-	elseif kind == "Script" and (key == "Enabled" or key == "Disabled") then
-		sync(if key == "Enabled" then "Disabled" else "Enabled", not value)
+	elseif kind == soundKind and (key == "Playing" or key == "IsPlaying") then
+		twin, twinValue = if key == "Playing" then "IsPlaying" else "Playing", value
+	elseif kind == scriptKind and (key == "Enabled" or key == "Disabled") then
+		twin, twinValue = if key == "Enabled" then "Disabled" else "Enabled", not value
+	elseif kind == textKind and value ~= nil and (key == "Font" or key == "FontFace") then
+		twin, twinValue = if key == "Font" then "FontFace" else "Font", if key == "Font" then Fonts.fromEnum(value) else Fonts.toEnum(value)
 	elseif not silent and self.__className == "Camera" and key == "CFrame" then
 		rawset(self, "__userCFrame", true)
 	end
-	if not (kind == "Spatial" and angleKeys[key]) then props[key] = value end
-	if isGui(self.__className) then invalidate(self, key) end
+	if twin then
+		twinOld = props[twin]
+		if twinOld == twinValue then twin = nil else props[twin] = twinValue end
+	end
+	if not (kind == spatialKind and angleKeys[key]) then props[key] = value end
+	if kind == guiKind or kind == textKind then invalidate(self, key) end
 	if not silent then
 		replicate(self, "prop", key, value, old)
 		if moved then
-			changed(self, "CFrame")
-			changed(self, "Position")
-			for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
-				if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
-			end
+			announceMove(self)
 		else
 			changed(self, key, value, old)
-			for _, update in updates do changed(self, table.unpack(update)) end
+			if twin then changed(self, twin, twinValue, twinOld) end
 			if key == "Grip" and rawget(self, "__grip") then rawget(self, "__grip").C1 = value end
-			if key == "Size" and kind == "Spatial" then
+			if key == "Size" and kind == spatialKind then
 				changed(self, "AssemblyMass")
 				changed(self, "Mass")
 			end
 		end
 		mutate(self, "prop", key, value, old)
 	end
-	if kind == "Script" and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
+	if kind == scriptKind and (key == "Enabled" or key == "Disabled" or key == "RunContext") and self.__ctx.onScriptToggled then
 		self.__ctx.onScriptToggled(self)
 	end
 end
 
 function Instance:__newindex(key, value)
-	if key:sub(1,2) == "__" then rawset(self,key,value) return end
+	if type(key) ~= "string" then key:sub(1, 2) end
+	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
 	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
 	if key ~= "Parent" then
-		value = D.fromRoblox(value)
+		if type(value) == "userdata" and not items[value] then value = convert(value) end
 		local ok, result = Types.coerce(self.__className, key, value)
 		if ok then
 			value = result
@@ -1662,6 +1750,9 @@ function Methods:BulkMoveTo(partList, cframeList, eventMode)
 		p.bulkMoveCalls = (p.bulkMoveCalls or 0) + 1
 		p.bulkMoveParts = (p.bulkMoveParts or 0) + count
 	end
+end
+for name, method in Methods do
+	if not methodClasses[name] then direct[name] = method end
 end
 
 return Instance

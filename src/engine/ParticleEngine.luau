@@ -4,11 +4,18 @@
 local D = require("../core/Datatypes")
 local V, CF = D.Vector3, D.CFrame
 local Color = require("@lune/roblox").Color3
+local nativeVector = vector.create
 
 local ParticleEngine = {}
 ParticleEngine.__index = ParticleEngine
 local rates = {ParticleEmitter=20, Smoke=8, Fire=32, Sparkles=14}
 local normals = {Left=-V.xAxis, Right=V.xAxis, Top=V.yAxis, Bottom=-V.yAxis, Front=-V.zAxis, Back=V.zAxis}
+
+local Particle = {}
+function Particle.__index(p, key)
+	local value = if key == "pos" then p.at elseif key == "v" then p.velocity else nil
+	return value and V.new(value.x, value.y, value.z)
+end
 
 local function xyz(v) return {v.X, v.Y, v.Z} end
 local function rgb(c) return {c.R, c.G, c.B} end
@@ -57,15 +64,18 @@ local function slot(self, offset)
 	return (self.head + offset - 1) % self.cap + 1
 end
 local function retain(self, keep)
-	local write = 0
-	for i = 0, self.count - 1 do
-		local point = self.buffer[slot(self,i)]
+	local buffer, cap, write = self.buffer, self.cap, 0
+	local from, to = self.head, self.head
+	for _ = 1, self.count do
+		local point = buffer[from]
 		if keep(point) then
-			self.buffer[slot(self,write)] = point
+			if from ~= to then buffer[to] = point end
+			to = to % cap + 1
 			write += 1
 		end
+		from = from % cap + 1
 	end
-	for i = write, self.count - 1 do self.buffer[slot(self,i)] = nil end
+	for i = write, self.count - 1 do buffer[slot(self,i)] = nil end
 	self.count = write
 end
 local function push(self, particle)
@@ -134,12 +144,13 @@ function ParticleEngine:emit(emitter, count)
 	self.spawned += count
 	-- An oversized burst can only leave its last cap particles visible.
 	for _ = 1, math.min(self.cap, count) do
-		local p = {emitter=emitter, path=path, class=class, age=0, rot=0, spin=0, drag=0,
-			accel=V.zero, shape="circle", variation=signed(self), opacity=1, color=props.Color}
+		local p = setmetatable({emitter=emitter, path=path, class=class, age=0, rot=0, spin=0, drag=0,
+			accel=V.zero, shape="circle", variation=signed(self), opacity=1, color=props.Color, frame=false}, Particle)
+		local pos, v
 		if class == "ParticleEmitter" then
 			local offset, dir = distribution(self, props, extent)
-			p.pos = cf:PointToWorldSpace(offset)
-			p.v = cf:VectorToWorldSpace(dir) * sample(self, props.Speed)
+			pos = cf:PointToWorldSpace(offset)
+			v = cf:VectorToWorldSpace(dir) * sample(self, props.Speed)
 				+ part.AssemblyLinearVelocity * (props.VelocityInheritance or 0)
 			p.life, p.drag, p.accel = sample(self,props.Lifetime), props.Drag, props.Acceleration
 			p.rot, p.spin = sample(self,props.Rotation), sample(self,props.RotSpeed)
@@ -147,17 +158,18 @@ function ParticleEngine:emit(emitter, count)
 			if props.LockedToPart then p.frame = cf end
 		elseif class == "Fire" then
 			p.life, p.size, p.secondary = 0.35 + random(self)*0.45, props.Size*0.25, props.SecondaryColor
-			p.pos = cf.Position + V.new(signed(self),0,signed(self))*props.Size*0.25
-			p.v = V.new(signed(self),props.Heat*(0.5+random(self)*0.5),signed(self))
+			pos = cf.Position + V.new(signed(self),0,signed(self))*props.Size*0.25
+			v = V.new(signed(self),props.Heat*(0.5+random(self)*0.5),signed(self))
 			p.shape = "spark"
 		elseif class == "Smoke" then
 			p.life, p.size, p.opacity = 2+random(self), props.Size, props.Opacity
-			p.pos, p.v = cf.Position, V.new(signed(self)*0.3,props.RiseVelocity,signed(self)*0.3)
+			pos, v = cf.Position, V.new(signed(self)*0.3,props.RiseVelocity,signed(self)*0.3)
 		else
 			p.life, p.size, p.color = 0.5+random(self), 0.25, props.SparkleColor
-			p.pos = cf:PointToWorldSpace(V.new(signed(self),signed(self),signed(self))*(extent+V.one*0.5))
-			p.v, p.spin, p.shape = V.yAxis*0.3, 120, "spark"
+			pos = cf:PointToWorldSpace(V.new(signed(self),signed(self),signed(self))*(extent+V.one*0.5))
+			v, p.spin, p.shape = V.yAxis*0.3, 120, "spark"
 		end
+		p.at, p.velocity = nativeVector(pos.X,pos.Y,pos.Z), nativeVector(v.X,v.Y,v.Z)
 		if p.life > 0 then push(self, p) end
 	end
 end
@@ -173,25 +185,44 @@ function ParticleEngine:clear(emitter)
 end
 
 local function advance(self, dt)
-	local frames = {}
+	local steps, frames = {}, {}
+	local before, after, turned
+	local x, y, z, xx, xy, xz, yx, yy, yz, zx, zy, zz
 	retain(self, function(p)
 		local e = p.emitter
-		if e.__destroyed or not e.Parent then return false end
-		local step = dt * math.max(0, e.TimeScale or 1)
+		local step = steps[e]
+		if step == nil then
+			step = not e.__destroyed and e.Parent ~= nil and dt * math.max(0, e.TimeScale or 1)
+			steps[e] = step
+		end
+		if not step then return false end
 		p.age += step
 		if p.age >= p.life then return false end
+		local v = p.velocity
 		if p.frame then
-			local frame = frames[e] or source(e)
+			local frame = frames[e]
+			if frame == nil then
+				frame = source(e) or false
+				frames[e] = frame
+			end
 			if not frame then return false end
-			frames[e] = frame
-			if p.frame ~= frame then
-				local delta = frame * p.frame:Inverse()
-				p.pos, p.v = delta:PointToWorldSpace(p.pos), delta:VectorToWorldSpace(p.v)
+			if not rawequal(before, p.frame) or not rawequal(after, frame) then
+				before, after, turned = p.frame, frame, p.frame ~= frame
+				if turned then x, y, z, xx, xy, xz, yx, yy, yz, zx, zy, zz = (frame * before:Inverse()):GetComponents() end
+			end
+			if turned then
+				local a, b, c = p.at.x, p.at.y, p.at.z
+				p.at = nativeVector(x+xx*a+xy*b+xz*c, y+yx*a+yy*b+yz*c, z+zx*a+zy*b+zz*c)
+				a, b, c = v.x, v.y, v.z
+				v = nativeVector(xx*a+xy*b+xz*c, yx*a+yy*b+yz*c, zx*a+zy*b+zz*c)
 				p.frame = frame
 			end
 		end
-		p.v = (p.v + p.accel * step) * 0.5 ^ (p.drag * step)
-		p.pos += p.v * step
+		local accel, slowed = p.accel, 0.5 ^ (p.drag * step)
+		v += nativeVector(accel.X*step, accel.Y*step, accel.Z*step)
+		v = nativeVector(v.x*slowed, v.y*slowed, v.z*slowed)
+		p.velocity = v
+		p.at += nativeVector(v.x*step, v.y*step, v.z*step)
 		p.rot += p.spin * step
 		return true
 	end)
@@ -282,26 +313,29 @@ function ParticleEngine:step(workspace, dt, simTime)
 	if registry then
 		effects = {}
 		for e in registry do
-			if e.__destroyed then registry[e] = nil elseif e:IsDescendantOf(workspace) then table.insert(effects, e) end
+			if e.__destroyed then registry[e] = nil continue end
+			local node = rawget(e, "__parent")
+			while node and node ~= workspace do node = rawget(node, "__parent") end
+			if node then table.insert(effects, e) end
 		end
 		table.sort(effects, function(a, b) return a.__simId < b.__simId end)
 	else
 		effects = workspace:_rawDescendants()
 	end
 	for _, e in effects do
-		local class = e.__className
-		if rates[class] and e.Enabled then
+		local class, props = e.__className, e.__props
+		if rates[class] and props.Enabled then
 			self.active += 1
-			local rate = if class == "ParticleEmitter" then e.Rate else rates[class]
+			local rate = if class == "ParticleEmitter" then props.Rate else rates[class]
 			if not (rate > 0 and rate < math.huge) then continue end
 			-- Keep even an overflowing finite rate in the exact integer range.
-			local earned = rate * dt * math.max(0,e.TimeScale)
+			local earned = rate * dt * math.max(0,props.TimeScale)
 			if not (earned > 0) then continue end
 			local credit = (self.remainder[e] or 0) + math.min(earned, 2^53 - 1)
 			local count = math.floor(credit + 1e-9)
 			self.remainder[e] = credit - count
 			if count > 0 then self:emit(e, count) end
-		elseif class == "Trail" and e.Enabled then
+		elseif class == "Trail" and props.Enabled then
 			trailSample(self,e,self.time)
 		elseif class == "Explosion" and not self.seen[e] then
 			explode(self,e,workspace:_rawDescendants())
@@ -324,7 +358,7 @@ function ParticleEngine:getSnapshotData()
 		elseif p.class == "Sparkles" then
 			alpha = 0.5 + 0.5*math.cos(4*math.pi*t)
 		end
-		table.insert(data.particles, {pos=xyz(p.pos),size=math.max(0,size),color=rgb(color),
+		table.insert(data.particles, {pos={p.at.x+0,p.at.y+0,p.at.z+0},size=math.max(0,size),color=rgb(color),
 			alpha=math.clamp(alpha,0,1),rot=p.rot,shape=p.shape,emitter=p.path})
 	end
 	for _, line in self.trails do

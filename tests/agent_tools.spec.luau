@@ -524,6 +524,7 @@ local gui = Instance.new("ScreenGui")
 gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
 local button = Instance.new("TextButton")
 button.Name = "TouchOnly"
+button.Text = ""
 button.Size = UDim2.fromOffset(24, 24)
 button.Visible = input.TouchEnabled
 button.Parent = gui
@@ -603,6 +604,37 @@ end)
 			end
 			local invalid = run({ "gate", ".", "--analyze", "--luau-lsp", "missing.exe" }, 1, root)
 			t.contains(invalid.stdout .. invalid.stderr, "luau-lsp binary not found")
+		end)
+	end)
+
+	t.slow("gate --analyze reports the same beside a busy simulation, and a failed gate leaves nothing behind", function()
+		local warnings = table.create(3000, "do local TypeError = 1 end")
+		withProject({ ["src/shared/Warning.luau"] = table.concat(warnings, "\n") .. "\nreturn true" }, function(root)
+			writeFiles(root .. "/staged", { ["src/shared/Extra.luau"] = "return 1" })
+			writeFiles(root, { ["busy.luau"] = "local t = os.clock() while os.clock() - t < 6 do end" })
+			local args = { "gate", ".", "--analyze", "--analyze-max", "5000", "--scenario", "busy.luau", "--seconds", "0.1", "--json" }
+			local beside = runJson(args, 0, root).analyze
+			table.insert(args, "--max-avg-step-ms")
+			table.insert(args, "100000")
+			t.eq(beside.warningCount, 3000)
+			t.ok(serde.encode("json", beside) == serde.encode("json", runJson(args, 0, root).analyze), "same report as a serial run")
+			writeFiles(root, { ["crash.luau"] = "require('@lune/process').exit(3)", ["temp/keep.txt"] = "" })
+			local kept = { "other", "still running" }
+			local function endsEarly(text, args)
+				local full = { "run", ROOT .. "/src/cli.luau", "--", "gate", ".", "--analyze", "--overlay", "staged", "--analyze-scope", "all", "--seconds", "0.1" }
+				table.move(args, 1, #args, #full + 1, full)
+				local res = process.exec(luneExecutable(), full,
+					{ cwd = root, env = { RBXSIM_ROOT = ROOT, TEMP = root .. "/temp", TMP = root .. "/temp" } })
+				t.eq(res.code, 1, res.stdout .. res.stderr)
+				t.contains(res.stdout .. res.stderr, text)
+				t.ok(not string.find(res.stdout, "GATE:", 1, true), "the gate stopped before its verdict")
+				t.eq({ #fs.readDir(root .. "/temp"), #fs.readDir(root .. "/temp/rbxsim-runs") }, { 2, #kept }, "left behind when the command returns")
+			end
+			writeFiles(root, { ["temp/rbxsim-runs/rbxsim-run-1000000000-1-1/stage/a.txt"] = "days old", ["temp/rbxsim-runs/other/a.txt"] = "not ours",
+				["temp/rbxsim-runs/rbxsim-run-" .. os.time() .. "-1-1/a.txt"] = "still running" })
+			endsEarly("rbxsim:", { "--write-baseline", "src" })
+			endsEarly("run crashed (exit 3)", { "--scenario", "crash.luau" })
+			endsEarly("CRASH during isolated run", { "--scenario", "crash.luau", "--isolate" })
 		end)
 	end)
 
@@ -1321,6 +1353,8 @@ end
 		t.ok(version.stdout:match("%d+%.%d+%.%d+") ~= nil, "version triple printed")
 		local gateHelp = run({ "gate", "--help" }, 0)
 		t.contains(gateHelp.stdout, "rbxsim gate -")
+		t.contains(gateHelp.stdout, "--audit-geometry")
+		t.contains(gateHelp.stdout, "--strict-geometry")
 		for _, flag in { "--baseline", "--strict-waits", "--strict-perf", "--fuzz-remotes", "--diff-overlay", "--probe-module", "--isolate" } do
 			t.contains(gateHelp.stdout, flag)
 		end
@@ -1694,6 +1728,138 @@ end)
 		end)
 	end)
 
+	t.slow("a scenario that ends the process itself, or a capture script that returns false, is not a pass", function()
+		withProject({
+			["exit64.luau"] = "require('@lune/process').exit(64)",
+			["exit65.luau"] = "require('@lune/process').exit(65)",
+			["exit0.luau"] = "require('@lune/process').exit(0)",
+			["no.luau"] = "return false",
+			["yes.luau"] = "return true",
+		}, function(root)
+			t.contains(run({ "test", ".", "exit64.luau" }, 1, root).stdout, "process.exit(64)")
+			t.contains(runJson({ "gate", ".", "--scenario", "exit65.luau", "--json" }, 1, root).error, "process.exit(65)")
+			local jobs = runJson({ "test", ".", "exit64.luau", "exit0.luau", "yes.luau", "--jobs", "2", "--json" }, 1, root)
+			t.eq({ jobs.scenarios[1].ok, jobs.scenarios[2].ok, jobs.scenarios[3].ok }, { false, false, true })
+			local capture = { "capture", ".", "--script", "no.luau", "--seconds", "0.1", "--png", "shot.png" }
+			t.contains(run(capture, 1, root).stdout, "returned false")
+			capture[4] = "yes.luau"
+			run(capture, 0, root)
+			writeFiles(root, { ["temp.luau"] = "local process = require('@lune/process')\nprocess.env.TEMP = 'Z:/elsewhere'\nreturn true" })
+			run({ "test", ".", "temp.luau" }, 0, root)
+			local noTemp = { RBXSIM_ROOT = ROOT, TEMP = root .. "/yes.luau/no", TMP = root .. "/yes.luau/no" }
+			for file, code in { ["yes.luau"] = 0, ["no.luau"] = 1 } do
+				t.eq(process.exec(luneExecutable(), { "run", ROOT .. "/src/cli.luau", "--", "test", ".", file }, { cwd = root, env = noTemp }).code, code, "TEMP that cannot be written: " .. file)
+			end
+		end)
+	end)
+
+	t.slow("test --jobs runs each scenario as a run of its own and fails when one fails, hangs or never resumes", function()
+		withProject({
+			["src/server/Main.server.luau"] = "workspace:SetAttribute('Runs', (workspace:GetAttribute('Runs') or 0) + 1)",
+			["a.luau"] = "local ctx = ... print('a sees', ctx.sim:evalServer(\"local n = workspace:GetAttribute('Runs') workspace:SetAttribute('Runs', 9) return n\"))",
+			["b.luau"] = "local ctx = ... print('b sees', ctx.sim:evalServer(\"return workspace:GetAttribute('Runs')\"))",
+			["bad.luau"] = "error('scenario boom')",
+			["stuck.luau"] = "coroutine.yield()",
+			["loop.luau"] = "while true do end",
+		}, function(root)
+			local good = run({ "test", ".", "a.luau", "b.luau", "a.luau", "--jobs", "2", "--players", "1" }, 0, root).stdout
+			t.contains(good, "b sees 1")
+			t.contains(good, "3 of 3 scenarios passed, 2 at a time")
+			t.contains(good, "RESULT: PASS")
+			local bad = run({ "test", ".", "a.luau", "bad.luau", "stuck.luau", "loop.luau", "--jobs", "2", "--timeout", "6" }, 1, root).stdout
+			for _, text in { "scenario boom", "never resumed", "timed out after 6s", "1 of 4 scenarios passed", "RESULT: FAIL" } do t.contains(bad, text) end
+			local data = runJson({ "test", ".", "bad.luau", "b.luau", "--jobs", "2", "--json" }, 1, root)
+			t.eq({ data.ok, data.passed, data.scenarios[1].ok, data.scenarios[2].ok }, { false, 1, false, true })
+			t.contains(data.scenarios[1].report.scenarioError, "scenario boom")
+			writeFiles(root, { ["noisy.luau"] = "require('@lune/stdio').write('noise')" })
+			local mixed = runJson({ "test", ".", "noisy.luau", "b.luau", "--jobs", "2", "--json" }, 0, root)
+			t.contains(mixed.scenarios[1].error, "not valid JSON")
+			t.eq(mixed.scenarios[2].report.ok, true)
+			local reader = [[
+import subprocess, sys
+p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+for _ in range(int(sys.argv[1])): p.stdout.readline()
+p.stdout.close()
+try: print("ended with", p.wait(60))
+finally: p.kill()
+]]
+			for _, case in { { "1" }, { "0", "--json" } } do
+				t.contains(process.exec("python", { "-c", reader, case[1], luneExecutable(), "run", ROOT .. "/src/cli.luau", "--", "test", ".", "b.luau", "b.luau", "--jobs", "2", case[2] },
+					{ cwd = root, env = { RBXSIM_ROOT = ROOT } }).stdout, "ended with 1", "a reader that stops early, as head does")
+			end
+			t.contains(run({ "test", ".", "a.luau", "b.luau" }, 2, root).stdout, "--jobs N")
+			run({ "gate", ".", "--jobs", "2" }, 2, root)
+		end)
+	end)
+
+	t.slow("ctx.captureLater draws the picture ctx.capture draws, and a missing picture fails the run", function()
+		withProject({
+			["src/client/Main.client.luau"] = "local g = Instance.new('ScreenGui') g.Parent = game.Players.LocalPlayer.PlayerGui local f = Instance.new('Frame') f.Size = UDim2.fromScale(0.3, 0.3) f.Parent = g game:GetService('RunService').RenderStepped:Connect(function() f.Position += UDim2.fromOffset(5, 0) end)",
+			["src/server/Scene.server.luau"] = [[
+local function part(i, shape)
+	local p = Instance.new("Part")
+	p.Shape, p.Anchored = Enum.PartType[shape], true
+	p.Size, p.Color = Vector3.new(3, 2 + i % 3, 2), Color3.fromHSV(i / 12, 0.8, 0.9)
+	p.CFrame = CFrame.new(i * 4 - 24, 4, -20) * CFrame.Angles(0.3 * i, 0.5 * i, 0.2)
+	p.Parent = workspace
+	return p
+end
+for i, shape in { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" } do part(i, shape) end
+part(6, "Block").Transparency = 0.5
+part(7, "Block").Material = Enum.Material.Neon
+part(8, "Block").Material = Enum.Material.Metal
+Instance.new("SpecialMesh", part(9, "Block")).MeshType = Enum.MeshType.Sphere
+Instance.new("Decal", part(10, "Block")).Texture = "rbxassetid://1"
+Instance.new("Highlight", part(11, "Block"))
+local wall, hidden = part(12, "Block"), part(13, "Block")
+wall.Size, wall.CFrame = Vector3.new(80, 20, 1), CFrame.new(0, 10, -30)
+hidden.CFrame = CFrame.new(0, 10, -40)
+]],
+			["shots.luau"] = [[
+local ctx = ...
+for i = 1, 6 do
+	assert(ctx.capture(ctx.sim, "now" .. i .. ".png", { view = "client:1" }).ok)
+	ctx.captureLater(ctx.sim, "later" .. i .. ".png", { view = "client:1" })
+	ctx.sim:advance(0.2, 30)
+end
+ctx.captureLater(ctx.sim, "twice.png", { view = "client:1", width = 1920, height = 1080 })
+ctx.captureLater(ctx.sim, "./Twice.png", { view = "client:1", width = 64, height = 36 })
+ctx.captureLater(ctx.sim, "both.png", { view = "client:1", width = 1920, height = 1080 })
+assert(ctx.capture(ctx.sim, "both.png", { view = "client:1", width = 64, height = 36 }).ok)
+local blocked = ctx.capture(ctx.sim, "blocked.png", { view = "client:1" })
+assert(not blocked.ok and blocked.code == 1 and string.find(blocked.stderr, "blocked.png", 1, true), "the renderer's own error")
+assert(ctx.capture(ctx.sim, "small.png", { view = "client:1", width = 64, height = 36, keepSnapshot = true }).ok)
+local Vector3 = require("@lune/roblox").Vector3
+ctx.sim:setCamera(Vector3.new(0, 10, 12), Vector3.new(0, 4, -20))
+ctx.captureLater(ctx.sim, "packed.png", { view = "client:1" })
+assert(ctx.capture(ctx.sim, "plain.png", { view = "client:1", keepSnapshot = true }).ok)]],
+			["missing.luau"] = "local ctx = ... ctx.captureLater(ctx.sim, 'blocked.png', { view = 'client:1' })",
+			["dies.luau"] = "local ctx = ... for i = 1, 3 do ctx.captureLater(ctx.sim, 'dies' .. i .. '.png', { view = 'client:1' }) end require('@lune/process').exit(3)",
+			["blocked.png/keep.txt"] = "a folder",
+		}, function(root)
+			run({ "test", ".", "shots.luau" }, 0, root)
+			local seen = {}
+			for i = 1, 6 do
+				local later = fs.readFile(root .. "/later" .. i .. ".png")
+				t.ok(later == fs.readFile(root .. "/now" .. i .. ".png"), "picture " .. i)
+				t.ok(not seen[later], "the frame moved")
+				seen[later] = true
+			end
+			for _, name in { "twice", "both" } do
+				t.ok(fs.readFile(root .. "/" .. name .. ".png") == fs.readFile(root .. "/small.png"), name .. ": the last picture stays")
+			end
+			local alone = process.exec("python", { ROOT .. "/renderer/render.py", "--input", root .. "/small.snapshot.json", "--png", root .. "/alone.png", "--width", "64", "--height", "36" })
+			t.ok(alone.ok and fs.readFile(root .. "/alone.png") == fs.readFile(root .. "/small.png"), "the shared renderer draws what a single run draws")
+			t.ok(fs.readFile(root .. "/packed.png") == fs.readFile(root .. "/plain.png"), "a packed and a plain snapshot draw the same")
+			t.contains(run({ "test", ".", "missing.luau" }, 1, root).stdout, "captureLater blocked.png failed")
+			run({ "test", ".", "dies.luau" }, 1, root)
+			for _, name in fs.readDir(root) do
+				t.ok(not string.find(name, "snapshot", 1, true) or name == "small.snapshot.json" or name == "plain.snapshot.json", name .. " was left behind")
+			end
+			t.contains(table.concat(runJson({ "gate", ".", "--seconds", "0.1", "--scenario", "missing.luau", "--json" }, 1, root).failReasons, ","), "scenario")
+		end)
+	end)
+
 	t.slow("killing the supervisor does not leave a looping child behind", function()
 		if process.os ~= "windows" then return end
 		withProject({ ["src/server/Main.server.luau"] = "while true do end" }, function(root)
@@ -1734,6 +1900,13 @@ end)
 			t.contains(runJson({ "diff", ".", "--against-flag", "exploit-remotes", "--json" }, 1, root).error, "no effect on a diff")
 			t.contains(runJson({ "gate", ".", "--resolutions", "0x0", "--json" }, 1, root).error, "invalid resolution")
 			t.eq(runJson({ "eval", ".", "--code", "1+1", "--seconds", "0", "--json" }, 0, root).result, "2")
+		end)
+	end)
+
+	t.slow("a script file of zero bytes fails the run", function()
+		withProject({ ["src/server/Broken.server.luau"] = string.rep("\0", 64) }, function(root)
+			t.contains(run({ "boot", ".", "--players", "0", "--seconds", "0.1" }, 1, root).stdout, "RESULT: FAIL")
+			t.contains(run({ "gate", ".", "--no-smoke", "--seconds", "0.1" }, 1, root).stdout, "GATE: FAIL")
 		end)
 	end)
 
@@ -1980,6 +2153,165 @@ get.Parent = game:GetService("ReplicatedStorage")]], "CALLBACK", case.callback),
 			t.contains(invoke("--version"), "rbxsim 0.9.0 (abc1234-dirty)")
 			writeFiles(root, { ["BUILD.json"] = '{"sha":"abc1234","dirty":false}' })
 			t.eq(serde.decode("json", invoke("gate", "missing", "--json")).meta.dirty, false)
+		end)
+	end)
+
+	t.slow("gate --strict-geometry fails only on geometry errors absent from the baseline", function()
+		local function walls(x)
+			return string.format([[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "WallA", true, Vector3.new(6, 6, 1), CFrame.new(%d, 3, -10), Color3.fromRGB(220, 40, 40)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "WallB", true, Vector3.new(4, 4, 1), CFrame.new(%d, 3, -10.005), Color3.fromRGB(40, 40, 220)
+b.Parent = workspace
+]], x, x)
+		end
+		withProject({
+			["src/server/Main.server.luau"] = walls(0),
+			["src/client/Main.client.luau"] = [[
+local gui = Instance.new("ScreenGui")
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+local vp = Instance.new("ViewportFrame")
+vp.Name = "Card"
+vp.Size = UDim2.fromScale(0.3, 0.3)
+local cam = Instance.new("Camera")
+cam.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+cam.Parent = vp
+vp.CurrentCamera = cam
+vp.Parent = gui
+for i, color in { Color3.fromRGB(255, 220, 40), Color3.fromRGB(40, 220, 40) } do
+	local p = Instance.new("Part")
+	p.Name, p.Anchored, p.Size, p.CFrame, p.Color = "Face" .. i, true, Vector3.new(5 - i, 5 - i, 1), CFrame.new(), color
+	p.Parent = vp
+end
+]],
+		}, function(root)
+			local base = { "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }
+			local function gate(extra, code)
+				local args = table.clone(base)
+				table.move(extra, 1, #extra, #args + 1, args)
+				return runJson(args, code, root)
+			end
+
+			local unbaselined = gate({}, 1)
+			local errors = unbaselined.geomAudit.errors
+			t.ok(errors >= 2)
+			t.eq(unbaselined.baseline.geom.newErrors, errors)
+			t.contains(unbaselined.geomAudit.issues[1].fingerprint, "geom|")
+
+			gate({ "--write-baseline", "b.json" }, 0)
+			local written = serde.decode("json", fs.readFile(root .. "/b.json"))
+			t.eq(#written.geom, unbaselined.geomAudit.total)
+
+			local known = gate({ "--baseline", "b.json" }, 0)
+			t.eq(known.baseline.geom.new, 0)
+			t.eq(known.baseline.geom.baseline, unbaselined.geomAudit.total)
+			t.eq(known.baseline.geom.resolved, 0)
+
+			writeFiles(root .. "/added", { ["src/server/Extra.server.luau"] = walls(30) })
+			local added = gate({ "--overlay", "added", "--baseline", "b.json" }, 1)
+			local addedErrors = added.geomAudit.errors - errors
+			t.ok(addedErrors >= 1)
+			t.eq(added.baseline.geom.newErrors, addedErrors)
+			t.contains(table.concat(added.failReasons, ","), "strictGeometry:" .. addedErrors)
+			local plain = run({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--overlay", "added", "--baseline", "b.json" }, 1, root)
+			t.contains(plain.stdout, string.format("geom-baseline: new=%d", added.baseline.geom.new))
+
+			writeFiles(root .. "/clean", { ["src/shared/Unrelated.luau"] = "return 1" })
+			local boot = gate({ "--overlay", "clean", "--baseline", "boot" }, 0)
+			t.eq(boot.baseline.geom.new, 0)
+			t.eq(boot.baseline.geom.baseline, unbaselined.geomAudit.total)
+			local bootAdded = gate({ "--overlay", "added", "--baseline", "boot" }, 1)
+			t.eq(bootAdded.baseline.geom.newErrors, addedErrors)
+
+			run({ "gate", ".", "--seconds", "0.1", "--write-baseline", "legacy.json" }, 0, root)
+			t.eq(serde.decode("json", fs.readFile(root .. "/legacy.json")).geom, nil)
+			local legacy = gate({ "--baseline", "legacy.json" }, 1)
+			t.eq(legacy.baseline.geom.newErrors, errors)
+		end)
+	end)
+
+	t.slow("gate --audit-geometry/--strict-geometry and capture --viewport-sheet/--highlight-geom", function()
+		withProject({
+			["src/server/Main.server.luau"] = [[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "SameA", true, Vector3.new(6, 2, 6), CFrame.new(0, 1, 0), Color3.fromRGB(200, 60, 60)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "SameB", true, Vector3.new(3, 2, 3), CFrame.new(0, 1, 0), Color3.fromRGB(200, 60, 60)
+b.Parent = workspace
+]],
+		}, function(root)
+			local warnOnly = runJson({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }, 0, root)
+			t.eq(warnOnly.ok, true, "--strict-geometry must pass on warnings only")
+			t.ok(warnOnly.geomAudit.warnings >= 1 and warnOnly.geomAudit.errors == 0)
+
+			writeFiles(root, {
+				["src/server/Main.server.luau"] = [[
+local a = Instance.new("Part")
+a.Name, a.Anchored, a.Size, a.CFrame, a.Color = "WallA", true, Vector3.new(6, 6, 1), CFrame.new(0, 3, -10), Color3.fromRGB(220, 40, 40)
+a.Parent = workspace
+local b = Instance.new("Part")
+b.Name, b.Anchored, b.Size, b.CFrame, b.Color = "WallB", true, Vector3.new(4, 4, 1), CFrame.new(0, 3, -10.005), Color3.fromRGB(40, 40, 220)
+b.Parent = workspace
+]],
+				["src/client/Main.client.luau"] = [[
+local gui = Instance.new("ScreenGui")
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+local vp = Instance.new("ViewportFrame")
+vp.Name = "EggCard"
+vp.Size = UDim2.fromOffset(240, 240)
+local cam = Instance.new("Camera")
+cam.CFrame = CFrame.lookAt(Vector3.new(0, 2, 10), Vector3.new(0, 2, 0))
+cam.Parent = vp
+vp.CurrentCamera = cam
+vp.Parent = gui
+local p1 = Instance.new("Part")
+p1.Name, p1.Anchored, p1.Size, p1.CFrame, p1.Color = "Egg", true, Vector3.new(4, 3, 2), CFrame.new(0, 2, 0), Color3.fromRGB(255, 220, 40)
+p1.Parent = vp
+local p2 = Instance.new("Part")
+p2.Name, p2.Anchored, p2.Size, p2.CFrame, p2.Color = "Trim", true, Vector3.new(2, 3, 2), CFrame.new(0, 2, 0.004), Color3.fromRGB(40, 120, 255)
+p2.Parent = vp
+local stage = Instance.new("Part")
+stage.Name, stage.Anchored, stage.Size, stage.CFrame = "StagePedestal", true, Vector3.new(6, 0.4, 6), CFrame.new(0, 0.2, 0)
+stage.Parent = vp
+]],
+			})
+
+			local reportOnly = runJson({ "gate", ".", "--seconds", "0.1", "--audit-geometry", "--json" }, 0, root)
+			t.eq(reportOnly.ok, true)
+			t.ok(reportOnly.geomAudit.errors >= 2)
+			t.eq(reportOnly.geomAudit.viewportsPopulated, 1)
+
+			local strictFail = runJson({ "gate", ".", "--seconds", "0.1", "--strict-geometry", "--json" }, 1, root)
+			t.eq(strictFail.ok, false)
+			t.contains(table.concat(strictFail.failReasons, ","), "strictGeometry:")
+
+			local vpCap = runJson({
+				"capture", ".", "--seconds", "0.1", "--viewport-sheet", "vp.png",
+				"--resolution", "160x160", "--highlight-geom", "--json",
+			}, 0, root)
+			t.eq(vpCap.viewports, 1)
+			t.eq(vpCap.frames, 4)
+			t.ok(fs.isFile(root .. "/vp.png"))
+
+			local worldCap = runJson({
+				"capture", ".", "--seconds", "0.1", "--view", "server",
+				"--act", "camera:0,3,0:0,3,-10", "--png", "zf.png",
+				"--resolution", "320x240", "--highlight-geom", "--no-telemetry", "--json",
+			}, 0, root)
+			t.eq(worldCap.ok, true)
+			local verifyPy = process.exec(findPython(), { "-c", [[
+import numpy as np
+from PIL import Image
+vp = Image.open("vp.png").convert("RGB")
+assert vp.size == (640, 160), vp.size
+arr = np.array(Image.open("zf.png").convert("RGB"))
+mag = (arr[:, :, 0] == 255) & (arr[:, :, 1] == 0) & (arr[:, :, 2] == 220)
+assert mag.sum() > 30, f"expected magenta z-fight overlay, got {mag.sum()}"
+]] }, { cwd = root })
+			t.ok(verifyPy.ok, verifyPy.stderr)
 		end)
 	end)
 

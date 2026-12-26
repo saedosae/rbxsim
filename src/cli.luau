@@ -17,7 +17,8 @@ local task = require("@lune/task")
 
 -- A game script with `while true do end` never gives control back, and a scenario that yields
 -- forever makes Lune exit 0 with no output. Neither can be seen from inside the process, so
--- simulation commands run in a child that must finish through `process.exit(code + DONE)`.
+-- simulation commands run in a child that must finish through `process.exit(code + DONE)` after writing its done file.
+-- The file is what tells our own exit from a scenario that calls `process.exit(64)` itself.
 local DONE = 64
 local DEFAULT_TIMEOUT = 600
 local CAPTURE_TIMEOUT = 3600 -- rendering a long MP4 is slow, not stuck
@@ -25,6 +26,13 @@ local SUPERVISED = { gate = true, diff = true, fuzz = true, inspect = true, boot
 
 -- If this supervisor is killed (by an agent's own time limit, say), nobody is left to stop a child
 -- stuck in a loop. src/reaper.luau waits on a pipe that closes when we die, then ends that child.
+local function doneFile(tag: string): string
+	return (process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp")) .. "/rbxsim-runs/" .. tag .. ".done"
+end
+-- Fixed before a scenario can change TEMP.
+local ownRun = table.find(process.args, "--_run")
+local ownDoneFile = if ownRun and table.find(process.args, "--_supervised") then doneFile(process.args[ownRun + 1]) else nil
+
 local REAPER_DELAY = 2 -- most runs are over by then and never pay for it
 local function startReaper(program: string, tag: string): any
 	local source = string.gsub(string.gsub(debug.info(1, "s"), "\\", "/"), "[^/]*$", "")
@@ -34,11 +42,16 @@ local function startReaper(program: string, tag: string): any
 end
 
 -- Runs a CLI child process, killing it after `seconds` (0 = never). Launch failures raise.
-local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, onChunk: ((string, boolean) -> ())?): any
+-- Unless `finished` says the child reached its verdict, the reaper ends what it had started and removes its files.
+local function runLimited(program: string, args: { string }, extraEnv: any, seconds: number, finished: (number, string) -> boolean, onChunk: ((string, boolean) -> ())?): any
 	local tag = string.format("rbxsim-run-%d-%d-%d", os.time(), math.random(1, 1e9), math.floor(os.clock() * 1e6) % 1e9)
 	args = table.clone(args)
 	table.insert(args, "--_run")
 	table.insert(args, tag)
+	pcall(function()
+		fs.writeDir((string.gsub(doneFile(tag), "/[^/]*$", "")))
+		fs.writeFile(doneFile(tag), "")
+	end)
 	local child = process.create(program, args, { env = extraEnv })
 	local reaper = nil
 	local reaperTimer = task.delay(REAPER_DELAY, function()
@@ -46,13 +59,13 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 		reaper = if ok then started else nil
 	end)
 	local out = { stdout = {}, stderr = {} }
-	local open, timedOut = 2, false
+	local open, timedOut, reaping = 2, false, false
 	for name, parts in out do
 		task.spawn(function()
 			while true do
 				local ok, chunk = pcall(function() return child[name]:read() end)
 				if not ok or chunk == nil or chunk == "" then break end
-				if onChunk then onChunk(chunk, name == "stderr") end
+				if onChunk then pcall(onChunk, chunk, name == "stderr") end
 				table.insert(parts, chunk)
 			end
 			open -= 1
@@ -65,11 +78,32 @@ local function runLimited(program: string, args: { string }, extraEnv: any, seco
 	local status = child:status()
 	if timer then pcall(task.cancel, timer) end
 	pcall(task.cancel, reaperTimer)
-	if reaper then pcall(function() reaper:kill() end) end
+	local done = not timedOut and finished(status.code, tag)
+	pcall(fs.removeFile, doneFile(tag))
+	if done then
+		if reaper then pcall(function() reaper:kill() end) end
+	else
+		if not reaper then
+			local ok, started = pcall(startReaper, program, tag)
+			reaper = if ok then started else nil
+		end
+		if reaper then
+			reaping = true
+			task.spawn(function()
+				pcall(function()
+					reaper.stdin:close()
+					reaper:status()
+				end)
+				reaping = false
+			end)
+		end
+	end
 	-- A grandchild (python, ffmpeg) can hold the pipe after a kill, so do not wait on it for long.
 	local deadline = os.clock() + (if timedOut then 1 else 30)
 	while open > 0 and os.clock() < deadline do task.wait(0.01) end
-	return { code = status.code, timedOut = timedOut, stdout = table.concat(out.stdout), stderr = table.concat(out.stderr) }
+	deadline = os.clock() + 15
+	while reaping and os.clock() < deadline do task.wait(0.01) end
+	return { code = status.code, done = done, timedOut = timedOut, stdout = table.concat(out.stdout), stderr = table.concat(out.stderr) }
 end
 
 local function timeoutSeconds(): number
@@ -80,38 +114,52 @@ local function timeoutSeconds(): number
 	return if seconds and seconds >= 0 and seconds < 1e9 then seconds else default
 end
 
+local function hasVerdict(code: number, tag: string): boolean
+	if code < DONE or code >= DONE + 8 then return false end
+	local ok, text = pcall(fs.readFile, doneFile(tag))
+	return not ok or text ~= "" -- no file: TEMP cannot be written, so only the exit code is left
+end
+
+local function launchChild(args: { string }, seconds: number, onChunk: ((string, boolean) -> ())?): (boolean, any)
+	local ok, res = pcall(runLimited, process.env.RBXSIM_LUNE or "lune", args, {}, seconds, hasVerdict, onChunk)
+	if ok then return ok, res end
+	return pcall(runLimited, (process.env.USERPROFILE or "") .. "/.local/bin/lune.exe", args, {}, seconds, hasVerdict, onChunk)
+end
+
+local function verdictOf(res: any, seconds: number): (number?, string?)
+	if res.done then return res.code - DONE, nil end
+	return nil, if res.timedOut
+		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
+		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
+		elseif res.code >= DONE and res.code < DONE + 8 then string.format("a script ended the run itself with process.exit(%d)", res.code)
+		else string.format("run crashed (exit %d)", res.code)
+end
+
 local function supervise()
 	local function has(flag) return table.find(process.args, flag) ~= nil end
 	local first = if process.args[1] == "--" then 2 else 1
 	if not SUPERVISED[process.args[first] or ""] or has("--_supervised") or has("--_isolated-worker")
-		or has("--isolate") or has("--help") or has("-h") then
+		or has("--isolate") or has("--help") or has("-h") or has("--jobs") then
 		return
 	end
 	local source = string.gsub(debug.info(1, "s"), "%.luau$", "") .. ".luau"
 	local args = table.move(process.args, first, #process.args, 4, { "run", source, "--" })
 	table.insert(args, "--_supervised")
 	local json, seconds = has("--json"), timeoutSeconds()
-	local function launch(program)
-		return pcall(runLimited, program, args, {}, seconds, function(chunk, isErr)
-			if isErr then stdio.ewrite(chunk) elseif not json then stdio.write(chunk) end
-		end)
-	end
-	local ok, res = launch(process.env.RBXSIM_LUNE or "lune")
-	if not ok then ok, res = launch((process.env.USERPROFILE or "") .. "/.local/bin/lune.exe") end
+	local ok, res = launchChild(args, seconds, function(chunk, isErr)
+		if isErr then stdio.ewrite(chunk) elseif not json then stdio.write(chunk) end
+	end)
 	if not ok then return end -- no Lune to launch: run unsupervised in this process
-	if not res.timedOut and res.code >= DONE and res.code < DONE + 8 then
-		if json then stdio.write(res.stdout) end
-		process.exit(res.code - DONE)
+	local code, message = verdictOf(res, seconds)
+	if code then
+		if json then pcall(stdio.write, res.stdout) end
+		process.exit(code)
 	end
-	local message = if res.timedOut
-		then string.format("timed out after %gs: a script loops without yielding, or a scenario never finishes (raise --timeout S; `gate --isolate` names the script)", seconds)
-		elseif res.code == 0 then "run ended without a result: the scenario or an action yielded and was never resumed"
-		else string.format("run crashed (exit %d)", res.code)
 	if json then
-		print(require("@lune/serde").encode("json", { ok = false, error = message, timedOut = res.timedOut,
+		pcall(print, require("@lune/serde").encode("json", { ok = false, error = message, timedOut = res.timedOut,
 			stderr = if res.stderr ~= "" then string.sub(res.stderr, 1, 800) else nil }, true))
 	else
-		print("rbxsim: " .. message)
+		pcall(print, "rbxsim: " .. message)
 	end
 	process.exit(1)
 end
@@ -120,6 +168,7 @@ supervise()
 local Datatypes = require("./core/Datatypes")
 local serde = require("@lune/serde")
 local Json = require("./core/Json")
+local Bytecode = require("./core/Bytecode")
 local Fingerprint = require("./engine/Fingerprint")
 local ProjectLoader = require("./engine/ProjectLoader")
 
@@ -255,6 +304,10 @@ local BOOLEAN = {
 	["audit-map"] = true,
 	["strict-map"] = true,
 	["audit-vfx"] = true,
+	["audit-geometry"] = true,
+	["strict-geometry"] = true,
+	["highlight-geom"] = true,
+	["all-viewports"] = true,
 	["no-smoke"] = true,
 }
 local VALUE_OPTS = {
@@ -274,6 +327,8 @@ local VALUE_OPTS = {
 	["map-sheet"] = true,
 	["anim-sheet"] = true,
 	["vfx-sheet"] = true,
+	["viewport-sheet"] = true,
+	["geom-budget"] = true,
 	frames = true,
 	step = true,
 	["signal-behavior"] = true,
@@ -313,6 +368,7 @@ local VALUE_OPTS = {
 	["against-flag"] = true,
 	["allow-remote"] = true,
 	["deny-remote"] = true,
+	jobs = true,
 }
 local SHORT = { h = "help", f = "file" }
 
@@ -333,7 +389,7 @@ local NUMERIC = {
 	step = { 0, false, true }, cols = { 1, true }, latency = { 0 }, steps = { 0, true }, ["fuzz-steps"] = { 0, true },
 	seed = { -math.huge, true }, epoch = { 0, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
 	["max-frame-instances"] = { 0, true }, ["max-frame-descendants"] = { 0 }, ["max-avg-step-ms"] = { 0 },
-	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 },
+	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 }, ["geom-budget"] = { 0, true }, jobs = { 1, true },
 }
 
 local function checkNumber(name: string, value: string)
@@ -363,7 +419,8 @@ local COMMON = "players seconds fps overlay fail-assets fail-datastore latency n
 local COMMAND_OPTIONS = {
 	gate = optionSet(COMMON, "resolutions analyze analyze-scope analyze-max strict-analyze luau-lsp allow-missing-analyzer",
 		"mobile-touch scenario capture-dir no-telemetry view max-frame-descendants max-avg-step-ms max-frame-instances",
-		"audit-map strict-map audit-vfx no-smoke strict-ui strict-waits strict-perf strict act baseline write-baseline",
+		"audit-map strict-map audit-vfx audit-geometry strict-geometry highlight-geom geom-budget all-viewports no-smoke",
+		"strict-ui strict-waits strict-perf strict act baseline write-baseline",
 		"diff-overlay fuzz-remotes fuzz-steps steps allow-remote deny-remote remote-types probe-module isolate",
 		"console device-matrix _isolated-worker _diag-dir"),
 	inspect = optionSet(COMMON, "scenario act diff-act filter max-gui audit no-telemetry view"),
@@ -371,7 +428,7 @@ local COMMAND_OPTIONS = {
 	fuzz = optionSet(COMMON, "steps fuzz-steps exploit-remotes no-churn allow-remote deny-remote remote-types act no-telemetry view"),
 	boot = optionSet(COMMON, "audit-resolutions"),
 	capture = optionSet(COMMON, "view script overview png out sheet cols mp4 debug-ui no-telemetry no-hud act map-sheet",
-		"anim-sheet vfx-sheet frames step"),
+		"anim-sheet vfx-sheet viewport-sheet highlight-geom all-viewports frames step"),
 	eval = optionSet(COMMON, "dm code file"),
 	serve = optionSet(COMMON, "port watch no-watch view"),
 	proto = optionSet("template port force help version"),
@@ -392,13 +449,14 @@ local function checkCommandArgs(name: string, parsed: any)
 		end
 	end
 	local extra = parsed.positional[(MAX_POSITIONAL[name] or math.huge) + 1]
-	if extra then
-		error(string.format("unexpected argument '%s' (quote paths that contain spaces)", extra), 0)
+	if extra and not (name == "test" and parsed.given.jobs) then
+		error(string.format("unexpected argument '%s' (quote paths that contain spaces%s)", extra,
+			if name == "test" then "; add --jobs N to run several scenarios" else ""), 0)
 	end
 end
 
 local function parseArgs(argv: { string })
-	local parsed = { positional = {}, opts = {}, lists = {}, given = {} }
+	local parsed = { positional = {}, opts = {}, lists = {}, given = {}, optionArgs = {} }
 	local i = 1
 	if argv[1] == "--" then
 		i = 2
@@ -437,6 +495,10 @@ local function parseArgs(argv: { string })
 			else
 				error("unknown option --" .. name)
 			end
+			if name ~= "jobs" then
+				table.insert(parsed.optionArgs, arg)
+				if VALUE_OPTS[name] then table.insert(parsed.optionArgs, argv[i]) end
+			end
 		else
 			table.insert(parsed.positional, arg)
 		end
@@ -455,7 +517,8 @@ Usage:
                            [--resolutions 1280x720,800x450,667x375] [--analyze] [--capture-dir DIR]
                            [--analyze-scope touched|all] [--analyze-max N] [--scenario file.luau] [--no-telemetry]
                            [--luau-lsp PATH] [--strict-analyze] [--mobile-touch] [--act STR]...
-                           [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+                           [--audit-map] [--strict-map] [--audit-vfx] [--audit-geometry] [--strict-geometry]
+                           [--geom-budget N] [--all-viewports] [--highlight-geom] [--signal-behavior immediate|deferred]
                            [--max-frame-instances N] [--no-smoke]
                            [--max-frame-descendants N] [--max-avg-step-ms N] [--strict-ui] [--strict-waits]
                            [--strict-perf] [--strict] [--baseline none|boot|FILE] [--write-baseline FILE]
@@ -466,10 +529,12 @@ Usage:
                            [--profile] [--audit-resolutions 1280x720,844x390] [--no-studio|--prod] [--json]
   rbxsim test    <project> <scenario.luau> [--players N] [--overlay DIR]... [--fail-assets PAT]...
                            [--profile] [--allow-errors] [--json]
+  rbxsim test    <project> <a.luau> <b.luau>... --jobs N   (N scenarios at a time, at most 4, a process each)
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
-                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png] [--frames N] [--step S]
-                           [--sheet sheet.png] [--cols N] [--mp4 out.mp4] [--debug-ui] [--no-telemetry] [--no-hud] [--overview]
+                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png | --viewport-sheet out.png]
+                           [--frames N] [--step S] [--sheet sheet.png] [--cols N] [--mp4 out.mp4]
+                           [--debug-ui] [--highlight-geom] [--all-viewports] [--no-telemetry] [--no-hud] [--overview]
                            --map-sheet defaults to --view server. --no-hud hides screen GUI in client captures.
   rbxsim inspect <project> [--players N] [--seconds S] [--fps N] [--overlay DIR]... [--fail-assets PAT]...
                            [--fail-datastore PAT]... [--latency MS] [--scenario FILE] [--act STR]... [--diff-act]
@@ -502,7 +567,8 @@ gate --device-matrix audits and captures desktop_1280x720, tablet_1024x768, phon
   --json adds a deviceMatrix array. Device audits join the UI baseline and --strict-ui like resolution audits.
 
 Scenario scripts receive one argument, a table:
-  { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts), render(snapshotPath, opts) }
+  { SimWorld, projectPath, rbxsimRoot, args, sim, boot(opts), capture(sim, outPng, opts),
+    captureLater(sim, outPng, opts), render(snapshotPath, opts) }
 
 --act STR runs semicolon-separated simulator actions after boot; repeatable on inspect, gate, capture, diff, and fuzz.
 --latency MS injects per-step latency (ms). --fail-datastore PAT fails DataStore reads/writes matching PAT (repeatable).
@@ -518,7 +584,8 @@ Usage:
           [--resolutions 1280x720,800x450,667x375] [--analyze] [--analyze-scope touched|all] [--analyze-max N]
           [--strict-analyze] [--luau-lsp PATH] [--allow-missing-analyzer] [--mobile-touch] [--scenario FILE]
           [--capture-dir DIR] [--no-telemetry] [--max-frame-descendants N] [--max-avg-step-ms N]
-          [--audit-map] [--strict-map] [--audit-vfx] [--signal-behavior immediate|deferred]
+          [--audit-map] [--strict-map] [--audit-vfx] [--audit-geometry] [--strict-geometry]
+          [--geom-budget N] [--all-viewports] [--highlight-geom] [--signal-behavior immediate|deferred]
           [--max-frame-instances N] [--no-smoke]
           [--strict-ui] [--strict-waits] [--strict-perf] [--strict] [--act STR]... [--latency MS]
           [--fail-datastore PAT]... [--baseline none|boot|FILE] [--write-baseline FILE]
@@ -534,7 +601,8 @@ thumbstick_overlap. --json reports them under deviceMatrix.
 Fails on: analyze errors (--analyze), a failed scenario/act, runtime errors, new UI issues (--strict-ui),
 new hanging waits (--strict-waits), perf budget breaches (--strict-perf), diff regressions (--diff-overlay),
 or fuzz crashes (--fuzz-remotes). --strict includes UI and waits. Only --strict-map fails on map issues.
---audit-vfx fails on errors. The 255 Highlight hard cap applies even without --strict-perf.
+--audit-vfx fails on errors. --strict-geometry fails on new geometry errors (severity == "error" only).
+The 255 Highlight hard cap applies even without --strict-perf.
 Always fails on: a syntax error in any mapped script (also one nobody requires), an --overlay that maps no file
 into the project, no script running at all, and --timeout S (default 600; add --isolate to get the script's name).
 ]],
@@ -915,14 +983,67 @@ local function findPython(): string
 end
 
 local function tempDir(): string
-	local base = process.env.TEMP or process.env.TMP or "."
-	return normalize(base)
+	return normalize(process.env.TEMP or process.env.TMP or (if process.os == "windows" then "." else "/tmp"))
+end
+
+local runFolder: string? = nil
+local function runTemp(): string
+	if not runFolder or not fs.isDir(runFolder) then
+		local runs = toAbsolute(tempDir()) .. "/rbxsim-runs"
+		fs.writeDir(runs)
+		for _, name in fs.readDir(runs) do
+			local started = tonumber(string.match(name, "^rbxsim%-run%-(%d+)%-"))
+			if started and os.time() - started > 86400 then
+				pcall(if fs.isFile(runs .. "/" .. name) then fs.removeFile else fs.removeDir, runs .. "/" .. name)
+			end
+		end
+		local at = table.find(process.args, "--_run")
+		local folder = runs .. "/" .. (if at then process.args[at + 1] else string.format("rbxsim-run-%d-%d", os.time(), math.random(1, 1e9)))
+		fs.writeDir(folder)
+		runFolder = folder
+	end
+	return runFolder :: string
+end
+
+-- Renderer processes waiting for this run's next picture. They end when their input closes, which it does when we exit.
+local idleRenderers = {}
+local function startRenderer(): any
+	return process.create(findPython(), { rbxsimRoot .. "/renderer/render.py", "--serve" })
+end
+
+-- Lets Python start while the snapshot is written.
+local function warmRenderer()
+	if #idleRenderers > 0 then return end
+	local ok, child = pcall(startRenderer)
+	if ok then table.insert(idleRenderers, child) end
+end
+
+-- nil means no picture: the caller then starts a renderer of its own, which reports what is wrong.
+local function askRenderer(args: { string }): any?
+	local child = nil
+	local ok, reply = pcall(function()
+		child = table.remove(idleRenderers) or startRenderer()
+		child.stdin:write(serde.encode("json", args) .. "\n")
+		local text = ""
+		repeat
+			local chunk = child.stdout:read()
+			assert(chunk and chunk ~= "", "the renderer ended")
+			text ..= chunk
+		until string.find(text, "\n", 1, true)
+		return serde.decode("json", text)
+	end)
+	if ok then
+		table.insert(idleRenderers, child)
+	elseif child then
+		pcall(function() child:kill() end)
+	end
+	return if ok and reply.ok then { ok = true, code = 0, stdout = reply.stdout, stderr = reply.stderr } else nil
 end
 
 -- Runs renderer/render.py on a snapshot json/jsonl file.
 local function render(snapshotPath: string, opts: any): any
 	opts = opts or {}
-	local args = { rbxsimRoot .. "/renderer/render.py", "--input", snapshotPath }
+	local args = { "--input", snapshotPath }
 	local function add(flag: string, value: any?)
 		if value ~= nil then
 			table.insert(args, flag)
@@ -931,6 +1052,7 @@ local function render(snapshotPath: string, opts: any): any
 	end
 	add("--png", opts.png)
 	add("--sheet", opts.sheet)
+	add("--viewport-sheet", opts.viewportSheet)
 	add("--cols", opts.cols)
 	add("--max-frames", opts.maxFrames)
 	add("--mp4", opts.mp4)
@@ -941,18 +1063,28 @@ local function render(snapshotPath: string, opts: any): any
 	if opts.debugUi then
 		table.insert(args, "--debug-ui")
 	end
+	if opts.highlightGeom then
+		table.insert(args, "--highlight-geom")
+	end
 	if opts.noTelemetry then
 		table.insert(args, "--no-telemetry")
 	end
-	local result = process.exec(findPython(), args)
+	local picture = if opts.png and not opts.sheet and not opts.mp4 then askRenderer(args) else nil
+	if picture then return picture end
+	table.insert(args, 1, rbxsimRoot .. "/renderer/render.py")
+	local result = process.exec(findPython(), args, { env = { TMPDIR = runTemp() } })
 	return { ok = result.ok, code = result.code, stdout = result.stdout, stderr = result.stderr }
 end
 
-local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?): string
-	-- Agents share a project's _preview/ folder, so two runs may capture to the same PNG at once.
-	local unique = if keep then "" else string.format(".%08x", math.random(0, 0x7ffffffe))
-	local jsonPath = string.gsub(outPng, "%.png$", "") .. unique .. ".snapshot.json"
-	fs.writeFile(jsonPath, serde.encode("json", require("./visual/Snapshot").capture(sim, view)))
+local snapshotCount = 0
+local function writeSnapshot(sim: any, outPng: string, view: any, keep: boolean?, extraOpts: any?): string
+	snapshotCount += 1
+	local jsonPath = (if keep then string.gsub(outPng, "%.png$", "") else runTemp() .. "/" .. snapshotCount) .. ".snapshot.json"
+	local Snapshot = require("./visual/Snapshot")
+	local geom = extraOpts and extraOpts.highlightGeom
+	local frame = if keep or geom then Snapshot.capture(sim, view) else nil
+	if geom then Snapshot.attachGeomOverlay(frame, sim, view, extraOpts.geomReport) end
+	fs.writeFile(jsonPath, if frame then serde.encode("json", frame) else Snapshot.PACKED .. Snapshot.capturePacked(sim, view))
 	return jsonPath
 end
 
@@ -961,19 +1093,19 @@ local function ensureParent(path: string?)
 	if parent and not fs.isDir(parent) then fs.writeDir(parent) end
 end
 
--- Renders a snapshot file to a PNG and removes the snapshot. With opts.snapshot unset, captures `view` from the
--- sim's current state first.
 local function captureOne(sim: any, outPng: string, opts: any): any
 	opts = opts or {}
 	local jsonPath = opts.snapshot
 	local ok, r = pcall(function()
 		ensureParent(outPng)
-		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot)
+		if not jsonPath then warmRenderer() end
+		jsonPath = jsonPath or writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot, opts)
 		return render(jsonPath, {
 			png = outPng,
 			width = opts.width,
 			height = opts.height,
 			debugUi = opts.debugUi,
+			highlightGeom = opts.highlightGeom,
 			noTelemetry = opts.noTelemetry,
 		})
 	end)
@@ -985,6 +1117,45 @@ local function captureOne(sim: any, outPng: string, opts: any): any
 		r.ok, r.stderr = false, "Renderer produced no PNG: " .. outPng
 	end
 	return r
+end
+
+local pendingCaptures, runningCaptures = {}, 0
+local function waitForCapture(outPng: string)
+	local target = string.lower(toAbsolute(outPng))
+	for _, entry in pendingCaptures do
+		while entry.target == target and not entry.done do task.wait(0.01) end
+	end
+end
+
+local function captureLater(sim: any, outPng: string, opts: any)
+	opts = table.clone(opts or {})
+	findPython()
+	waitForCapture(outPng)
+	ensureParent(outPng)
+	if runningCaptures < 4 then warmRenderer() end
+	opts.snapshot = writeSnapshot(sim, outPng, opts.view, opts.keepSnapshot, opts)
+	while runningCaptures >= 4 do task.wait(0.01) end
+	runningCaptures += 1
+	local entry = { path = outPng, target = string.lower(toAbsolute(outPng)), done = false, result = nil }
+	table.insert(pendingCaptures, entry)
+	task.spawn(function()
+		entry.result = captureOne(nil, outPng, opts)
+		entry.done = true
+		runningCaptures -= 1
+	end)
+	task.wait(0.02)
+end
+
+local function finishCaptures(): string?
+	local failure = nil
+	for _, entry in pendingCaptures do
+		while not entry.done do task.wait(0.01) end
+		if not entry.result.ok then
+			failure = failure or string.format("captureLater %s failed: %s", entry.path, tostring(entry.result.stderr))
+		end
+	end
+	table.clear(pendingCaptures)
+	return failure
 end
 
 -- Loads the AI-agent tool suite (engine/AgentTools). Sibling Worker 1 creates it.
@@ -1088,14 +1259,18 @@ local function scenarioContext(SimWorld: any, projectPath: string, parsed, sim: 
 		boot = function(extra: any?)
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed, extra))
 		end,
-		capture = captureOne,
+		capture = function(world, outPng, opts)
+			waitForCapture(outPng)
+			return captureOne(world, outPng, opts)
+		end,
+		captureLater = captureLater,
 		render = render,
 	}
 end
 
 local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
 	scenarioExercised = true
-	return pcall(function()
+	local ok, result = pcall(function()
 		local src = string.gsub(fs.readFile(scenarioPath), "^\239\187\191", "")
 		local bare = string.gsub(string.gsub(src, "%-%-%[(=*)%[.-%]%1%]", ""), "%-%-[^\n]*", "")
 		assert(string.match(bare, "%S"), "scenario file is empty: " .. scenarioPath)
@@ -1117,6 +1292,71 @@ local function runScenario(scenarioPath: string, ctx: any): (boolean, any)
 		end
 		return res
 	end)
+	local failure = finishCaptures()
+	if ok and failure then return false, failure end
+	return ok, result
+end
+
+local function testMany(parsed): number
+	local started = os.clock()
+	local scenarios = table.move(parsed.positional, 3, #parsed.positional, 1, {})
+	local jobs = math.min(tonumber(parsed.opts.jobs) :: number, 4, #scenarios)
+	local json, seconds = parsed.opts.json == true, timeoutSeconds()
+	local source = string.gsub(debug.info(1, "s"), "%.luau$", "") .. ".luau"
+	local results, nextScenario, busy = {}, 1, 0
+	for _ = 1, jobs do
+		busy += 1
+		task.spawn(function()
+			while nextScenario <= #scenarios do
+				local index = nextScenario
+				nextScenario += 1
+				local args = { "run", source, "--", "test", parsed.positional[2], scenarios[index] }
+				table.move(parsed.optionArgs, 1, #parsed.optionArgs, #args + 1, args)
+				table.insert(args, "--_supervised")
+				local before = os.clock()
+				local ok, res = launchChild(args, seconds)
+				local code, message
+				if ok then code, message = verdictOf(res, seconds) else code, message = nil, tostring(res) end
+				local result = { code = code, message = message, seconds = os.clock() - before, stdout = if ok then res.stdout else "" }
+				results[index] = result
+				pcall(function()
+					if not json then
+						print(string.format("== %s", scenarios[index]))
+						stdio.write(result.stdout)
+					end
+					if ok then stdio.ewrite(res.stderr) end
+					if message and not json then print("rbxsim: " .. message) end
+				end)
+			end
+			busy -= 1
+		end)
+	end
+	while busy > 0 do task.wait(0.01) end
+
+	local passed, rows = 0, {}
+	for index, scenario in scenarios do
+		local result = results[index]
+		local ok = result ~= nil and result.code == 0
+		if ok then passed += 1 end
+		if json then
+			local readable = result.code ~= nil and pcall(serde.decode, "json", result.stdout)
+			if result.code and not readable then result.message = "the report is not valid JSON: the scenario wrote to stdout itself" end
+			table.insert(rows, string.format('{"scenario":%s,"ok":%s,"exitCode":%d,"seconds":%.2f,"error":%s,"report":%s}',
+				serde.encode("json", scenario), tostring(ok), result.code or 1, result.seconds,
+				if result.message then serde.encode("json", result.message) else "null", if readable then result.stdout else "null"))
+		else
+			table.insert(rows, string.format("%s %7.1fs  %s", if ok then "PASS" else "FAIL", result.seconds, scenario))
+		end
+	end
+	local allOk = passed == #scenarios
+	if json then
+		print(string.format('{"ok":%s,"passed":%d,"wallSeconds":%.2f,"scenarios":[%s]}', tostring(allOk), passed, os.clock() - started, table.concat(rows, ",")))
+	else
+		print(string.format("== %d of %d scenarios passed, %d at a time", passed, #scenarios, jobs))
+		print(table.concat(rows, "\n"))
+		print(string.format("%s in %.2fs", if allOk then "RESULT: PASS" else "RESULT: FAIL", os.clock() - started))
+	end
+	return if allOk then 0 else 1
 end
 
 function commands.test(parsed): number
@@ -1124,6 +1364,7 @@ function commands.test(parsed): number
 	if not projectPath or not scenarioPath then
 		error("usage: rbxsim test <projectPath> <scenarioScript.luau> [options]")
 	end
+	if parsed.given.jobs then return testMany(parsed) end
 	validateOverlays(parsed)
 	local SimWorld = loadSimWorld()
 	local started = os.clock()
@@ -1176,10 +1417,13 @@ function commands.capture(parsed): number
 	end
 
 	local sim = bootWorld(SimWorld, projectPath, bootOptions(parsed, { fps = fps }))
+	if parsed.opts["viewport-sheet"] and seconds > 0 then
+		stepFor(sim, seconds, fps)
+	end
 	if parsed.opts.script then
 		local okScript, errScript = runScenario(parsed.opts.script, scenarioContext(SimWorld, projectPath, parsed, sim))
-		if not okScript then
-			error(errScript, 0)
+		if not okScript or errScript == false then
+			error(if okScript then "capture script returned false" else errScript, 0)
 		end
 	end
 	local actRes = applyActions(sim, parsed, fps)
@@ -1188,26 +1432,105 @@ function commands.capture(parsed): number
 		return 1
 	end
 
-	local framesPath = tempDir() .. string.format("/rbxsim_frames_%d_%d.jsonl", os.time(), math.random(1000000000))
+	local framesPath = runTemp() .. "/frames.jsonl"
 	local lines = {}
 	if parsed.opts.overview == true then
 		-- --overview frames use the computed overview camera.
 		local eye, target = Snapshot.computeOverviewCamera(sim, view)
 		sim:setCamera(eye, target)
 	end
+	local highlightGeom = parsed.opts["highlight-geom"] == true
 	local function snap(label)
-		local frame = Snapshot.capture(sim, view)
-		if type(label) == "string" and label ~= "" then frame.label = label end
-		if parsed.opts["no-hud"] then frame.gui = {} end
-		table.insert(lines, serde.encode("json", frame))
+		local function change(frame)
+			if type(label) == "string" and label ~= "" then frame.label = label end
+			if parsed.opts["no-hud"] then frame.gui = {} end
+		end
+		if highlightGeom then
+			local frame = Snapshot.attachGeomOverlay(Snapshot.capture(sim, view), sim, view)
+			change(frame)
+			table.insert(lines, serde.encode("json", frame))
+		else
+			table.insert(lines, Snapshot.capturePacked(sim, view, change))
+		end
 	end
 	local mapSheet, animSheet, vfxSheet = parsed.opts["map-sheet"], parsed.opts["anim-sheet"], parsed.opts["vfx-sheet"]
+	local viewportSheet = parsed.opts["viewport-sheet"]
 	local sheet = mapSheet or animSheet or vfxSheet or parsed.opts.sheet
 	local sheetCount = 0
-	for _, key in { "map-sheet", "anim-sheet", "vfx-sheet", "sheet" } do
+	for _, key in { "map-sheet", "anim-sheet", "vfx-sheet", "viewport-sheet", "sheet" } do
 		if parsed.opts[key] then sheetCount += 1 end
 	end
 	assert(sheetCount <= 1, "Choose one contact sheet per capture")
+	if viewportSheet then
+		local resolvedView = view or Snapshot.defaultView(sim)
+		local _, viewKind, clientIdx = Snapshot.resolveVM(sim, resolvedView)
+		if viewKind == "server" then
+			local msg = "--viewport-sheet requires a client view (got --view server)"
+			local summary = summarize(sim, parsed)
+			if parsed.opts.json then
+				emitJson({ ok = false, viewports = 0, totalViewports = 0, truncated = false, frames = 0, view = resolvedView, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
+			else
+				print("rbxsim capture: " .. msg)
+			end
+			return 1
+		end
+		local scenes = Snapshot.captureViewportScenes(sim, {
+			allViewports = parsed.opts["all-viewports"] == true,
+			client = clientIdx or 1,
+		})
+		if #scenes == 0 then
+			local msg = "no populated ViewportFrames found (pass --act to open preview UI or --all-viewports)"
+			local summary = summarize(sim, parsed)
+			if parsed.opts.json then
+				emitJson({ ok = false, viewports = 0, totalViewports = 0, truncated = false, frames = 0, view = resolvedView, viewportSheet = viewportSheet, errors = summary.errors, simGaps = summary.simGaps, error = msg })
+			else
+				print("rbxsim capture: " .. msg)
+			end
+			return 1
+		end
+		local maxVp = tonumber(parsed.opts.frames) or 16
+		local renderedVp = math.min(#scenes, math.max(1, maxVp))
+		local truncatedVp = #scenes > renderedVp
+		for _, scene in scenes do
+			table.insert(lines, serde.encode("json", scene))
+		end
+		fs.writeFile(framesPath, table.concat(lines, "\n") .. "\n")
+		ensureParent(viewportSheet)
+		local r = render(framesPath, {
+			viewportSheet = viewportSheet,
+			maxFrames = parsed.opts.frames,
+			width = width,
+			height = height,
+			highlightGeom = highlightGeom,
+		})
+		pcall(fs.removeFile, framesPath)
+		local summary = summarize(sim, parsed)
+		if parsed.opts.json then
+			emitJson({
+				ok = r.ok,
+				viewports = renderedVp,
+				totalViewports = #scenes,
+				truncated = truncatedVp,
+				frames = renderedVp * 4,
+				view = resolvedView,
+				viewportSheet = viewportSheet,
+				highlightGeom = highlightGeom,
+				errors = summary.errors,
+				simGaps = summary.simGaps,
+				error = if r.ok then nil else r.stderr,
+			})
+			return if r.ok then 0 else 1
+		end
+		printGaps(summary.simGaps)
+		if not r.ok then
+			print("render failed (exit " .. tostring(r.code) .. "):\n" .. r.stdout .. r.stderr)
+			return 1
+		end
+		print("[rbxsim] wrote " .. viewportSheet)
+		local truncNote = if truncatedVp then string.format(" (truncated from %d)", #scenes) else ""
+		print(string.format("[rbxsim] %d viewport(s) (%d turntable tiles)%s, %d error(s)", renderedVp, renderedVp * 4, truncNote, #summary.errors))
+		return 0
+	end
 	if mapSheet then
 		local vm = Snapshot.resolveVM(sim, view)
 		local cameras = Snapshot.computeMapCameras(vm.workspace)
@@ -1228,7 +1551,7 @@ function commands.capture(parsed): number
 		snap()
 		stepFor(sim, seconds, fps, snap)
 	end
-	fs.writeFile(framesPath, table.concat(lines, "\n") .. "\n")
+	fs.writeFile(framesPath, if highlightGeom then table.concat(lines, "\n") .. "\n" else Snapshot.PACKED .. table.concat(lines))
 
 	local png = parsed.opts.png or parsed.opts.out
 	for _, out in { png or "", sheet or "", parsed.opts.mp4 or "" } do ensureParent(out) end
@@ -1246,6 +1569,7 @@ function commands.capture(parsed): number
 		width = width,
 		height = height,
 		debugUi = parsed.opts["debug-ui"] == true,
+		highlightGeom = highlightGeom,
 		noTelemetry = parsed.opts["no-telemetry"] == true,
 	})
 	pcall(fs.removeFile, framesPath)
@@ -1301,8 +1625,7 @@ function commands.serve(parsed): number
 		reboot = function()
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed))
 		end,
-		-- Viewer "Snap" button: writes <project>/_preview/snap_<n>.png at the live viewport size.
-		onCapture = function(liveSim, view)
+		onCapture = function(liveSim, view, captureOpts)
 			local base = normProj
 			if fs.isFile(base) then
 				base = string.match(base, "^(.*)/[^/]*$") or "."
@@ -1316,7 +1639,16 @@ function commands.serve(parsed): number
 				n += 1
 			end
 			local outPath = string.format("%s/snap_%d.png", dir, n)
-			local res = captureOne(liveSim, outPath, { view = view })
+			local capOpts: any = { view = view }
+			if type(captureOpts) == "table" and captureOpts.highlightGeom == true then
+				capOpts.highlightGeom = true
+				if type(captureOpts.snapshot) == "table" then
+					local snapPath = string.gsub(outPath, "%.png$", "") .. string.format(".%08x.snapshot.json", math.random(0, 0x7ffffffe))
+					fs.writeFile(snapPath, serde.encode("json", captureOpts.snapshot))
+					capOpts.snapshot = snapPath
+				end
+			end
+			local res = captureOne(liveSim, outPath, capOpts)
 			if not res.ok then
 				error("snap render failed: " .. string.sub(tostring(res.stderr or ""), 1, 300))
 			end
@@ -1648,15 +1980,14 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 	end
 
 	local tempStage = nil
-	local tmp = toAbsolute(tempDir())
-	local tmpMap = tmp .. string.format("/rbxsim_sourcemap_%d_%d.json", os.time(), math.random(1000, 9999))
+	local tmpMap = runTemp() .. "/sourcemap.json"
 	local okExec, res = pcall(function()
 		local projectJson = fs.readFile(manifest)
 		local roots = collectProjectRoots(serde.decode("json", projectJson).tree, root)
 		local workDir = root
 		local candidates
 		if #overlays > 0 then
-			tempStage = tmp .. string.format("/rbxsim_stage_%d_%d", os.time(), math.random(1000, 9999))
+			tempStage = runTemp() .. "/stage"
 			fs.writeDir(tempStage)
 			-- Stage baseline project roots first, then overlay winners on top (authoritative
 			-- logicalPath from resolveOverlays handles src/ precedence and mapped $path roots).
@@ -1771,7 +2102,18 @@ local function runLuauAnalyze(projectPath: string, overlays: { string }, opts: a
 		for _, t in targets do
 			table.insert(args, t)
 		end
-		local an = process.exec(lsp, args, { cwd = workDir })
+		local child = process.create(lsp, args, { cwd = workDir })
+		local an, open = { stdout = "", stderr = "" }, 2
+		for _, name in { "stdout", "stderr" } do
+			task.spawn(function()
+				local ok, text = pcall(function() return child[name]:readToEnd() end)
+				an[name] = if ok then text else ""
+				open -= 1
+			end)
+		end
+		if opts.launched then opts.launched(child) end
+		an.ok = child:status().ok
+		while open > 0 do task.wait(0.01) end
 		local combined = an.stdout .. "\n" .. an.stderr
 		local parsed = parseDiagnostics(combined)
 		local prefix = pathKey(workDir:gsub("/+$", "")) .. "/"
@@ -1906,16 +2248,18 @@ local function devicePlan(parsed): { any }
 	return {}
 end
 
--- Audits client 1 as each planned device (touch/console rules on); returns audits + matrix rows.
-local function runDeviceAudits(sim: any, plan: { any }): ({ any }, { any })
-	local audits, matrix = Json.array(), Json.array()
+local function runDeviceAudits(sim: any, plan: { any }, geomOpts: any?): ({ any }, { any }, { any })
+	local audits, matrix, responsiveGeom = Json.array(), Json.array(), Json.array()
 	if #plan == 0 or #(sim.clients or {}) == 0 then
-		return audits, matrix
+		return audits, matrix, responsiveGeom
 	end
 	for _, device in plan do
-		local issues, state = sim:auditDevice(1, device.preset)
+		local issues, state, geom = sim:auditDevice(1, device.preset, if geomOpts then { auditGeometry = geomOpts } else nil)
 		Fingerprint.tagAuditIssues(device.label, issues)
 		table.insert(audits, { resolution = device.label, device = device.preset, issues = Json.array(issues) })
+		if geom and geom.viewportsPopulated > 0 then
+			table.insert(responsiveGeom, { resolution = device.label, device = device.preset, report = geom })
+		end
 		local counts, kinds = {}, Json.array()
 		for _, issue in issues do
 			counts[issue.kind] = (counts[issue.kind] or 0) + 1
@@ -1937,40 +2281,114 @@ local function runDeviceAudits(sim: any, plan: { any }): ({ any }, { any })
 			issues = Json.array(issues),
 		})
 	end
-	return audits, matrix
+	return audits, matrix, responsiveGeom
 end
 
-local function runAudits(sim, resolutions, mobileTouch, plan)
-	local audits = Json.array()
+local function runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
+	local audits, responsiveGeom = Json.array(), Json.array()
 	local total = 0
 	local client = sim.clients[1]
 	if client then
 		for _, r in resolutions do
 			local saved = if mobileTouch and r.w < 900 then client:getDeviceState() else nil
-			local ok, issues = pcall(function()
+			local ok, issues, geom = pcall(function()
 				if saved then
 					client:setInputMode("touch")
 					sim.scheduler:flushDeferred()
 				end
-				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h) })
+				return sim:auditUI(1, { viewport = Vector2.new(r.w, r.h), auditGeometry = geomOpts })
 			end)
 			if saved then client:restoreDeviceState(saved) end
 			sim.scheduler:flushDeferred()
 			if not ok then error(issues, 0) end
 			Fingerprint.tagAuditIssues(r.label, issues)
 			table.insert(audits, { resolution = r.label, issues = Json.array(issues) })
+			if geom and geom.viewportsPopulated > 0 then
+				table.insert(responsiveGeom, { resolution = r.label, report = geom })
+			end
 			total += #issues
 		end
 	end
-	local deviceAudits, matrix = runDeviceAudits(sim, plan)
+	local deviceAudits, matrix, deviceGeom = runDeviceAudits(sim, plan, geomOpts)
 	for _, audit in deviceAudits do
 		total += #audit.issues
 		table.insert(audits, audit)
 	end
-	return audits, matrix, total
+	for _, entry in deviceGeom do
+		table.insert(responsiveGeom, entry)
+	end
+	return audits, matrix, total, responsiveGeom
 end
 
-local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean): (any, { any }, { any })
+local function mergeResponsiveGeom(geomAudit: any, responsiveGeom: { any })
+	local seenKey = {}
+	local function findingKey(f)
+		return string.format("%s|%s|%s|%s|%s",
+			tostring(f.target or ""), tostring(f.kind or ""),
+			tostring(f.nameA or ""), tostring(f.nameB or ""), tostring(f.detail or ""))
+	end
+	for _, f in geomAudit.issues do
+		seenKey[findingKey(f)] = true
+	end
+	local respRows = Json.array()
+	for _, entry in responsiveGeom do
+		local rep = entry.report
+		local newErrors, newWarnings = 0, 0
+		for _, f in rep.issues do
+			local k = findingKey(f)
+			if not seenKey[k] then
+				seenKey[k] = true
+				local row = table.clone(f)
+				row.resolution = entry.resolution
+				table.insert(geomAudit.issues, row)
+				geomAudit.counts[f.kind] = (geomAudit.counts[f.kind] or 0) + 1
+				if f.severity == "error" then
+					geomAudit.errors += 1
+					newErrors += 1
+					geomAudit.ok = false
+				else
+					geomAudit.warnings += 1
+					newWarnings += 1
+				end
+				geomAudit.total += 1
+			end
+		end
+		table.insert(respRows, {
+			resolution = entry.resolution,
+			device = entry.device,
+			viewportsPopulated = rep.viewportsPopulated,
+			errors = rep.errors,
+			warnings = rep.warnings,
+			newErrors = newErrors,
+			newWarnings = newWarnings,
+			cameraUnavailable = rep.cameraUnavailable,
+		})
+	end
+	geomAudit.responsiveViewports = respRows
+	local budgetPart = if (geomAudit.skippedBudget or 0) > 0 then string.format(", budget_skip=%d", geomAudit.skippedBudget) else ""
+	geomAudit.summary = string.format(
+		"%d checked (%d unsupported, %d parked, %d vp_skip, %d no_cam%s), viewports=%d/%d (visible=%d), %d errors, %d warnings",
+		geomAudit.checked or 0,
+		geomAudit.unsupported or 0,
+		geomAudit.skippedParked or 0,
+		geomAudit.skippedViewport or 0,
+		geomAudit.cameraUnavailable or 0,
+		budgetPart,
+		geomAudit.viewportsPopulated or 0,
+		geomAudit.viewportsTotal or 0,
+		geomAudit.viewportsVisible or 0,
+		geomAudit.errors or 0,
+		geomAudit.warnings or 0
+	)
+	Json.array(geomAudit.issues)
+	Json.array(geomAudit.targets)
+	for _, t in geomAudit.targets do
+		Json.array(t.findings)
+	end
+	Fingerprint.tagGeomIssues(geomAudit.issues)
+end
+
+local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, players: number, fps: number, seconds: number, resolutions: { any }, mobileTouch: boolean, noTelemetry: boolean, geomOpts: any?): (any, { any }, { any }, { any }?)
 	local baseParsed = {
 		opts = parsed.opts,
 		lists = (function()
@@ -1995,10 +2413,13 @@ local function bootAndAuditBaseline(SimWorld: any, projectPath: string, parsed, 
 		error("baseline --act failed: " .. tostring(baseAct.error or "unknown error"), 0)
 	end
 	sim:endMeasuredWindow()
-	local audits = runAudits(sim, resolutions, mobileTouch, devicePlan(parsed))
+	local geomAudit = if geomOpts then sim:auditGeometry(geomOpts) else nil
+	if geomAudit then geomAudit._serverReport = nil end
+	local audits, _, _, responsiveGeom = runAudits(sim, resolutions, mobileTouch, devicePlan(parsed), geomOpts)
+	if geomAudit then mergeResponsiveGeom(geomAudit, responsiveGeom) end
 	local waits = loadAgentTools().pendingWaits(sim)
 	Fingerprint.tagWaits(waits)
-	return sim, audits, waits
+	return sim, audits, waits, if geomAudit then geomAudit.issues else nil
 end
 
 -- Builds an in-memory baseline set (fingerprint -> entry) from tagged audits and waits.
@@ -2028,8 +2449,8 @@ local function findSyntaxErrors(sim: any): { any }
 		end
 		local source = if seen then nil else field(inst, "Source")
 		if type(source) == "string" and source ~= "" then
-			local ok, err = pcall(luau.compile, source)
-			if not ok then
+			local compiled, err = Bytecode.get(source)
+			if not compiled then
 				local line, message = string.match(tostring(err), "(%d+): ([^\n]+)")
 				local rel = if path:sub(1, #sim.project.root + 1) == sim.project.root .. "/" then path:sub(#sim.project.root + 2) else path
 				table.insert(out, { path = rel, line = tonumber(line), message = message or tostring(err) })
@@ -2038,6 +2459,29 @@ local function findSyntaxErrors(sim: any): { any }
 	end
 	table.sort(out, function(a, b) return a.path < b.path end)
 	return out
+end
+
+local unfinishedAnalysis = nil
+local function startLuauAnalyze(projectPath: string, overlays: { string }, opts: any): () -> any
+	local state: any = {}
+	opts.launched = function(child) state.child = child end
+	unfinishedAnalysis = state
+	task.spawn(function()
+		state.ok, state.result = pcall(runLuauAnalyze, projectPath, overlays, opts)
+		state.done = true
+	end)
+	while not (state.child or state.done) do task.wait(0.01) end
+	if state.done and not state.ok then
+		unfinishedAnalysis = nil
+		error(state.result, 0)
+	end
+	task.wait(0.05)
+	return function()
+		while not state.done do task.wait(0.01) end
+		unfinishedAnalysis = nil
+		if not state.ok then error(state.result, 0) end
+		return state.result
+	end
 end
 
 local function countStartedScripts(sim: any): number
@@ -2109,7 +2553,7 @@ function commands.gate(parsed): number
 	if parsed.opts.isolate == true and parsed.opts["_isolated-worker"] ~= true then
 		local baseDiag = parsed.opts["_diag-dir"]
 		if not baseDiag or baseDiag == "" then
-			baseDiag = tempDir()
+			baseDiag = runTemp()
 		end
 		local runDir = string.gsub(normalize(baseDiag), "/+$", "")
 			.. string.format("/rbxsim_diag_%d_%d", os.time(), math.random(10000, 99999))
@@ -2136,12 +2580,13 @@ function commands.gate(parsed): number
 		table.insert(workerArgs, "--_isolated-worker")
 		table.insert(workerArgs, "--_diag-dir")
 		table.insert(workerArgs, runDir)
-		local okExec, res = pcall(runLimited, luneExecutable(), workerArgs, { RBXSIM_ROOT = rbxsimRoot }, timeoutSeconds())
+		local doneMarker = runDir .. "/done.marker"
+		local okExec, res = pcall(runLimited, luneExecutable(), workerArgs, { RBXSIM_ROOT = rbxsimRoot }, timeoutSeconds(),
+			function() return fs.isFile(doneMarker) end)
 		if not okExec then
 			pcall(removeRecursive, runDir)
 			error("failed to launch isolated worker: " .. tostring(res), 0)
 		end
-		local doneMarker = runDir .. "/done.marker"
 		local crashed = not fs.isFile(doneMarker)
 		local crashReport: any = nil
 		if crashed then
@@ -2240,11 +2685,16 @@ function commands.gate(parsed): number
 
 	local runAnalyze = parsed.opts.analyze == true or parsed.opts["strict-analyze"] == true
 	local analyzeResult = { ran = false, ok = true, status = "no_targets", scope = "all", warnings = 0, errorCount = 0, warningCount = 0, baselineIgnored = 0, diagnostics = Json.array(), errors = Json.array(), output = "" }
+	local waitForAnalyze = nil
 	if runAnalyze then
-		analyzeResult = runLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
+		waitForAnalyze = startLuauAnalyze(projectPath, parsed.lists.overlay or {}, {
 			scope = analyzeScope, luauLsp = parsed.opts["luau-lsp"], strictAnalyze = parsed.opts["strict-analyze"],
 			allowMissingAnalyzer = parsed.opts["allow-missing-analyzer"] == true,
 		})
+		if strictPerf or parsed.opts["max-avg-step-ms"] or parsed.opts["diff-overlay"] then
+			analyzeResult = waitForAnalyze()
+			waitForAnalyze = nil
+		end
 	end
 
 	local started = os.clock()
@@ -2265,11 +2715,21 @@ function commands.gate(parsed): number
 	local actResult = applyActions(sim, parsed, fps, { noTelemetry = noTelemetry })
 
 	local measured = sim:endMeasuredWindow()
-	local mapAudit = if parsed.opts["audit-map"] or parsed.opts["strict-map"] then sim:auditMap() else nil
+	local wantGeom = parsed.opts["audit-geometry"] == true or parsed.opts["strict-geometry"] == true
+	local geomOpts = if wantGeom then {
+		maxParts = if parsed.opts["geom-budget"] then tonumber(parsed.opts["geom-budget"]) else nil,
+		allViewports = parsed.opts["all-viewports"] == true,
+	} else nil
+	local geomAudit = if wantGeom then sim:auditGeometry(geomOpts) else nil
+	local serverGeomReport = if geomAudit then geomAudit._serverReport else nil
+	if geomAudit then geomAudit._serverReport = nil end
+	local mapAudit = if parsed.opts["audit-map"] or parsed.opts["strict-map"]
+		then sim:auditMap(if serverGeomReport then { geomReport = serverGeomReport } else nil) else nil
 	local vfxAudit = if parsed.opts["audit-vfx"] then sim:auditVfx({ maxFrameInstances = maxInstances }) else nil
 	if mapAudit then Json.array(mapAudit.issues) end
 	if vfxAudit then Json.array(vfxAudit.issues) end
-	local audits, deviceMatrix, totalUiIssues = runAudits(sim, resolutions, mobileTouch, plan)
+	local audits, deviceMatrix, totalUiIssues, responsiveGeom = runAudits(sim, resolutions, mobileTouch, plan, geomOpts)
+	if geomAudit then mergeResponsiveGeom(geomAudit, responsiveGeom) end
 
 	local summary = summarize(sim, parsed)
 	local syntaxErrors = findSyntaxErrors(sim)
@@ -2308,10 +2768,11 @@ function commands.gate(parsed): number
 
 	-- Baseline resolution (--baseline none|boot|FILE|auto-discovered).
 	local baselineSet, baselineSource = nil, nil
-	local baseSim, baseAudits, baseWaits = nil, nil, nil
+	local baseSim, baseAudits, baseWaits, baseGeom = nil, nil, nil, nil
 	local function ensureBaselineSim()
 		if baseSim then return end
-		baseSim, baseAudits, baseWaits = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resolutions, mobileTouch, noTelemetry)
+		baseSim, baseAudits, baseWaits, baseGeom = bootAndAuditBaseline(SimWorld, projectPath, parsed, players, fps, seconds, resolutions, mobileTouch, noTelemetry,
+			if parsed.opts.baseline == "boot" then geomOpts else nil)
 	end
 	local baselineFile = parsed.opts.baseline
 	if baselineFile == "none" then
@@ -2322,6 +2783,7 @@ function commands.gate(parsed): number
 		end
 		ensureBaselineSim()
 		baselineSet = baselineSetFrom(baseAudits, baseWaits)
+		if baseGeom then baselineSet.geom = Fingerprint.index(baseGeom) end
 		baselineSource = "boot"
 	elseif baselineFile then
 		local normBase = normalize(baselineFile)
@@ -2332,7 +2794,7 @@ function commands.gate(parsed): number
 		if not parsedBaseline then
 			error(berr, 0)
 		end
-		baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+		baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits, geom = parsedBaseline.geom }
 		baselineSource = normBase:match("[^/]+$") or normBase
 	else
 		local _, projectRoot = ProjectLoader.resolveProjectManifest(projectPath)
@@ -2342,7 +2804,7 @@ function commands.gate(parsed): number
 			if not parsedBaseline then
 				error(berr, 0)
 			end
-			baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits }
+			baselineSet = { ui = parsedBaseline.ui, waits = parsedBaseline.waits, geom = parsedBaseline.geom }
 			baselineSource = "auto"
 		end
 	end
@@ -2374,6 +2836,16 @@ function commands.gate(parsed): number
 		end
 	end
 
+	local geomPartition = if geomAudit
+		then Fingerprint.partition(geomAudit.issues, baselineSet and baselineSet.geom or {})
+		else nil
+	local newGeomErrors = 0
+	if geomPartition then
+		for _, finding in geomPartition.new do
+			if finding.severity == "error" then newGeomErrors += 1 end
+		end
+	end
+
 	if writeBaseline then
 		local normOut = normalize(writeBaseline)
 		local parent = normOut:match("^(.*)/[^/]+$")
@@ -2381,7 +2853,7 @@ function commands.gate(parsed): number
 			fs.writeDir(parent)
 		end
 		local meta = { project = projectPath, devicePlan = Json.array(plan), resolutions = resSpec, seconds = seconds, generatedAt = os.time() }
-		fs.writeFile(normOut, Fingerprint.serializeBaseline(meta, audits, waits))
+		fs.writeFile(normOut, Fingerprint.serializeBaseline(meta, audits, waits, if geomAudit then geomAudit.issues else nil))
 	end
 
 	local prof = summary.profile
@@ -2427,10 +2899,15 @@ function commands.gate(parsed): number
 		-- Snapshots are taken in order while the client changes device; rendering them is independent work
 		-- (20s a frame on a big map), so it runs afterwards in parallel.
 		local jobs = {}
+		local highlightGeom = parsed.opts["highlight-geom"] == true
 		local function capture(name, preset, row)
 			local entry = { name = name, path = outDir .. "/" .. name, ok = false, device = preset, stderr = "not rendered" }
 			table.insert(captures, entry)
-			table.insert(jobs, { entry = entry, row = row, snapshot = writeSnapshot(sim, entry.path, "client:1") })
+			table.insert(jobs, {
+				entry = entry,
+				row = row,
+				snapshot = writeSnapshot(sim, entry.path, "client:1", false, { highlightGeom = highlightGeom, geomReport = geomAudit }),
+			})
 			return entry
 		end
 		-- Only client 1 changes. The server and all other clients keep their viewports.
@@ -2475,7 +2952,7 @@ function commands.gate(parsed): number
 				while jobs[nextJob] do
 					local job = jobs[nextJob]
 					nextJob += 1
-					local r = captureOne(nil, job.entry.path, { snapshot = job.snapshot, noTelemetry = noTelemetry })
+					local r = captureOne(nil, job.entry.path, { snapshot = job.snapshot, noTelemetry = noTelemetry, highlightGeom = highlightGeom })
 					job.entry.ok, job.entry.code, job.entry.stderr = r.ok, r.code, if r.ok then nil else r.stderr
 					if r.ok and job.row then job.row.capture = job.entry.path end
 				end
@@ -2508,6 +2985,7 @@ function commands.gate(parsed): number
 		})
 	end
 
+	if waitForAnalyze then analyzeResult = waitForAnalyze() end
 	local gaps = Json.array(sim:getSimGaps())
 	local failReasons = Json.array()
 	for _, capture in captures do
@@ -2515,6 +2993,12 @@ function commands.gate(parsed): number
 	end
 	if mapAudit and parsed.opts["strict-map"] and #mapAudit.issues > 0 then
 		table.insert(failReasons, "strictMap:" .. #mapAudit.issues)
+	end
+	if parsed.opts["strict-geometry"] and not skipStrictUiWait and newGeomErrors > 0 then
+		table.insert(failReasons, "strictGeometry:" .. newGeomErrors)
+	end
+	if parsed.opts["strict-geometry"] and not skipStrictUiWait and geomAudit and geomAudit.truncated then
+		table.insert(failReasons, "geometryTruncated:" .. tostring(geomAudit.skippedBudget or 0))
 	end
 	for _, finding in perfFlagsStructured do
 		if finding.severity ~= "error" then continue end
@@ -2549,7 +3033,7 @@ function commands.gate(parsed): number
 	if #syntaxErrors > 0 then
 		table.insert(failReasons, string.format("syntax:%d", #syntaxErrors))
 	end
-	if countStartedScripts(sim) == 0 and not (mapAudit or runAnalyze or probeResult or scenarioResult or actResult) then
+	if countStartedScripts(sim) == 0 and not (mapAudit or geomAudit or runAnalyze or probeResult or scenarioResult or actResult) then
 		table.insert(failReasons, "nothingTested: no Script or LocalScript ran")
 	end
 	if strictUi and not skipStrictUiWait and #uiPartition.new > 0 then
@@ -2593,6 +3077,7 @@ function commands.gate(parsed): number
 			simGaps = gaps,
 			mapAudit = mapAudit,
 			vfxAudit = vfxAudit,
+			geomAudit = geomAudit,
 			act = actResult,
 			errors = summary.errors,
 			syntaxErrors = syntaxErrors,
@@ -2612,6 +3097,9 @@ function commands.gate(parsed): number
 				source = baselineSource,
 				ui = { new = #uiPartition.new, known = #uiPartition.known, fixed = #uiPartition.fixed, unexamined = #(uiPartition.unexamined or {}) },
 				waits = { new = #waitPartition.new, known = #waitPartition.known, fixed = #waitPartition.fixed, unexamined = #(waitPartition.unexamined or {}) },
+				geom = if geomPartition
+					then { new = #geomPartition.new, baseline = #geomPartition.known, resolved = #geomPartition.fixed, newErrors = newGeomErrors }
+					else nil,
 			},
 			failReasons = failReasons,
 			fuzz = fuzzResult,
@@ -2639,6 +3127,33 @@ function commands.gate(parsed): number
 			local m = vfxAudit.metrics
 			print(string.format("    instances=%d BulkMoveTo=%d (%d parts) highlights=%d enabled=%d particles=%d",
 				m.instancesCreated, m.bulkMoveCalls, m.bulkMoveParts, m.residentHighlights, m.enabledHighlights, m.activeParticles))
+		end
+		if geomAudit then
+			print("  geom: " .. geomAudit.summary)
+			local c = geomAudit.counts or {}
+			print(string.format("    z_coplanar=%d z_trans=%d dup=%d buried=%d clip=%d turntable=%d viewport=%d hidden=%d",
+				c.z_fight_coplanar or 0, c.z_fight_transparent or 0, c.duplicate_part or 0,
+				c.buried_dead or 0, c.component_clip or 0, c.turntable_clip or 0,
+				c.viewport_precision or 0, geomAudit.hiddenFlicker or 0))
+			print(string.format("  geom-baseline: new=%d, baseline=%d, resolved=%d, newErrors=%d",
+				#geomPartition.new, #geomPartition.known, #geomPartition.fixed, newGeomErrors))
+			local ordered = {}
+			for _, f in geomPartition.new do
+				if f.severity == "error" then table.insert(ordered, f) end
+			end
+			for _, f in geomPartition.new do
+				if f.severity ~= "error" then table.insert(ordered, f) end
+			end
+			local shown = 0
+			for _, f in ordered do
+				shown += 1
+				if shown > 20 then
+					print(string.format("    ... (+%d more geom issues; use --json for full list)", #ordered - 20))
+					break
+				end
+				local resTag = if f.resolution then " @" .. f.resolution else ""
+				print(string.format("    %s [%s]%s %s: %s", f.severity, f.kind, resTag, tostring(f.target or f.path), f.detail))
+			end
 		end
 		if probeResult then
 			print(string.format("  probe: %s (%s, %.1fms)",
@@ -3289,14 +3804,27 @@ local function main(): number
 	if parsed.opts["_isolated-worker"] == true and diagDir and diagDir ~= "" then
 		pcall(fs.writeFile, diagDir .. "/done.marker", if success then "ok" else "error")
 	end
-	if not success then reportError(code) end
+	if not success then
+		if unfinishedAnalysis then
+			pcall(function() unfinishedAnalysis.child:kill() end)
+			while not unfinishedAnalysis.done do task.wait(0.01) end
+		end
+		reportError(code)
+	end
 	if bootedWorld and not parsed.opts.json and not (success and code <= 0) then
 		print(string.format("replay with the same clock: --epoch %d", runEpoch))
 	end
 	return if success then code else 1
 end
 
-local exitCode = main()
+local finished, exitCode = pcall(main)
+if not finished then pcall(stdio.ewrite, tostring(exitCode) .. "\n") end
+if runFolder and (not finished or exitCode >= 0) then pcall(fs.removeDir, runFolder) end
+if not finished then process.exit(1) end
 if exitCode >= 0 then
+	if ownDoneFile and fs.isFile(ownDoneFile) then
+		local ok, err = pcall(fs.writeFile, ownDoneFile, "done")
+		if not ok then pcall(stdio.ewrite, string.format("rbxsim: cannot write %s: %s\n", ownDoneFile, tostring(err))) end
+	end
 	process.exit(if table.find(process.args, "--_supervised") then exitCode + DONE else exitCode)
 end

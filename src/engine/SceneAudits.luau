@@ -2,11 +2,20 @@
 -- Read-only scene checks except for explicitly stepping a live animation.
 local D = require("../core/Datatypes")
 local Physics = require("./Physics")
+local GeomAudit = require("./GeomAudit")
 local V, CF = D.Vector3, D.CFrame
 local SceneAudits = {}
 
 local function descendants(root)
 	return if root._rawDescendants then root:_rawDescendants() else root:GetDescendants()
+end
+
+local function rawChildren(inst)
+	if type(inst) == "table" then
+		local ch = rawget(inst, "__children")
+		if type(ch) == "table" then return ch end
+	end
+	return inst:GetChildren()
 end
 
 local function report(metrics)
@@ -227,16 +236,25 @@ local function overlapArea(a, b)
 end
 
 local function hasBoxFaces(p)
-	if p:IsA("WedgePart") or p:IsA("CornerWedgePart") then return false end
+	if p:IsA("WedgePart") or p:IsA("CornerWedgePart") or p:IsA("MeshPart") or p:IsA("PartOperation") or p:IsA("TrussPart") then
+		return false
+	end
 	if p:IsA("Part") and p.Shape ~= D.Enum.PartType.Block then return false end
-	for _, child in p:GetChildren() do
-		if child:IsA("SpecialMesh") then
-			local kind = child.MeshType.Name
-			if kind ~= "Brick" and kind ~= "Block" then return false end
+	for _, child in rawChildren(p) do
+		if child:IsA("DataModelMesh") then
+			if child:IsA("BlockMesh") then
+				continue
+			elseif child:IsA("SpecialMesh") then
+				local kind = child.MeshType.Name
+				if kind ~= "Brick" and kind ~= "Block" then return false end
+			else
+				return false
+			end
 		end
 	end
 	return true
 end
+SceneAudits.hasBoxFaces = hasBoxFaces
 
 local function faces(p)
 	local cf, s = p.CFrame,p.Size/2
@@ -403,13 +421,51 @@ function SceneAudits.auditMap(workspace, physics, opts)
 			if p ~= other and rank[other] then return other end
 		end
 	end
+	local useLegacy = opts.legacyCoplanar == true
+	local fullGeom = opts.geomAudit == true
+	if not useLegacy then
+		local gRep = opts.geomReport
+		if not gRep then
+			local gOpts = {
+				mode = "world",
+				allowSunkSupport = true,
+				detectUntaggedClips = fullGeom,
+				maxParts = opts.maxParts,
+				gap = opts.gap,
+				skipParked = opts.skipParked,
+			}
+			local solids, stats = GeomAudit.fromInstances(workspace, gOpts)
+			gRep = GeomAudit.audit(solids, gOpts)
+			gRep.skippedParked = stats.skippedParked
+			gRep.skippedViewport = stats.skippedViewport
+			gRep.skippedBudget = stats.skippedBudget
+		end
+		m.unsupportedGeometry = gRep.unsupported or 0
+		m.skippedParked = gRep.skippedParked or 0
+		m.skippedViewport = gRep.skippedViewport or 0
+		for _, f in gRep.findings do
+			if fullGeom then
+				issue(result, f.kind, f.severity, f.nameA or workspace, f.detail)
+			elseif f.kind == "z_fight_coplanar" or f.kind == "z_fight_transparent" then
+				issue(result, "z_fighting", "warning", f.nameA or workspace, f.detail)
+			elseif f.kind == "duplicate_part" then
+				local sA = gRep.solids and f.a and gRep.solids[f.a]
+				if not sA or (sA.shape ~= "ball" and sA.shape ~= "other") then
+					issue(result, "z_fighting", "warning", f.nameA or workspace, f.detail)
+				end
+			end
+		end
+	end
 	for i, p in parts do
 		local touching = false
 		local nearby = physics:getPartBoundsInBox(workspace,p.CFrame,p.Size+V.one*0.4,{__auditGeometry=true})
 		for _, q in nearby do
 			if q == p or not rank[q] then continue end
-			if q.Anchored then touching = true end
-			if rank[q] <= i or p.Transparency >= 0.5 or q.Transparency >= 0.5 then continue end
+			if q.Anchored then
+				touching = true
+				if not useLegacy then break end
+			end
+			if not useLegacy or rank[q] <= i or p.Transparency >= 0.5 or q.Transparency >= 0.5 then continue end
 			local a,b = partFaces(p),partFaces(q)
 			local area = a and b and coincident(a,b)
 			if area then
@@ -506,6 +562,10 @@ function SceneAudits.auditVfx(world, opts)
 	view(world.server or world,"server")
 	for i, client in world.clients or {} do view(client,"client:"..i) end
 	return finish(result,string.format("%d active particles, %d resident Highlights across views",m.activeParticles,m.residentHighlights))
+end
+
+function SceneAudits.auditGeometry(world, opts)
+	return GeomAudit.auditWorld(world, opts)
 end
 
 return SceneAudits

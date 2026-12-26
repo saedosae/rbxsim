@@ -229,12 +229,12 @@ local function luneExecutable(): string
 	return lunePath :: string
 end
 
-local function runCli(args: { string })
+local function runCli(args: { string }, temp: string?)
 	local full = { "run", ROOT .. "/src/cli.luau", "--" }
 	for _, a in args do
 		table.insert(full, a)
 	end
-	return process.exec(luneExecutable(), full, { env = { RBXSIM_ROOT = ROOT } })
+	return process.exec(luneExecutable(), full, { env = { RBXSIM_ROOT = ROOT, TEMP = temp } })
 end
 
 return function(t)
@@ -1083,6 +1083,9 @@ return function(t)
 			t.eq(page.statusCode, 200)
 			t.contains(page.headers["content-type"], "text/html")
 			t.contains(string.lower(page.body), "<html")
+			t.contains(page.body, 'id="btnGeomHighlight"')
+			t.contains(page.body, '"&geom=1"')
+			t.contains(page.body, '"?geom=1"')
 
 			-- state
 			local res, state = request("GET", url .. "/api/state")
@@ -1110,8 +1113,22 @@ return function(t)
 			t.eq(snap.version, 2)
 			t.eq(snap.meta.view, "client:1")
 			t.eq(snap.meta.viewport, { 1280, 720 })
+			t.eq(snap.geomOverlay, nil)
+			local geomRes, geomSnap = request("GET", url .. "/api/snapshot?view=client:1&geom=1")
+			t.eq(geomRes.statusCode, 200)
+			t.eq(geomSnap.meta, snap.meta)
+			t.eq(#geomSnap.parts, #snap.parts)
+			t.eq(type(geomSnap.geomOverlay.gap), "number")
+			t.eq(type(geomSnap.geomOverlay.componentClipParts), "table")
+			t.eq(type(geomSnap.geomOverlay.turntableClipParts), "table")
+			local _, serverGeom = request("GET", url .. "/api/snapshot?view=server&geom=true")
+			t.eq(serverGeom.meta.view, "server")
+			t.ok(serverGeom.geomOverlay)
+			local _, disabledGeom = request("GET", url .. "/api/snapshot?view=client:1&geom=0")
+			t.eq(disabledGeom.geomOverlay, nil)
 			local _, serverSnap = request("GET", url .. "/api/snapshot?view=server")
 			t.eq(serverSnap.meta.view, "server")
+			t.eq(serverSnap.geomOverlay, nil)
 			t.ok(#serverSnap.parts >= 4)
 			local _, tree = request("GET", url .. "/api/tree?view=server&root=DataModel&depth=1")
 			t.eq(tree.className, "DataModel")
@@ -1401,19 +1418,15 @@ return function(t)
 		local png = root .. "/shot.png"
 		local sheet = root .. "/sheet.png"
 		local ok, err = pcall(function()
-			local result = runCli({ "capture", root, "--seconds", "0.4", "--fps", "10", "--png", png, "--sheet", sheet, "--cols", "2" })
+			local result = runCli({ "capture", root, "--seconds", "0.4", "--fps", "10", "--png", png, "--sheet", sheet, "--cols", "2" }, root .. "/temp")
 			t.eq(result.code, 0, result.stdout .. result.stderr)
 			t.ok(fs.isFile(png) and #fs.readFile(png) > 1024, "PNG written")
 			t.ok(fs.isFile(sheet) and #fs.readFile(sheet) > 1024, "contact sheet written")
 			t.contains(result.stdout, "wrote")
-			local temp = normalize(process.env.TEMP or ".")
-			local leftovers = 0
-			for _, name in fs.readDir(temp) do
-				if string.find(name, "^rbxsim_frames_%d+%.jsonl$") then
-					leftovers += 1
-				end
-			end
-			t.eq(leftovers, 0, "temporary frames.jsonl removed")
+			t.eq(#fs.readDir(root .. "/temp/rbxsim-runs"), 0, "temporary frames removed")
+			local late = runCli({ "capture", root, "--seconds", "20", "--fps", "30", "--mp4", root .. "/long.mp4", "--timeout", "6" }, root .. "/late")
+			t.eq(late.code, 1, late.stdout .. late.stderr)
+			t.eq({ #fs.readDir(root .. "/late"), #fs.readDir(root .. "/late/rbxsim-runs") }, { 1, 0 }, "nothing left of a video that ran out of time")
 		end)
 		pcall(fs.removeDir, root)
 		if not ok then
@@ -1718,6 +1731,7 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		})
 		local live = SimWorld.boot(root, { players = 1 })
 		local capturedCount = 0
+		local captureOptions
 		local server = Server.start(live, {
 			port = 0,
 			fps = 30,
@@ -1726,8 +1740,9 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			reboot = function()
 				return SimWorld.boot(root, { players = 1 })
 			end,
-			onCapture = function(_, view)
+			onCapture = function(_, view, options)
 				capturedCount += 1
+				captureOptions = options
 				return root .. "/_preview/snap_" .. tostring(capturedCount) .. "_" .. tostring(view) .. ".png"
 			end,
 		})
@@ -1738,6 +1753,18 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			t.eq(capRes.statusCode, 200)
 			t.eq(capBody.ok, true)
 			t.contains(capBody.path, "snap_1_")
+			t.eq(captureOptions, nil)
+			local queryCapture = request("POST", server.url .. "/api/control?geom=1", { action = "capture" })
+			t.eq(queryCapture.statusCode, 200)
+			t.eq(captureOptions.highlightGeom, true)
+			t.eq(captureOptions.snapshot.meta.view, "client:1")
+			t.ok(captureOptions.snapshot.geomOverlay)
+			local queryOptions = captureOptions
+			local bodyCapture = request("POST", server.url .. "/api/control", { action = "capture", highlightGeom = true })
+			t.eq(bodyCapture.statusCode, 200)
+			t.ok(captureOptions ~= queryOptions)
+			t.eq(captureOptions.highlightGeom, true)
+			t.ok(captureOptions.snapshot.geomOverlay)
 
 			fs.writeFile(root .. "/src/server/Scene.server.luau", SCENE .. "\nworkspace:SetAttribute('Tag', 2)")
 			local stAfter
@@ -2580,6 +2607,56 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 			t.ok(big.TextBounds.X > short.TextBounds.X * 1.5 and big.TextBounds.Y > short.TextBounds.Y)
 			t.eq(short.TextFits, true)
 			t.eq(get(client, "T.Crammed").TextFits, false)
+		end)
+	end)
+
+	t.test("a label that sizes itself to its text always fits it, whatever its UIScale", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local wrong = sim.clients[1]:eval([[
+				local gui = Instance.new("ScreenGui") gui.Parent = game.Players.LocalPlayer.PlayerGui
+				local wrong = {}
+				for _, font in { "GothamBold", "FredokaOne", "Legacy" } do for _, auto in { "XY", "Y" } do for _, wrapped in { true, false } do
+					if auto == "Y" and not wrapped then continue end -- a fixed width can be too narrow
+					for _, own in { 0.5, 0.8, 0.9, 1, 1.1, 1.5 } do for _, outer in { 1, 0.7 } do for _, pad in { 0, 7 } do
+						local frame = Instance.new("Frame") frame.Size = UDim2.fromOffset(600, 400) frame.Parent = gui
+						Instance.new("UIScale", frame).Scale = outer
+						local l = Instance.new("TextLabel") l.Font = Enum.Font[font] l.TextSize = 20 l.Text = "Buy 3 more coins now" l.TextWrapped = wrapped
+						l.Size = UDim2.fromOffset(if auto == "Y" then 260 else 0, 0) l.AutomaticSize = Enum.AutomaticSize[auto]
+						Instance.new("UIScale", l).Scale = own
+						local p = Instance.new("UIPadding", l) p.PaddingLeft = UDim.new(0, pad) p.PaddingTop = UDim.new(0, pad)
+						l.Parent = frame
+						if not l.TextFits then table.insert(wrong, table.concat({ font, auto, tostring(wrapped), own, outer, pad }, " ")) end
+						frame:Destroy()
+					end end end
+				end end end
+				return table.concat(wrong, "; ")
+			]])
+			t.eq(wrong, "")
+		end)
+	end)
+
+	t.test("Font and FontFace follow each other", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local client = sim.clients[1]
+			ui(client, [[
+				local label = new("TextLabel", { Name = "Label", Text = "OWNED", TextSize = 26, Font = Enum.Font.GothamBold, Size = UDim2.fromOffset(200, 40) })
+				_G.family = label.FontFace.Family
+				label.FontFace = Font.fromEnum(Enum.Font.FredokaOne)
+			]])
+			t.contains(client:eval("return _G.family"), "GothamSSm")
+			t.eq(get(client, "T.Label").Font.Name, "FredokaOne")
+			client:eval("game.Players.LocalPlayer.PlayerGui.T.Label.FontFace = Font.new('rbxassetid://1')")
+			t.eq(get(client, "T.Label").Font.Name, "Unknown")
+			client:eval([[
+				local label = game.Players.LocalPlayer.PlayerGui.T.Label
+				local other = Instance.new("TextLabel")
+				other.Name, other.Font, other.Parent = "Other", Enum.Font.GothamBold, label.Parent
+				other.Font = label.Font
+			]])
+			t.eq(get(client, "T.Other").Font.Name, "GothamBold")
+			t.contains(client:eval("return game.Players.LocalPlayer.PlayerGui.T.Other.FontFace.Family"), "GothamSSm")
 		end)
 	end)
 
