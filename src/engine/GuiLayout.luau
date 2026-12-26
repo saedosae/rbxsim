@@ -266,6 +266,7 @@ function GuiLayout.new()
 	self._owner = setmetatable({}, { __mode = "kv" }) -- descendant -> ScreenGui it was solved under
 	self._counts = setmetatable({}, { __mode = "k" })
 	self._partial = setmetatable({}, { __mode = "k" }) -- ScreenGui -> geometry measured so far without solving the screen
+	self._known = setmetatable({}, { __mode = "kv" }) -- GuiObject or layout -> the _partial entry it was last read from
 	return self
 end
 
@@ -289,9 +290,24 @@ end
 local THROWING_PROPS = { ZIndex = true, LayoutOrder = true, DisplayOrder = true, MinSize = true, MaxSize = true }
 local canThrow = false
 
+function GuiLayout:_dropPartial(sg: any)
+	local partial = self._partial[sg]
+	if partial then
+		partial.key = nil
+		self._partial[sg] = nil
+	end
+end
+
+function GuiLayout:_dropPartials()
+	for _, partial in self._partial do
+		partial.key = nil
+	end
+	table.clear(self._partial)
+end
+
 function GuiLayout:_dirtyScreen(sg: any)
 	self._screenCache[sg] = nil
-	self._partial[sg] = nil
+	self:_dropPartial(sg)
 	table.clear(self._cache) -- reassembly is cheap; other screens stay solved
 end
 
@@ -312,16 +328,16 @@ function GuiLayout:invalidate(inst: any?, propKey: string?, oldParent: any?)
 	if inst == nil then
 		table.clear(self._cache)
 		table.clear(self._screenCache)
-		table.clear(self._partial)
+		self:_dropPartials()
 		return
 	end
 	if propKey == nil or propKey == "Parent" then
 		-- _owner only knows the screens of full solves.
 		local left = if oldParent then screenOf(oldParent) else nil
 		if oldParent == nil then
-			table.clear(self._partial)
+			self:_dropPartials()
 		elseif left then
-			self._partial[left] = nil
+			self:_dropPartial(left)
 		end
 	else
 		if NON_LAYOUT_PROPS[propKey] then
@@ -1394,7 +1410,12 @@ local function boxOf(partial: any, sg: any, obj: any): any?
 	if not ctx then
 		return nil
 	end
-	return partial.boxes[obj] or keepBox(partial, ctx, obj, placeObject(obj, ctx))
+	box = partial.boxes[obj]
+	if box == nil and ctx.listed then
+		partial.stale = true
+		return nil
+	end
+	return box or keepBox(partial, ctx, obj, placeObject(obj, ctx))
 end
 
 insideOf = function(partial: any, sg: any, container: any): any?
@@ -1423,7 +1444,6 @@ insideOf = function(partial: any, sg: any, container: any): any?
 		end
 		ctx = { x = x, y = y, w = w, h = h, scale = scale, rot = box.absRot }
 	end
-	partial.insides[container] = ctx
 	if parts.layout then
 		local objects = parts.objects
 		local xs, ys, ws, hs, scales, inners = {}, {}, {}, {}, {}, {}
@@ -1434,19 +1454,25 @@ insideOf = function(partial: any, sg: any, container: any): any?
 		for at, obj in objects do
 			keepBox(partial, ctx, obj, xs[at], ys[at], ws[at], hs[at], scales[at], inners[at])
 		end
+		ctx.listed = true
 	end
+	partial.insides[container] = ctx
 	return ctx
 end
 
 -- What the Absolute* getters need: the record (or box) of an object, the rect of a ScreenGui, the content size of a layout.
 function GuiLayout:_lookup(inst: any, playerGui: any, viewport: any?, guiInset: any?): (any?, any?, any?)
 	viewport = viewport or DEFAULT_VIEWPORT
-	local cached = self._cache[playerGui]
 	local key = self:_keyOf(viewport, guiInset)
+	local cached = self._cache[playerGui]
 	if canThrow or (cached and cached.key == key) or not isInstance(inst) or not isInstance(playerGui) then
 		local rec, res = self:_record(inst, playerGui, viewport, guiInset)
 		local scr = res.screens[inst]
 		return rec, scr and scr.rect, res.contentSizes[inst]
+	end
+	local known = self._known[inst]
+	if known and known.key == key and not self._screenCache[known.sg] and rawequal(parentOf(known.sg), playerGui) then
+		return known.boxes[inst], nil, known.contentSizes[inst]
 	end
 	local sg = inst
 	while true do
@@ -1476,20 +1502,41 @@ function GuiLayout:_lookup(inst: any, playerGui: any, viewport: any?, guiInset: 
 	end
 	local partial = self._partial[sg]
 	if not partial or partial.key ~= key then
-		partial = { key = key, root = screenRect(sg, viewport, guiInset, self.safeInsets), boxes = {}, insides = {}, contentSizes = {} }
+		self:_dropPartial(sg)
+		partial = {
+			key = key, sg = sg, root = screenRect(sg, viewport, guiInset, self.safeInsets),
+			boxes = {}, insides = {}, contentSizes = {}, remember = isA(playerGui, "BasePlayerGui"),
+		}
 		self._partial[sg] = partial
 	end
 	if rawequal(inst, sg) then
 		return nil, partial.root, nil
-	elseif roles.layout then
+	end
+	local box, size
+	if roles.layout then
 		insideOf(partial, sg, parentOf(inst))
-		return nil, nil, partial.contentSizes[inst]
+		size = partial.contentSizes[inst]
+	elseif roles.object then
+		box = boxOf(partial, sg, inst)
+		if box and not box.absSize then
+			box.absPos, box.absSize = Vector2.new(box.x, box.y), Vector2.new(box.w, box.h)
+		end
 	end
-	local box = if roles.object then boxOf(partial, sg, inst) else nil
-	if box and not box.absSize then
-		box.absPos, box.absSize = Vector2.new(box.x, box.y), Vector2.new(box.w, box.h)
+	if partial.stale then
+		self:invalidate()
+		local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+		return rec, nil, res.contentSizes[inst]
 	end
-	return box, nil, nil
+	if partial.remember and (box or size) then
+		self._known[inst] = partial
+	end
+	return box, nil, size
+end
+
+-- The PlayerGui an object was last read under, as long as nothing on its screen changed since.
+function GuiLayout:rootOf(inst: any): any?
+	local known = self._known[inst]
+	return if known and known.key then parentOf(known.sg) else nil
 end
 
 function GuiLayout:getScreenPosition(inst: any, playerGui: any, viewport: any?, guiInset: any?)

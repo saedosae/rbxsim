@@ -761,7 +761,8 @@ function Instance:__index(key)
 	local getter = layoutGetters[key]
 	local layout = self.__ctx.layoutProvider
 	if getter and layout and layout[getter] then
-		local root = self:FindFirstAncestorWhichIsA("BasePlayerGui") or self.__ctx.playerGui or self
+		local root = layout.rootOf and layout:rootOf(self)
+			or self:FindFirstAncestorWhichIsA("BasePlayerGui") or self.__ctx.playerGui or self
 		local value = layout[getter](layout, self, root, self.__ctx.viewport, self.__ctx.guiInset)
 		if value ~= nil then return value end
 	end
@@ -924,10 +925,8 @@ local function place(props, cf)
 	local old = props.CFrame
 	if getmetatable(cf) == CF and getmetatable(old) == CF then
 		if old.__p == cf.__p and old == cf then return false end
-		if rawget(props, "Position") ~= nil then
-			props.Position = nil
-			if getmetatable(props) == nil then setmetatable(props, pending) end
-		end
+		if rawget(props, "Position") ~= nil then props.Position = nil end
+		if getmetatable(props) == nil then setmetatable(props, pending) end
 	else
 		if old == cf then return false end
 		props.Position = cf.Position
