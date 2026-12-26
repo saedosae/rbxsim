@@ -96,7 +96,16 @@ local function vectorClass(dim)
 		if not three then return z end
 		return new(self.Y*b.Z-self.Z*b.Y,self.Z*b.X-self.X*b.Z,z)
 	end
-	function class:Lerp(b,t) return self + (D.fromRoblox(b)-self)*t end
+	function class:Lerp(b,t)
+		if three and type(t) == "number" and getmetatable(self) == class and getmetatable(b) == class then
+			local x,y,z = self.X,self.Y,self.Z
+			local span: vector = nativeVector(b.X-x,b.Y-y,b.Z-z)
+			local step: vector = nativeVector(span.x*t,span.y*t,span.z*t)
+			local key: vector = nativeVector(x+step.x,y+step.y,z+step.z)
+			return vectors[key] or fresh(key)
+		end
+		return self + (D.fromRoblox(b)-self)*t
+	end
 	function class:FuzzyEq(b,eps)
 		eps = eps or 1e-5
 		return math.abs(self.X-b.X)<=eps and math.abs(self.Y-b.Y)<=eps and (not three or math.abs(self.Z-b.Z)<=eps)

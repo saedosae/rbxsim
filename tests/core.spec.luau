@@ -3,6 +3,7 @@ local roblox = require("@lune/roblox")
 
 local Datatypes = require("../src/core/Datatypes")
 local Instance = require("../src/core/Instance")
+local GuiLayout = require("../src/engine/GuiLayout")
 local Physics = require("../src/engine/Physics")
 local Scheduler = require("../src/core/Scheduler")
 local Signal = require("../src/core/Signal")
@@ -885,5 +886,56 @@ return function(t)
 		motor.Transform = CFrame.new(0, 3, 0)
 		step(0)
 		t.eq(motor.Transform.Position.Y, 3, "manual pose is no longer owned by animation")
+	end)
+
+	t.test("A moved part has its new Position however it is read", function()
+		local ctx = makeCtx()
+		local ws = Instance.new("Workspace", ctx)
+		local part = newPart(ctx, ws, "Moved", Vector3.new(1, 2, 3))
+		local function listed(inst)
+			for key, value in inst.__props do
+				if key == "Position" then return value end
+			end
+			return nil
+		end
+		ws:BulkMoveTo({ part }, { CFrame.new(4, 5, 6) }, Enum.BulkMoveMode.FireCFrameChanged)
+		local copy = part:Clone()
+		t.eq(listed(copy), Vector3.new(4, 5, 6))
+		t.eq(part.Position, Vector3.new(4, 5, 6))
+		part.CFrame = CFrame.new(7, 8, 9)
+		part.Orientation = Vector3.new(0, 90, 0)
+		t.eq(part.Position, Vector3.new(7, 8, 9))
+		part.CFrame = CFrame.new(1, 1, 1)
+		t.eq(listed(part), Vector3.new(1, 1, 1))
+		part.CFrame = CFrame.new(3, 3, 3)
+		part.Position += Vector3.new(1, 0, 0)
+		t.eq(part.CFrame.Position, Vector3.new(4, 3, 3))
+		t.eq(copy.Position, Vector3.new(4, 5, 6))
+	end)
+
+	t.test("A list forgets a row that moves to another ScreenGui", function()
+		local ctx = makeCtx({ layoutProvider = GuiLayout.new(), vmRole = "client", viewport = Vector2.new(800, 600) })
+		local function add(class, parent)
+			local inst = Instance.new(class, ctx)
+			inst.Parent = parent
+			return inst
+		end
+		ctx.playerGui = add("PlayerGui")
+		local first, second = add("ScreenGui", ctx.playerGui), add("ScreenGui", ctx.playerGui)
+		local from, to = add("UIListLayout", first), add("UIListLayout", second)
+		local row = add("Frame", first)
+		row.Size = roblox.UDim2.fromOffset(50, 20)
+		local function heights(a, b)
+			t.eq(from.AbsoluteContentSize.Y, a)
+			t.eq(to.AbsoluteContentSize.Y, b)
+		end
+		heights(20, 0)
+		row.Parent = second
+		heights(0, 20)
+		local folder = add("Folder", first)
+		row.Parent = folder
+		heights(20, 0)
+		folder.Parent = nil
+		heights(0, 0)
 	end)
 end

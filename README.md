@@ -44,7 +44,8 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 
 | Path | Contents |
 |---|---|
-| [`src/cli.luau`](src/cli.luau) | Command parsing, `gate`, rendering hand-off |
+| [`src/cli.luau`](src/cli.luau) | Entry: supervisor process, version, search for the rbxsim folder |
+| [`src/cliMain.luau`](src/cliMain.luau) | Command parsing, `gate`, rendering hand-off; loaded only by the process that does the work |
 | [`src/core/`](src/core/) | Datatypes, deterministic scheduler, signals, Instance model, class defaults |
 | [`src/engine/`](src/engine/) | Rojo/model loader with sandboxed overlays, services, physics, tweens, GUI layout, replication, `SimWorld`, prototype templates, agent tools |
 | [`src/visual/`](src/visual/) | Frame snapshots and the HTTP server behind `serve` |

@@ -213,9 +213,9 @@ function Methods:WaitForChild(name, timeout)
 	return coroutine.yield()
 end
 
-local function invalidate(self, key)
+local function invalidate(self, key, oldParent)
 	local layout = self.__ctx.layoutProvider
-	if layout and layout.invalidate then layout:invalidate(self, key) end
+	if layout and layout.invalidate then layout:invalidate(self, key, oldParent) end
 end
 
 -- Classes whose membership changes what physics and spatial queries see.
@@ -498,7 +498,7 @@ local function setParent(self, parent, silent, destroying)
 			end
 		end
 	end
-	if gui then invalidate(self, "Parent") end
+	if gui then invalidate(self, "Parent", old or false) end
 	if self.__className == "Highlight" then trackHighlight(self, parent) end
 	if silent then
 		rawset(self, "__parentChanging", nil)
@@ -906,10 +906,32 @@ local function announceMove(self)
 		if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
 	end
 end
+-- A move leaves Position out and the first read fills it in: most moves are never read back.
+local pending = {
+	__index = function(props, key)
+		if key ~= "Position" then return nil end
+		local cf = props.CFrame
+		local position = if cf then cf.Position else nil
+		props.Position = position
+		return position
+	end,
+	__iter = function(props)
+		local _ = props.Position
+		return next, props
+	end,
+}
 local function place(props, cf)
-	if props.CFrame == cf then return false end
-	local position = cf.Position
-	if not rawequal(props.Position, position) then props.Position = position end
+	local old = props.CFrame
+	if getmetatable(cf) == CF and getmetatable(old) == CF then
+		if old.__p == cf.__p and old == cf then return false end
+		if rawget(props, "Position") ~= nil then
+			props.Position = nil
+			if getmetatable(props) == nil then setmetatable(props, pending) end
+		end
+	else
+		if old == cf then return false end
+		props.Position = cf.Position
+	end
 	props.CFrame = cf
 	return true
 end

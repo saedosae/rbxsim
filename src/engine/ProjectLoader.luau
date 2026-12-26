@@ -204,8 +204,13 @@ local function filesystem(root,resolution)
 			path=parent
 		end
 	end
-	local function file(path)
+	local function file(path,read,listing)
 		local key=pathKey(path)
+		if files[key]==nil and listing and not listing[key:match("[^/]+$")] then return nil end
+		if files[key]==nil and read and process.os=="windows" then
+			local ok,data=pcall(fs.readFile,path)
+			if ok then files[key]=path return path,data end
+		end
 		if files[key]==nil then files[key]=if fs.isFile(path) then path else false end
 		return files[key] or nil
 	end
@@ -213,17 +218,18 @@ local function filesystem(root,resolution)
 		local added=children[pathKey(path)]
 		local exists=fs.isDir(path)
 		if not added and not exists then return nil end
-		local entries, seenKeys={}, {}
+		local entries,seenKeys,nonAscii={},{},false
 		if exists then
 			for _,name in fs.readDir(path) do
 				entries[name]=true
 				seenKeys[pathKey(name)]=true
+				if name:find("[\128-\255]") then nonAscii=true end
 			end
 		end
 		for key,name in added or {} do
 			if not seenKeys[key] then entries[name]=true end
 		end
-		return entries
+		return sorted(entries),if nonAscii or process.os~="windows" then nil else seenKeys
 	end
 	return file,list
 end
@@ -290,7 +296,7 @@ local function metadata(inst,node)
 	if ignore==nil then ignore=node.ignoreUnknownInstances end
 	if ignore~=nil then inst.__ignoreUnknownInstances=ignore end
 end
-
+local classify
 function Loader.load(projectPath, game, ctx, opts)
 	opts=opts or {}
 	local path,root=Loader.resolveProjectManifest(projectPath)
@@ -304,8 +310,11 @@ function Loader.load(projectPath, game, ctx, opts)
 		result.sourceMap[obj]=physical
 		result.byPath[logical]=obj
 		local code=obj.Source or ""
-		local _,breaks=code:gsub("\n","")
-		local lines=breaks+(if code:sub(-1)=="\n" then 0 else 1)
+		local lines,pos=0,0
+		repeat
+			lines+=1
+			pos=code:find("\n",pos+1,true)
+		until not pos or pos==#code
 		local large=lines>=(opts.chunkLineThreshold or 10000) or #code>=(opts.chunkByteThreshold or 512*1024)
 		local topTable=large and (code:find("^return%s*{") or code:find("\nreturn%s*{")
 			or code:find("^local%s+[%w_]+%s*=%s*{") or code:find("\nlocal%s+[%w_]+%s*=%s*{"))~=nil
@@ -363,15 +372,6 @@ function Loader.load(projectPath, game, ctx, opts)
 	end
 
 	local function json(filename) return serde.decode("json",fs.readFile(filename)) end
-	local function classify(name)
-		for suffix,class in {[".server.luau"]="Script",[".client.luau"]="LocalScript",[".server.lua"]="Script",[".client.lua"]="LocalScript"} do
-			if name:sub(-#suffix)==suffix then return name:sub(1,-#suffix-1),class end
-		end
-		local model=name:match("^(.+)%.model%.json$")
-		if model then return model,"JsonModel" end
-		local stem,ext=name:match("^(.+)%.(%w+)$")
-		return stem,({lua="ModuleScript",luau="ModuleScript",txt="StringValue",json="ModuleScript",rbxm="Model",rbxmx="Model"})[ext]
-	end
 	-- Rojo JSON models: {className, name, properties, attributes, tags, children}, either key case.
 	local function jsonModel(parent,name,node,logical,physical)
 		local class=assert(node.className or node.ClassName,"JSON model without className: "..logical)
@@ -383,25 +383,25 @@ function Loader.load(projectPath, game, ctx, opts)
 		obj.Parent=parent
 		return obj
 	end
-	local function walk(parent,name,node,logical)
-		local children,physical,class,meta,init
+	local function walk(parent,name,node,logical,data,siblings)
+		local children,physical,class,meta,init,listing
 		if logical then
 			physical=file(logical)
-			if not physical then children=list(logical) end
+			if not physical then children,listing=list(logical) end
 			assert(children or physical,"Missing project path "..logical)
 			if children then
-				for _,item in sorted(children) do
+				for _,item in children do
 					local stem,kind=classify(item)
 					if stem=="init" and item:match("%.lua[u]?$") then
 						init,class=item,kind
 						physical=file(logical.."/"..item)
 					end
 				end
-				meta=file(logical.."/init.meta.json")
+				meta=file(logical.."/init.meta.json",false,listing)
 			else
 				local stem,kind=classify(logical)
 				class=kind
-				if stem then meta=file(stem..".meta.json") end
+				if stem then meta=file(stem..".meta.json",false,siblings) end
 			end
 		end
 		local info=if meta then json(meta) else {}
@@ -423,7 +423,7 @@ function Loader.load(projectPath, game, ctx, opts)
 				obj.Parent=parent
 			end
 			if physical then
-				local contents=fs.readFile(physical)
+				local contents=data or fs.readFile(physical)
 				if obj:IsA("LuaSourceContainer") then
 					if physical:match("%.json$") then
 						obj.Source='return game:GetService("HttpService"):JSONDecode('..string.format("%q",contents)..')'
@@ -434,12 +434,12 @@ function Loader.load(projectPath, game, ctx, opts)
 		end
 		metadata(obj,info)
 		if children then
-			for _,item in sorted(children) do
+			for _,item in children do
 				if item==init or item:sub(1,1)=="." or item:match("%.meta%.json$") or item:match("%.project%.json$") then continue end
-				local sub=logical.."/"..item
-				local stem,kind=classify(item)
-				if not file(sub) then walk(obj,item,{},sub)
-				elseif kind then walk(obj,stem,{},sub) end
+				local sub,stem,kind=logical.."/"..item,classify(item)
+				local found,contents=file(sub,kind and item:match("%.lua[u]?$"))
+				if not found then walk(obj,item,{},sub)
+				elseif kind then walk(obj,stem,{},sub,contents,listing) end
 			end
 		end
 		metadata(obj,node)
@@ -467,5 +467,17 @@ function Loader.load(projectPath, game, ctx, opts)
 		if obj:IsA("LuaSourceContainer") then table.insert(result.scripts,obj) end
 	end
 	return result
+end
+
+local scriptSuffixes={[".server.luau"]="Script",[".client.luau"]="LocalScript",[".server.lua"]="Script",[".client.lua"]="LocalScript"}
+local classes={lua="ModuleScript",luau="ModuleScript",txt="StringValue",json="ModuleScript",rbxm="Model",rbxmx="Model"}
+function classify(name)
+	for suffix,class in scriptSuffixes do
+		if name:sub(-#suffix)==suffix then return name:sub(1,-#suffix-1),class end
+	end
+	local model=name:match("^(.+)%.model%.json$")
+	if model then return model,"JsonModel" end
+	local stem,ext=name:match("^(.+)%.(%w+)$")
+	return stem,classes[ext]
 end
 return Loader

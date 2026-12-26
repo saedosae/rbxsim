@@ -325,22 +325,22 @@ local function environment(world,vm,obj)
 	env.loadstring=function(code,name)
 		if world.loadChains then breadcrumb(world,vm,"compile",obj,name or "loadstring",#code) end
 		local chunk=if obj and type(code)=="string" and string.byte(code)~=0 then Bytecode.get(code) or code else code
-		local ok,fn=pcall(luau.load,chunk,{environment=env,injectGlobals=false,debugName=name or "loadstring"})
-		if ok then
-			if obj then vm.sources[debug.info(fn,"s")]=obj end
-			if world.loadChains then
-				return function(...)
-					local thread,previous,chain=breadcrumb(world,vm,"execute",obj,name or "loadstring",#code)
-					world.loadChains[thread]=chain
-					local result=table.pack(pcall(fn,...))
-					world.loadChains[thread]=previous
-					if not result[1] then error(result[2],0) end
-					return table.unpack(result,2,result.n)
-				end
+		local ok,fn=pcall(luau.load,chunk,{environment={},injectGlobals=false,debugName=name or "loadstring"})
+		if not ok then return nil,fn end
+		setfenv(fn,table.clone(env))
+
+		if obj then vm.sources[debug.info(fn,"s")]=obj end
+		if world.loadChains then
+			return function(...)
+				local thread,previous,chain=breadcrumb(world,vm,"execute",obj,name or "loadstring",#code)
+				world.loadChains[thread]=chain
+				local result=table.pack(pcall(fn,...))
+				world.loadChains[thread]=previous
+				if not result[1] then error(result[2],0) end
+				return table.unpack(result,2,result.n)
 			end
-			return fn
 		end
-		return nil,fn
+		return fn
 	end
 	env.require=function(target)
 		local mod=if type(target)=="string" then resolve(world,vm,obj,target) else target

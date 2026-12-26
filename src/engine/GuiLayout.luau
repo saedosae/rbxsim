@@ -265,6 +265,7 @@ function GuiLayout.new()
 	self._screenCache = setmetatable({}, { __mode = "k" }) -- ScreenGui -> solved screen
 	self._owner = setmetatable({}, { __mode = "kv" }) -- descendant -> ScreenGui it was solved under
 	self._counts = setmetatable({}, { __mode = "k" })
+	self._partial = setmetatable({}, { __mode = "k" }) -- ScreenGui -> geometry measured so far without solving the screen
 	return self
 end
 
@@ -284,19 +285,45 @@ do
 	NON_LAYOUT_PROPS[name] = true
 end
 
+-- Not-a-number in one of these can make a full solve throw, so partial measuring is off once one was seen.
+local THROWING_PROPS = { ZIndex = true, LayoutOrder = true, DisplayOrder = true, MinSize = true, MaxSize = true }
+local canThrow = false
+
 function GuiLayout:_dirtyScreen(sg: any)
 	self._screenCache[sg] = nil
+	self._partial[sg] = nil
 	table.clear(self._cache) -- reassembly is cheap; other screens stay solved
 end
 
+local function screenOf(node: any): any?
+	local real = isInstance(node)
+	while node do
+		if (if real then classRoles[node.__className] or rolesOf(node) else rolesOf(node)).screen then
+			return node
+		end
+		node = if real then rawget(node, "__parent") else parentOf(node)
+	end
+	return nil
+end
+
 -- invalidate() drops everything; invalidate(inst, propKey?) drops only the ScreenGui(s) inst is or was in.
-function GuiLayout:invalidate(inst: any?, propKey: string?)
+-- After a Parent change, oldParent is the parent before it (false: none).
+function GuiLayout:invalidate(inst: any?, propKey: string?, oldParent: any?)
 	if inst == nil then
 		table.clear(self._cache)
 		table.clear(self._screenCache)
+		table.clear(self._partial)
 		return
 	end
-	if propKey ~= nil then
+	if propKey == nil or propKey == "Parent" then
+		-- _owner only knows the screens of full solves.
+		local left = if oldParent then screenOf(oldParent) else nil
+		if oldParent == nil then
+			table.clear(self._partial)
+		elseif left then
+			self._partial[left] = nil
+		end
+	else
 		if NON_LAYOUT_PROPS[propKey] then
 			return
 		end
@@ -304,20 +331,18 @@ function GuiLayout:invalidate(inst: any?, propKey: string?)
 		if propKey == "Text" and enumName(get(inst, "AutomaticSize"), "None") == "None" then
 			return
 		end
+		if THROWING_PROPS[propKey] and not canThrow then
+			local value = get(inst, propKey)
+			canThrow = value ~= value or (type(value) == "table" and (value.X ~= value.X or value.Y ~= value.Y))
+		end
 	end
 	local previous = self._owner[inst]
 	if previous then
 		self:_dirtyScreen(previous)
 	end
-	local node = inst
-	while node ~= nil do
-		if rolesOf(node).screen then
-			if not rawequal(node, previous) then
-				self:_dirtyScreen(node)
-			end
-			break
-		end
-		node = parentOf(node)
+	local now = screenOf(inst)
+	if now and not rawequal(now, previous) then
+		self:_dirtyScreen(now)
 	end
 end
 
@@ -880,6 +905,32 @@ local function sortByZIndex(items: { number }, zIndex: { number }): { number }
 	return items
 end
 
+local function scrollCanvas(obj: any, x: number, y: number, w: number, h: number, scale: number): (number, number, number, number)
+	local canvas = get(obj, "CanvasSize")
+	local cpos = get(obj, "CanvasPosition", ZERO2)
+	local cwid, chei = w, h
+	if canvas then
+		cwid, chei = udim2Px(canvas, w, h, scale)
+	end
+	return x - cpos.X, y - cpos.Y, if cwid > 0 then cwid else w, if chei > 0 then chei else h
+end
+
+local function insidePadding(padding: any, x: number, y: number, w: number, h: number, scale: number): (number, number, number, number)
+	local l = udimPx(get(padding, "PaddingLeft"), w, scale)
+	local r = udimPx(get(padding, "PaddingRight"), w, scale)
+	local t = udimPx(get(padding, "PaddingTop"), h, scale)
+	local b = udimPx(get(padding, "PaddingBottom"), h, scale)
+	return x + l, y + t, math.max(0, w - l - r), math.max(0, h - t - b)
+end
+
+local function applyLayout(layout: any, first: number, last: number, ctx: any, solved: any)
+	if rolesOf(layout).grid then
+		applyGridLayout(layout, first, last, ctx, solved)
+	else
+		applyListLayout(layout, first, last, ctx, solved)
+	end
+end
+
 function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 	local objects, real = parts.objects, parts.real
 	local first, last = solved.count + 1, solved.count + #objects
@@ -911,11 +962,7 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 
 	local layout = parts.layout
 	if layout then
-		if rolesOf(layout).grid then
-			applyGridLayout(layout, first, last, ctx, solved)
-		else
-			applyListLayout(layout, first, last, ctx, solved)
-		end
+		applyLayout(layout, first, last, ctx, solved)
 	end
 
 	-- Record geometry in tree order (needed for Global ZIndex ordering).
@@ -970,14 +1017,7 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 		local isScroll = rolesOf(obj).scrolls
 		local scroll = ctx.scroll
 		if isScroll then
-			local canvas = get(obj, "CanvasSize")
-			local cpos = get(obj, "CanvasPosition", ZERO2)
-			local cwid, chei = w, h
-			if canvas then
-				cwid, chei = udim2Px(canvas, w, h, childScale)
-			end
-			contentW, contentH = if cwid > 0 then cwid else w, if chei > 0 then chei else h
-			contentX, contentY = x - cpos.X, y - cpos.Y
+			contentX, contentY, contentW, contentH = scrollCanvas(obj, x, y, w, h, childScale)
 			local auto = enumName(get(obj, "AutomaticCanvasSize"), "None")
 			scroll = if get(obj, "ScrollingEnabled", true) == false then nil else {
 				rec = at, canvas = rect(contentX, contentY, contentW, contentH),
@@ -989,12 +1029,7 @@ function GuiLayout:_processContainer(parts: any, ctx: any, solved: any)
 		end
 		local padding = inner.UIPadding
 		if padding then
-			local l = udimPx(get(padding, "PaddingLeft"), contentW, childScale)
-			local r = udimPx(get(padding, "PaddingRight"), contentW, childScale)
-			local t = udimPx(get(padding, "PaddingTop"), contentH, childScale)
-			local b = udimPx(get(padding, "PaddingBottom"), contentH, childScale)
-			contentX, contentY = contentX + l, contentY + t
-			contentW, contentH = math.max(0, contentW - l - r), math.max(0, contentH - t - b)
+			contentX, contentY, contentW, contentH = insidePadding(padding, contentX, contentY, contentW, contentH, childScale)
 		end
 		local clip = ctx.clip
 		local spin = ctx.spin
@@ -1086,8 +1121,8 @@ local function screenInsetMode(sg: any): string
 	return mode
 end
 
-function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: any?, displayOrder: number)
-	local enabled = get(sg, "Enabled", true) ~= false
+-- Where a ScreenGui is, its top-bar inset and mode, and the left, right and bottom device insets it keeps clear of.
+local function screenRect(sg: any, viewport: any, guiInset: any?, safe: any?): (any, any, string, number, number, number)
 	local mode = screenInsetMode(sg)
 	local baseInset = guiInset or DEFAULT_TOPBAR
 	local inset = if mode == "CoreUISafeInsets" then baseInset else ZERO2
@@ -1108,6 +1143,12 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 			math.max(0, viewport.Y - inset.Y - sb)
 		)
 	end
+	return rootRect, inset, mode, sl, sr, sb
+end
+
+function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: any?, displayOrder: number)
+	local enabled = get(sg, "Enabled", true) ~= false
+	local rootRect, inset, mode, sl, sr, sb = screenRect(sg, viewport, guiInset, safe)
 	local solved = newSolved(sg, displayOrder, 0, self._counts[sg] or 0)
 	self:_solveObjects(sg, {
 		x = rootRect.x,
@@ -1145,14 +1186,23 @@ function GuiLayout:_solveScreen(sg: any, viewport: any, guiInset: any?, safe: an
 	return solved
 end
 
+function GuiLayout:_keyOf(viewport: any, guiInset: any?): string
+	local safe, last = self.safeInsets, self._lastKey
+	if last and safe == nil and rawequal(viewport, last.viewport) and rawequal(guiInset, last.guiInset) then
+		return last.key
+	end
+	local key = cacheKey(viewport, guiInset, safe)
+	if safe == nil and isFixed(viewport) and (guiInset == nil or isFixed(guiInset)) then
+		self._lastKey = { key = key, viewport = viewport, guiInset = guiInset }
+	end
+	return key
+end
+
 function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 	viewport = viewport or DEFAULT_VIEWPORT
 	local safe = self.safeInsets
 	local cached = self._cache[playerGui]
-	if cached and cached.fixed and safe == nil and rawequal(viewport, cached.viewport) and rawequal(guiInset, cached.guiInset) then
-		return cached
-	end
-	local key = cacheKey(viewport, guiInset, safe)
+	local key = self:_keyOf(viewport, guiInset)
 	if cached and cached.key == key then
 		return cached
 	end
@@ -1208,7 +1258,6 @@ function GuiLayout:_assemble(playerGui: any, viewport: any?, guiInset: any?)
 	end
 	cached = {
 		key = key, result = result, screens = screens, solvedOf = solvedOf, listed = false, mapped = false, shared = shared,
-		viewport = viewport, guiInset = guiInset, fixed = safe == nil and isFixed(viewport) and (guiInset == nil or isFixed(guiInset)),
 	}
 	self._cache[playerGui] = cached
 	return cached
@@ -1258,6 +1307,25 @@ local function onScreen(inst: any, playerGui: any): boolean
 	return false
 end
 
+local function slotOf(solved: any, inst: any): number?
+	if solved.slots then
+		return solved.slots[inst]
+	elseif solved.lookups < 50 then
+		solved.lookups += 1
+		for slot = solved.count, 1, -1 do
+			if rawequal(solved.inst[slot], inst) then
+				return slot
+			end
+		end
+		return nil
+	end
+	solved.slots = {}
+	for slot, obj in solved.inst do
+		solved.slots[obj] = slot
+	end
+	return solved.slots[inst]
+end
+
 function GuiLayout:_find(inst: any, assembled: any): any?
 	if assembled.mapped or assembled.shared then
 		return recordsOf(assembled)[inst]
@@ -1266,24 +1334,7 @@ function GuiLayout:_find(inst: any, assembled: any): any?
 	if solved == nil or not rolesOf(inst).object then
 		return nil
 	end
-	local at
-	if solved.slots then
-		at = solved.slots[inst]
-	elseif solved.lookups < 50 then
-		solved.lookups += 1
-		for slot = solved.count, 1, -1 do
-			if rawequal(solved.inst[slot], inst) then
-				at = slot
-				break
-			end
-		end
-	else
-		solved.slots = {}
-		for slot, obj in solved.inst do
-			solved.slots[obj] = slot
-		end
-		at = solved.slots[inst]
-	end
+	local at = slotOf(solved, inst)
 	return if at then recordAt(solved, at) else nil
 end
 
@@ -1305,50 +1356,174 @@ function GuiLayout:getRecord(inst: any, playerGui: any, viewport: any?, guiInset
 	return (self:_record(inst, playerGui, viewport, guiInset))
 end
 
+local insideOf
+
+local function keepBox(partial: any, ctx: any, obj: any, x: number, y: number, w: number, h: number, childScale: number, parts: any): any
+	local box = {
+		x = x, y = y, w = w, h = h, childScale = childScale, parts = parts,
+		absRot = ctx.rot + (propsOf(obj).Rotation or get(obj, "Rotation", 0) or 0),
+	}
+	partial.boxes[obj] = box
+	return box
+end
+
+local function placeObject(obj: any, ctx: any): (number, number, number, number, number, any)
+	local props = propsOf(obj)
+	local w, h, childScale, inner = computeSize(obj, props, ctx.w, ctx.h, ctx.scale, 0)
+	local pos = props.Position or get(obj, "Position")
+	local ap = props.AnchorPoint or get(obj, "AnchorPoint", ZERO2)
+	local x, y = ctx.x, ctx.y
+	if pos then
+		local px, py = udim2Px(pos, ctx.w, ctx.h, ctx.scale)
+		x, y = x + px, y + py
+	end
+	return x - ap.X * w, y - ap.Y * h, w, h, childScale, inner
+end
+
+-- The same numbers _processContainer finds for one object, from its ancestors and list or grid siblings only.
+local function boxOf(partial: any, sg: any, obj: any): any?
+	local box = partial.boxes[obj]
+	if box then
+		return box
+	end
+	local container = parentOf(obj)
+	while not rawequal(container, sg) and rolesOf(container).folder do
+		container = parentOf(container)
+	end
+	local ctx = insideOf(partial, sg, container)
+	if not ctx then
+		return nil
+	end
+	return partial.boxes[obj] or keepBox(partial, ctx, obj, placeObject(obj, ctx))
+end
+
+insideOf = function(partial: any, sg: any, container: any): any?
+	local ctx = partial.insides[container]
+	if ctx then
+		return ctx
+	end
+	local parts
+	if rawequal(container, sg) then
+		local root = partial.root
+		parts = partsOf(sg)
+		ctx = { x = root.x, y = root.y, w = root.w, h = root.h, scale = 1, rot = 0 }
+	else
+		local roles = rolesOf(container)
+		local box = if roles.object then boxOf(partial, sg, container) else nil
+		if not box then
+			return nil
+		end
+		parts = box.parts
+		local x, y, w, h, scale = box.x, box.y, box.w, box.h, box.childScale
+		if roles.scrolls then
+			x, y, w, h = scrollCanvas(container, x, y, w, h, scale)
+		end
+		if parts.UIPadding then
+			x, y, w, h = insidePadding(parts.UIPadding, x, y, w, h, scale)
+		end
+		ctx = { x = x, y = y, w = w, h = h, scale = scale, rot = box.absRot }
+	end
+	partial.insides[container] = ctx
+	if parts.layout then
+		local objects = parts.objects
+		local xs, ys, ws, hs, scales, inners = {}, {}, {}, {}, {}, {}
+		for at, obj in objects do
+			xs[at], ys[at], ws[at], hs[at], scales[at], inners[at] = placeObject(obj, ctx)
+		end
+		applyLayout(parts.layout, 1, #objects, ctx, { inst = objects, x = xs, y = ys, w = ws, h = hs, contentSizes = partial.contentSizes })
+		for at, obj in objects do
+			keepBox(partial, ctx, obj, xs[at], ys[at], ws[at], hs[at], scales[at], inners[at])
+		end
+	end
+	return ctx
+end
+
+-- What the Absolute* getters need: the record (or box) of an object, the rect of a ScreenGui, the content size of a layout.
+function GuiLayout:_lookup(inst: any, playerGui: any, viewport: any?, guiInset: any?): (any?, any?, any?)
+	viewport = viewport or DEFAULT_VIEWPORT
+	local cached = self._cache[playerGui]
+	local key = self:_keyOf(viewport, guiInset)
+	if canThrow or (cached and cached.key == key) or not isInstance(inst) or not isInstance(playerGui) then
+		local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+		local scr = res.screens[inst]
+		return rec, scr and scr.rect, res.contentSizes[inst]
+	end
+	local sg = inst
+	while true do
+		local parent = parentOf(sg)
+		if parent == nil then
+			return nil, nil, nil
+		elseif rawequal(parent, playerGui) then
+			break
+		end
+		sg = parent
+	end
+	if not rolesOf(sg).screen then
+		return nil, nil, nil
+	end
+	local roles = rolesOf(inst)
+	local solved = self._screenCache[sg]
+	if solved and solved.key == key and not solved.shared then
+		if rawequal(inst, sg) then
+			return nil, solved.screen.rect, nil
+		elseif not roles.object then
+			return nil, nil, solved.contentSizes[inst]
+		end
+		local at = slotOf(solved, inst)
+		if at then
+			return recordAt(solved, at), nil, nil
+		end
+	end
+	local partial = self._partial[sg]
+	if not partial or partial.key ~= key then
+		partial = { key = key, root = screenRect(sg, viewport, guiInset, self.safeInsets), boxes = {}, insides = {}, contentSizes = {} }
+		self._partial[sg] = partial
+	end
+	if rawequal(inst, sg) then
+		return nil, partial.root, nil
+	elseif roles.layout then
+		insideOf(partial, sg, parentOf(inst))
+		return nil, nil, partial.contentSizes[inst]
+	end
+	local box = if roles.object then boxOf(partial, sg, inst) else nil
+	if box and not box.absSize then
+		box.absPos, box.absSize = Vector2.new(box.x, box.y), Vector2.new(box.w, box.h)
+	end
+	return box, nil, nil
+end
+
 function GuiLayout:getScreenPosition(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+	local rec, screen = self:_lookup(inst, playerGui, viewport, guiInset)
 	if rec then
 		return rec.absPos
 	end
-	local scr = res.screens[inst]
-	if scr then
-		return Vector2.new(scr.rect.x, scr.rect.y)
-	end
-	return ZERO2
+	return if screen then Vector2.new(screen.x, screen.y) else ZERO2
 end
 
 function GuiLayout:getAbsolutePosition(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+	local rec, screen = self:_lookup(inst, playerGui, viewport, guiInset)
 	if rec then
-		return rec.absPos - res.topInset
+		return rec.absPos - (guiInset or DEFAULT_TOPBAR)
 	end
-	local scr = res.screens[inst]
-	if scr then
-		return Vector2.new(scr.rect.x, scr.rect.y) - res.topInset
-	end
-	return ZERO2
+	return if screen then Vector2.new(screen.x, screen.y) - (guiInset or DEFAULT_TOPBAR) else ZERO2
 end
 
 function GuiLayout:getAbsoluteSize(inst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local rec, res = self:_record(inst, playerGui, viewport, guiInset)
+	local rec, screen = self:_lookup(inst, playerGui, viewport, guiInset)
 	if rec then
 		return rec.absSize
 	end
-	local scr = res.screens[inst]
-	if scr then
-		return Vector2.new(scr.rect.w, scr.rect.h)
-	end
-	return ZERO2
+	return if screen then Vector2.new(screen.w, screen.h) else ZERO2
 end
 
 function GuiLayout:getAbsoluteRotation(inst: any, playerGui: any, viewport: any?, guiInset: any?): number
-	local rec = self:_record(inst, playerGui, viewport, guiInset)
+	local rec = self:_lookup(inst, playerGui, viewport, guiInset)
 	return if rec then rec.absRot else 0
 end
 
 function GuiLayout:getAbsoluteContentSize(layoutInst: any, playerGui: any, viewport: any?, guiInset: any?)
-	local _, res = self:_record(layoutInst, playerGui, viewport, guiInset)
-	return res.contentSizes[layoutInst] or ZERO2
+	local _, _, size = self:_lookup(layoutInst, playerGui, viewport, guiInset)
+	return size or ZERO2
 end
 
 -- Rendered text extent and whether it fits (GuiObject.TextBounds / TextFits).
@@ -1357,7 +1532,7 @@ function GuiLayout:_textMetrics(obj: any, playerGui: any, viewport: any?, guiIns
 	if text == "" then
 		return 0, 0, true
 	end
-	local rec = self:_record(obj, playerGui, viewport, guiInset)
+	local rec = self:_lookup(obj, playerGui, viewport, guiInset)
 	if not rec then
 		local laid = layoutText(obj, text, 0, math.huge, 1)
 		return laid.width, laid.height, true

@@ -48,10 +48,12 @@ local function get(inst: any, key: string, default: any?): any
 	return default
 end
 
+local function assign(inst: any, key: string, value: any)
+	inst[key] = value
+end
+
 local function set(inst: any, key: string, value: any)
-	pcall(function()
-		inst[key] = value
-	end)
+	pcall(assign, inst, key, value)
 end
 
 local function isA(inst: any, className: string): boolean
@@ -880,6 +882,10 @@ function Physics:_jointGraph(joints: { any }, sent: any)
 	return adj
 end
 
+local function propsOf(inst)
+	return if type(inst) == "table" and rawget(inst, "__rbxType") == "Instance" then inst.__props else nil
+end
+
 local function isHumanoid(node) return rawget(node,"__className") == "Humanoid" end
 -- A joint never moves an anchored part. Humanoid rigs are the exception: the simulator anchors players'.
 local function fixed(index, part)
@@ -921,7 +927,9 @@ function Physics:_jointOrder(index)
 				if visited[child] then continue end
 				visited[child] = true
 				table.insert(queue, child)
-				table.insert(order, {joint=joint, parent=part, child=child, reverse=reverse})
+				local childProps = propsOf(child)
+				table.insert(order, {joint=joint, parent=part, child=child, reverse=reverse, weld=if joint.kind == "WeldConstraint" then joint.inst else nil,
+					source=propsOf(joint.inst), parentProps=propsOf(part), childProps=childProps, write=if childProps then child._rawSet else nil})
 			end
 		end
 	end
@@ -931,36 +939,47 @@ end
 function Physics:_solveJoints(index)
 	local offsets = self._weldConstraintOffsets
 	for _, edge in index.jointOrder do
-		local j = edge.joint
-		local weld = j.kind == "WeldConstraint"
 		-- CFrames are immutable, so the same objects as last time mean nothing moved.
-		local source, childProps = rawget(j.inst, "__props"), rawget(edge.child, "__props")
-		local parentCF, rec = get(edge.parent, "CFrame"), if weld then offsets[j.inst] else nil
+		local source, childProps, parentProps = edge.source, edge.childProps, edge.parentProps
+		local parentCF, out = parentProps and parentProps.CFrame, edge.out
+		if out and source and rawequal(parentCF, edge.input) and rawequal(childProps.CFrame, out) then
+			if edge.weld then
+				if offsets[edge.weld] == edge.rec then continue end
+			elseif rawequal(source.Transform, edge.transform) and rawequal(source.C0, edge.c0) and rawequal(source.C1, edge.c1) then continue end
+		end
+		local rec = if edge.weld then offsets[edge.weld] else nil
+		if parentCF == nil then parentCF = get(edge.parent, "CFrame") end
 		local rel, inverse
 		if source and childProps then
 			local c0, c1, transform = source.C0, source.C1, source.Transform
-			if rawequal(c1, edge.c1) then inverse = edge.inverse end
-			if rec == edge.rec and rawequal(c0, edge.c0) and rawequal(c1, edge.c1) and rawequal(transform, edge.transform) then
-				if edge.out and rawequal(childProps.CFrame, edge.out) and rawequal(parentCF, edge.input) then continue end
+			local sameC1 = rawequal(c1, edge.c1)
+			if rec == edge.rec and sameC1 and rawequal(c0, edge.c0) and rawequal(transform, edge.transform) then
 				rel = edge.rel
 			else edge.rel = nil end
+			if sameC1 then inverse = edge.inverse end
 			edge.input, edge.rec, edge.c0, edge.c1, edge.transform = parentCF, rec, c0, c1, transform
 		end
 		if not rel then
-			if weld then
+			if edge.weld then
 				if not rec then continue end
 				rel = rec.offset
 			elseif source then
 				inverse = inverse or (source.C1 or CFrame.identity):Inverse()
 				rel = (source.C0 or CFrame.identity) * (source.Transform or CFrame.identity) * inverse
 			else
-				rel = get(j.inst,"C0",CFrame.identity) * get(j.inst,"Transform",CFrame.identity)
-					* get(j.inst,"C1",CFrame.identity):Inverse()
+				local joint = edge.joint.inst
+				rel = get(joint,"C0",CFrame.identity) * get(joint,"Transform",CFrame.identity)
+					* get(joint,"C1",CFrame.identity):Inverse()
 			end
 			if edge.reverse then rel = rel:Inverse() end
 			edge.rel, edge.inverse = rel, inverse
 		end
-		set(edge.child, "CFrame", parentCF * rel)
+		local target = parentCF * rel
+		if childProps and getmetatable(target) == CFrame then
+			pcall(edge.write, edge.child, "CFrame", target)
+		else
+			set(edge.child, "CFrame", target)
+		end
 		if childProps then edge.out = childProps.CFrame end
 	end
 end
