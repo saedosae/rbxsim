@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>rbxsim - Live Process &amp; Pool Dashboard</title>
+<style>
+  :root {
+    --bg: #14171c;
+    --bg2: #1b1f26;
+    --panel: #222730;
+    --panel2: #2a303b;
+    --border: #333b48;
+    --text: #e2e8f0;
+    --muted: #8b96a5;
+    --accent: #3b82f6;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --red: #f87171;
+    --cyan: #22d3ee;
+    --orange: #fb923c;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  button, select, input {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+  }
+  button { cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: #353d4b; }
+  button.danger { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.35); color: var(--red); padding: 3px 8px; font-size: 12px; }
+  button.danger:hover { background: rgba(248, 113, 113, 0.24); border-color: var(--red); }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .mono { font-family: "Cascadia Code", Consolas, "SFMono-Regular", monospace; font-variant-numeric: tabular-nums; }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 18px;
+    background: rgba(20, 23, 28, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: #fff; margin-right: auto; }
+  .pulse {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6);
+    animation: pulse 2s infinite;
+  }
+  .pulse.err { background: var(--red); animation: none; }
+  .pulse.paused { background: var(--yellow); animation: none; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+    70% { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+  .meta-pill { color: var(--muted); font-size: 12px; }
+  #searchInput { width: 220px; background: var(--bg2); }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+
+  main { max-width: 1460px; margin: 0 auto; padding: 16px 18px 36px; display: flex; flex-direction: column; gap: 16px; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .kpi {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .kpi-val { font-size: 24px; font-weight: 700; color: #fff; line-height: 1.15; }
+  .kpi-sub { font-size: 12px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+  .card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .card-title { font-weight: 600; font-size: 13px; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .count-chip { background: var(--panel2); border: 1px solid var(--border); color: var(--muted); font-size: 11px; padding: 1px 7px; border-radius: 999px; }
+
+  .slots-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+    padding: 12px;
+  }
+  .slot-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 92px;
+  }
+  .slot-card.busy { border-color: rgba(59, 130, 246, 0.5); background: linear-gradient(180deg, rgba(59, 130, 246, 0.08), var(--panel)); }
+  .slot-card.idle { opacity: 0.6; }
+  .slot-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .slot-id { font-weight: 700; font-size: 12px; color: #fff; }
+  .slot-cmd { font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .slot-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); margin-top: auto; }
+
+  .serve-bar { display: flex; gap: 10px; flex-wrap: wrap; padding: 12px; }
+  .serve-chip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: rgba(34, 211, 238, 0.08);
+    border: 1px solid rgba(34, 211, 238, 0.35);
+    border-radius: 8px;
+    padding: 8px 12px;
+  }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left;
+    padding: 8px 12px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td { padding: 8px 12px; border-bottom: 1px solid rgba(51, 59, 72, 0.55); vertical-align: middle; }
+  tr.run-row { cursor: pointer; }
+  tr.run-row:hover { background: rgba(255, 255, 255, 0.03); }
+  tr.detail-row td { background: #161a20; padding: 10px 16px; }
+  .empty { padding: 24px; text-align: center; color: var(--muted); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .b-gate { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
+  .b-test { background: rgba(167, 139, 250, 0.18); color: #c4b5fd; }
+  .b-capture, .b-render { background: rgba(251, 146, 60, 0.18); color: #fdba74; }
+  .b-serve { background: rgba(34, 211, 238, 0.18); color: #67e8f9; }
+  .b-diff, .b-fuzz, .b-inspect { background: rgba(251, 191, 36, 0.18); color: #fde68a; }
+  .b-lune, .b-bench { background: rgba(139, 150, 165, 0.18); color: #cbd5e1; }
+
+  .p-running { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+  .p-analyzing { background: rgba(167, 139, 250, 0.18); color: var(--purple); }
+  .p-rendering { background: rgba(251, 146, 60, 0.18); color: var(--orange); }
+  .p-serving { background: rgba(34, 211, 238, 0.18); color: var(--cyan); }
+  .p-waiting { background: rgba(251, 191, 36, 0.18); color: var(--yellow); }
+  .p-fail { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+
+  .cmd-cell { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mem-bar-wrap { width: 84px; height: 5px; background: #2d3440; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .mem-bar { height: 100%; background: var(--accent); border-radius: 3px; }
+  .mem-bar.high { background: var(--orange); }
+  .mem-bar.crit { background: var(--red); }
+
+  .proc-tree { display: flex; flex-direction: column; gap: 5px; }
+  .proc-item {
+    display: grid;
+    grid-template-columns: 70px 85px 70px 65px 1fr;
+    gap: 10px;
+    align-items: center;
+    padding: 4px 8px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  .warn-banner {
+    background: rgba(251, 191, 36, 0.1);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    color: #fde68a;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    display: none;
+  }
+  .toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    color: #fff;
+    padding: 9px 14px;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="pulse" class="pulse"></span>
+    <span>rbxsim dashboard</span>
+    <span id="pollMeta" class="meta-pill mono">connecting...</span>
+  </div>
+  <input id="searchInput" type="text" placeholder="Filter project, cmd, PID..." />
+  <label class="toggle">
+    <input id="showLune" type="checkbox" checked />
+    Show standalone lune
+  </label>
+  <select id="intervalSel" title="Refresh interval">
+    <option value="1000">1s</option>
+    <option value="2000" selected>2s</option>
+    <option value="5000">5s</option>
+    <option value="0">Paused</option>
+  </select>
+  <button id="refreshBtn">Refresh</button>
+</header>
+
+<main>
+  <section class="kpis" id="kpiStrip"></section>
+
+  <div id="vmWarn" class="warn-banner"></div>
+
+  <section class="card" id="serveCard" style="display:none">
+    <div class="card-head">
+      <div class="card-title">Live rbxsim serve Viewers <span id="serveCount" class="count-chip">0</span></div>
+    </div>
+    <div class="serve-bar" id="serveBar"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">Local Pool Slots <span id="slotsCount" class="count-chip">0 / 8</span></div>
+      <span class="meta-pill" id="vmSummary"></span>
+    </div>
+    <div class="slots-grid" id="slotsGrid"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">Active Runs <span id="runsCount" class="count-chip">0</span></div>
+      <span class="meta-pill">Click any row to inspect its child processes</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Command</th>
+            <th>Status</th>
+            <th>Slot</th>
+            <th>Project / Worktree</th>
+            <th>Args</th>
+            <th>Elapsed</th>
+            <th>RAM</th>
+            <th>CPU</th>
+            <th>PID</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="runsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">Recent Pool History <span id="eventsCount" class="count-chip">0</span></div>
+      <span class="meta-pill">From %LOCALAPPDATA%\rbxsim-pool\events.jsonl</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Mode</th>
+            <th>Slot</th>
+            <th>Command</th>
+            <th>Duration</th>
+            <th>Wait</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  data: null,
+  expanded: new Set(),
+  timer: null,
+  intervalMs: 2000,
+  lastFetchAt: 0,
+};
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtDur(sec) {
+  if (sec == null || !isFinite(sec)) return "-";
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return m + "m " + String(rem).padStart(2, "0") + "s";
+  const h = Math.floor(m / 60);
+  return h + "h " + String(m % 60).padStart(2, "0") + "m";
+}
+
+function fmtMem(mb) {
+  if (!mb || mb < 0.1) return "0 MB";
+  if (mb >= 1024) return (mb / 1024).toFixed(2) + " GB";
+  return Math.round(mb) + " MB";
+}
+
+function fmtClock(ts) {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], { hour12: false });
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function subBadgeClass(sub) {
+  const k = (sub || "").toLowerCase();
+  if (["gate", "test", "capture", "render", "serve", "diff", "fuzz", "inspect", "lune", "bench"].includes(k)) {
+    return "b-" + k;
+  }
+  return "b-lune";
+}
+
+function phaseBadgeClass(phase) {
+  const k = (phase || "running").toLowerCase();
+  if (["running", "analyzing", "rendering", "serving", "waiting"].includes(k)) return "p-" + k;
+  return "p-running";
+}
+
+function liveElapsed(startedAt, fallback) {
+  if (!startedAt) return fallback || 0;
+  return Math.max(0, Date.now() / 1000 - startedAt);
+}
+
+async function killRun(pid, label, ev) {
+  if (ev) ev.stopPropagation();
+  if (!confirm("Terminate process tree for PID " + pid + " (" + label + ")?")) return;
+  try {
+    const res = await fetch("/api/kill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pid }),
+    });
+    const out = await res.json();
+    showToast(out.ok ? "Killed PID " + pid : "Kill failed: " + (out.message || out.error));
+    await fetchStatus(true);
+  } catch (err) {
+    showToast("Kill request failed: " + err);
+  }
+}
+
+function render() {
+  const d = state.data;
+  if (!d) return;
+  const s = d.summary || {};
+  const q = document.getElementById("searchInput").value.trim().toLowerCase();
+  const showLune = document.getElementById("showLune").checked;
+
+  document.getElementById("pollMeta").textContent =
+    "updated " + fmtClock(d.timestamp) + " (" + (d.pollMs ?? 0) + "ms)";
+
+  const passRate = s.recentTotal > 0 ? Math.round((s.recentPass / s.recentTotal) * 100) : 100;
+  const vm = d.vm;
+  const vmTitle = vm && vm.enabled ? (vm.name || vm.host) : "Off";
+  const vmSub = vm && vm.enabled
+    ? esc(vm.machineType || "") + " - " + (vm.vmSlots || 0) + " slots" + (s.recentVmFallbacks ? " - " + s.recentVmFallbacks + " fallbacks" : "")
+    : "Local only";
+
+  document.getElementById("kpiStrip").innerHTML = `
+    <div class="kpi">
+      <div class="kpi-label">Active rbxsim Runs</div>
+      <div class="kpi-val mono">${s.activeRbxsim ?? 0}</div>
+      <div class="kpi-sub">
+        <span>${s.waiting ? s.waiting + " waiting" : "0 queued"}</span>
+        <span>+ ${s.activeLune ?? 0} standalone lune</span>
+      </div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Local Pool Slots</div>
+      <div class="kpi-val mono">${s.localSlotsBusy ?? 0} / ${s.localSlotsLimit ?? 8}</div>
+      <div class="kpi-sub">
+        <span>${Math.max(0, (s.localSlotsLimit ?? 8) - (s.localSlotsBusy ?? 0))} free</span>
+        ${s.serveCount ? `<span>- ${s.serveCount} live serve</span>` : ""}
+      </div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Active Memory</div>
+      <div class="kpi-val mono">${fmtMem(s.totalMemRbxsimMB)}</div>
+      <div class="kpi-sub"><span>All lune + rbxsim: ${fmtMem(s.totalMemAllMB)}</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Recent Pass Rate</div>
+      <div class="kpi-val mono" style="color:${passRate >= 85 ? "var(--green)" : passRate >= 60 ? "var(--yellow)" : "var(--red)"}">${s.recentTotal ? passRate + "%" : "-"}</div>
+      <div class="kpi-sub">
+        <span>${s.recentPass ?? 0} pass / ${s.recentFail ?? 0} fail</span>
+        <span>avg ${fmtDur(s.recentAvgDurationS)}</span>
+      </div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Remote VM Offload</div>
+      <div class="kpi-val" style="font-size:17px;padding-top:4px">${esc(vmTitle)}</div>
+      <div class="kpi-sub">${vmSub}</div>
+    </div>
+  `;
+
+  const vmWarn = document.getElementById("vmWarn");
+  if (s.latestVmFallback && s.latestVmFallback.ts && (Date.now() / 1000 - s.latestVmFallback.ts) < 1800) {
+    const reason = s.latestVmFallback.reason || {};
+    const errLine = String(reason.err || reason.stage || "VM unreachable").split(/\r?\n/).find((l) => l.trim() && !l.startsWith("@")) || "VM unreachable";
+    vmWarn.style.display = "block";
+    vmWarn.innerHTML = `<strong>VM offload fallback (${fmtClock(s.latestVmFallback.ts)}):</strong> ${esc(s.latestVmFallback.host || "")} (${esc(reason.stage || "")}) - ${esc(errLine.slice(0, 160))}`;
+  } else {
+    vmWarn.style.display = "none";
+  }
+
+  const serveCard = document.getElementById("serveCard");
+  const serves = d.serveInstances || [];
+  if (serves.length > 0) {
+    serveCard.style.display = "";
+    document.getElementById("serveCount").textContent = String(serves.length);
+    document.getElementById("serveBar").innerHTML = serves.map((sv) => `
+      <div class="serve-chip">
+        <span class="badge b-serve">:${sv.port}</span>
+        <div>
+          <div><a href="${esc(sv.url)}" target="_blank" rel="noopener">${esc(sv.url)}</a></div>
+          <div class="meta-pill">${esc(sv.project)} - ${fmtMem(sv.memMB)}</div>
+        </div>
+      </div>
+    `).join("");
+  } else {
+    serveCard.style.display = "none";
+  }
+
+  const slots = d.slots || [];
+  document.getElementById("slotsCount").textContent = (s.localSlotsBusy ?? 0) + " / " + (s.localSlotsLimit ?? slots.length);
+  document.getElementById("vmSummary").textContent = vm && vm.host ? "VM: " + vm.host : "";
+  document.getElementById("slotsGrid").innerHTML = slots.map((sl) => {
+    if (!sl.busy) {
+      return `
+        <div class="slot-card idle">
+          <div class="slot-top">
+            <span class="slot-id mono">SLOT ${sl.slot}</span>
+            <span class="count-chip">IDLE</span>
+          </div>
+          <div class="slot-foot"><span>Available</span></div>
+        </div>
+      `;
+    }
+    const elapsed = liveElapsed(sl.startedAt, sl.elapsedS);
+    return `
+      <div class="slot-card busy">
+        <div class="slot-top">
+          <span class="slot-id mono">SLOT ${sl.slot}</span>
+          <span class="badge ${phaseBadgeClass(sl.phase)}">${esc(sl.phase)}</span>
+        </div>
+        <div class="slot-cmd mono" title="${esc(sl.cmd)}">${esc(sl.cmd)}</div>
+        <div class="meta-pill" title="${esc(sl.cwd)}">${esc(sl.project)}</div>
+        <div class="slot-foot mono">
+          <span>${fmtDur(elapsed)} - ${fmtMem(sl.memMB)} - PID ${sl.pid || "?"}</span>
+          ${sl.pid ? `<button class="danger" onclick="killRun(${sl.pid}, 'slot ${sl.slot}', event)">Kill</button>` : ""}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const runs = (d.runs || []).filter((r) => {
+    if (!showLune && r.kind !== "rbxsim") return false;
+    if (!q) return true;
+    const hay = [r.subcommand, r.project, r.args, r.cmd, r.phase, String(r.rootPid), r.cwd].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  document.getElementById("runsCount").textContent = String(runs.length);
+
+  if (runs.length === 0) {
+    document.getElementById("runsBody").innerHTML = `<tr><td colspan="10" class="empty">No active rbxsim runs matching filter.</td></tr>`;
+  } else {
+    document.getElementById("runsBody").innerHTML = runs.map((r) => {
+      const elapsed = liveElapsed(r.startedAt, r.elapsedS);
+      const memPct = Math.min(100, Math.round((r.memMB / 1500) * 100));
+      const memCls = r.memMB >= 1000 ? "crit" : r.memMB >= 500 ? "high" : "";
+      const expanded = state.expanded.has(r.id);
+      const urlHtml = (r.urls || []).map((u) => `<a href="${esc(u)}" target="_blank" onclick="event.stopPropagation()">${esc(u)}</a>`).join(" ");
+      let row = `
+        <tr class="run-row" onclick="toggleExpand('${esc(r.id)}')">
+          <td>
+            <span class="badge ${subBadgeClass(r.subcommand)}">${esc(r.subcommand)}</span>
+            ${r.processCount > 1 ? `<span class="meta-pill mono" title="Processes in tree">x${r.processCount}</span>` : ""}
+          </td>
+          <td><span class="badge ${phaseBadgeClass(r.phase)}">${esc(r.phase)}</span></td>
+          <td class="mono">${r.slot != null ? "#" + r.slot : "-"}</td>
+          <td title="${esc(r.cwd)}">${esc(r.project)}</td>
+          <td class="cmd-cell mono" title="${esc(r.cmd)}">${urlHtml ? urlHtml + " " : ""}${esc(r.args || r.cmd)}</td>
+          <td class="mono">${fmtDur(elapsed)}</td>
+          <td class="mono">
+            <div>${fmtMem(r.memMB)}</div>
+            <div class="mem-bar-wrap"><div class="mem-bar ${memCls}" style="width:${memPct}%"></div></div>
+          </td>
+          <td class="mono">${r.cpuS.toFixed(1)}s</td>
+          <td class="mono">${r.rootPid}</td>
+          <td><button class="danger" onclick="killRun(${r.rootPid}, '${esc(r.subcommand)}', event)">Kill</button></td>
+        </tr>
+      `;
+      if (expanded) {
+        const items = (r.processes || []).map((p) => `
+          <div class="proc-item mono">
+            <span>PID ${p.pid}</span>
+            <span class="badge b-lune">${esc(p.role)}</span>
+            <span>${fmtMem(p.memMB)}</span>
+            <span>${p.cpuS.toFixed(1)}s</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.cmd)}">${esc(p.name)}: ${esc(p.cmd)}</span>
+          </div>
+        `).join("");
+        row += `
+          <tr class="detail-row">
+            <td colspan="10">
+              <div class="meta-pill mono" style="margin-bottom:6px">CWD: ${esc(r.cwd || "unknown")}</div>
+              <div class="proc-tree">${items}</div>
+            </td>
+          </tr>
+        `;
+      }
+      return row;
+    }).join("");
+  }
+
+  const events = (d.events || []).filter((e) => {
+    if (!q) return true;
+    const hay = [e.mode, e.cmd, String(e.slot ?? ""), String(e.rc ?? ""), e.host || ""].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  document.getElementById("eventsCount").textContent = String(events.length);
+
+  if (events.length === 0) {
+    document.getElementById("eventsBody").innerHTML = `<tr><td colspan="7" class="empty">No pool history events found.</td></tr>`;
+  } else {
+    document.getElementById("eventsBody").innerHTML = events.slice(0, 40).map((e) => {
+      const isFallback = e.mode === "vm_fallback";
+      const ok = !isFallback && e.rc === 0;
+      const badge = isFallback
+        ? `<span class="badge p-waiting" title="${esc(e.reason?.err || e.reason?.stage || "")}">FALLBACK</span>`
+        : ok
+          ? `<span class="badge p-running">PASS</span>`
+          : `<span class="badge p-fail">EXIT ${esc(e.rc)}</span>`;
+      return `
+        <tr>
+          <td class="mono">${fmtClock(e.ts)}</td>
+          <td class="mono">${esc(e.mode || "-")}</td>
+          <td class="mono">${e.slot != null ? "#" + e.slot : "-"}</td>
+          <td class="cmd-cell mono" title="${esc(e.cmd || "")}">${esc(e.cmd || "-")}</td>
+          <td class="mono">${e.durationS != null ? fmtDur(e.durationS) : "-"}</td>
+          <td class="mono">${e.waitS != null ? fmtDur(e.waitS) : "-"}</td>
+          <td>${badge}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+}
+
+function toggleExpand(id) {
+  if (state.expanded.has(id)) state.expanded.delete(id);
+  else state.expanded.add(id);
+  render();
+}
+
+async function fetchStatus(forceRefresh = false) {
+  const pulse = document.getElementById("pulse");
+  try {
+    const res = await fetch(forceRefresh ? "/api/refresh" : "/api/status", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    state.data = await res.json();
+    state.lastFetchAt = Date.now();
+    pulse.className = state.intervalMs === 0 ? "pulse paused" : "pulse";
+    render();
+  } catch (err) {
+    pulse.className = "pulse err";
+    document.getElementById("pollMeta").textContent = "disconnected: " + err.message;
+  }
+}
+
+function schedule() {
+  clearInterval(state.timer);
+  state.timer = null;
+  if (state.intervalMs > 0) {
+    state.timer = setInterval(() => fetchStatus(false), state.intervalMs);
+  }
+  const pulse = document.getElementById("pulse");
+  if (state.intervalMs === 0) pulse.className = "pulse paused";
+}
+
+document.getElementById("intervalSel").addEventListener("change", (e) => {
+  state.intervalMs = Number(e.target.value);
+  schedule();
+});
+document.getElementById("refreshBtn").addEventListener("click", () => fetchStatus(true));
+document.getElementById("searchInput").addEventListener("input", render);
+document.getElementById("showLune").addEventListener("change", render);
+
+setInterval(() => {
+  if (state.data && state.intervalMs > 0) render();
+}, 1000);
+
+fetchStatus(true);
+schedule();
+</script>
+</body>
+</html>
