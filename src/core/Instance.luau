@@ -654,6 +654,7 @@ function Methods:Clone()
 		copy.__attributes = node:GetAttributes()
 		copy.__pivotSet = node.__pivotSet
 		copy.__props = table.clone(node.__props)
+		copy.__contentObject, copy.__meshBounds = rawget(node, "__contentObject"), rawget(node, "__meshBounds")
 		for _, child in node.__children do
 			if child.Archivable then copyTree(child).Parent = copy end
 		end

@@ -85,8 +85,11 @@ local BOOLEAN = {
 	["highlight-geom"] = true,
 	["all-viewports"] = true,
 	["no-smoke"] = true,
+	anchored = true,
 }
 local VALUE_OPTS = {
+	format = true,
+	scale = true,
 	players = true,
 	fps = true,
 	seconds = true,
@@ -167,6 +170,7 @@ local NUMERIC = {
 	seed = { -math.huge, true }, epoch = { 0, true }, ["max-gui"] = { 0, true }, ["analyze-max"] = { 0, true }, timeout = { 0 },
 	["max-frame-instances"] = { 0, true }, ["max-frame-descendants"] = { 0 }, ["max-avg-step-ms"] = { 0 },
 	["chunk-warn-lines"] = { 0, true }, ["chunk-warn-kb"] = { 0 }, ["geom-budget"] = { 0, true }, jobs = { 1, true },
+	scale = { 0, false, true },
 }
 
 local function checkNumber(name: string, value: string)
@@ -210,11 +214,12 @@ local COMMAND_OPTIONS = {
 	serve = optionSet(COMMON, "port watch no-watch view"),
 	proto = optionSet("template port force help version"),
 	selftest = optionSet("help version"),
+	["import-mesh"] = optionSet("out format scale anchored json help version"),
 }
 -- Options that only shape how --probe-module loads the module; anything else asks for a real gate run.
 local PROBE_ONLY = optionSet("probe-module json overlay no-studio prod seed epoch signal-behavior trace-loads chunk-warn-lines",
 	"chunk-warn-kb profile isolate timeout _supervised _run _isolated-worker _diag-dir")
-local MAX_POSITIONAL = { gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, proto = 2, selftest = 1 }
+local MAX_POSITIONAL = { ["import-mesh"] = 2, gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, proto = 2, selftest = 1 }
 
 local function checkCommandArgs(name: string, parsed: any)
 	local allowed = COMMAND_OPTIONS[name]
@@ -325,6 +330,7 @@ Usage:
                            [--latency MS] [--no-studio|--prod] [--json]
   rbxsim serve   <project> [--port N] [--players N] [--overlay DIR]... [--no-watch]
   rbxsim eval    <project> [--dm server|client] [--code "..." | -f file.luau] [--seconds S]
+  rbxsim import-mesh <file.obj|glb|gltf|blend|fbx> [--out PATH] [--format model.json|rbxmx] [--scale N] [--anchored]
   rbxsim --version
   rbxsim --help | rbxsim <command> --help
 
@@ -353,6 +359,20 @@ Scenario scripts receive one argument, a table:
 
 -- Focused per-command usage printed by `rbxsim <command> --help`.
 local COMMAND_HELP = {
+	["import-mesh"] = [[
+rbxsim import-mesh - turn a mesh or Blender file into a model of MeshParts
+
+Usage:
+  rbxsim import-mesh <input> [--out PATH] [--format model.json|rbxmx] [--scale N] [--anchored]
+
+<input> is .obj (+.mtl), .glb, .gltf, .blend or .fbx. .blend and .fbx are converted to .glb by headless Blender
+(RBXSIM_BLENDER, `blender` on PATH, or the newest install; 5.2 preferred). The .glb, and a copy of a mesh file
+from elsewhere, are written beside the model and replace files of the same names. The model holds one MeshPart per
+object and material with its size, position and colour; MeshId names the mesh file beside the model (copied there
+when needed) and the rbxsim_submesh attribute names the group. --scale is studs per mesh unit. --format defaults
+to the extension of --out, else model.json. Roblox Studio cannot load a local MeshId: upload the mesh for the game.
+Prints a JSON summary: { ok, out, mesh, format, parts, triangles, bounds }.
+]],
 	gate = [[
 rbxsim gate - pre-Studio quality gate
 
@@ -1448,6 +1468,30 @@ function commands.serve(parsed): number
 	print("[rbxsim] press Ctrl+C to stop")
 	-- net.serve keeps the Lune process alive until interrupted.
 	return -1
+end
+
+commands["import-mesh"] = function(parsed): number
+	local input = parsed.positional[2]
+	if not input then
+		error("usage: rbxsim import-mesh <input> [--out PATH] [--format model.json|rbxmx] [--scale N] [--anchored]", 0)
+	end
+	local args = { rbxsimRoot .. "/tools/import_mesh.py", toAbsolute(input) }
+	for _, name in { "out", "format", "scale" } do
+		local value = parsed.opts[name]
+		if value then
+			table.insert(args, "--" .. name)
+			table.insert(args, if name == "out" then toAbsolute(value) else value)
+		end
+	end
+	if parsed.opts.anchored then
+		table.insert(args, "--anchored")
+	end
+	local result = process.exec(findPython(), args)
+	print((string.gsub(result.stdout, "%s+$", "")))
+	if not result.ok and result.stderr ~= "" then
+		print(result.stderr)
+	end
+	return if result.ok then 0 else 1
 end
 
 function commands.proto(parsed): number

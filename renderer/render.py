@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import functools
 import html
@@ -40,6 +41,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import numpy as np
 
 import lighting_fx
+import mesh_loader
 
 NEAR = 0.1
 SMALL_TRIANGLE = 200
@@ -476,6 +478,8 @@ MESH_SHAPES = {"Sphere": "MeshSphere", "Head": "MeshHead", "Cylinder": "MeshCyli
                "SpecialCylinder": "SpecialCylinder", "Wedge": "Wedge", "Brick": "Block"}
 MATTE_MATERIALS = {"Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"}
 SHINY_MATERIALS = {"Metal", "DiamondPlate", "Glass", "Ice", "ForceField"}
+TRIANGLE_MESH_KINDS = ("FileMesh", "EditableMesh", "Inline")
+_warned_meshes = set()
 DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
                  "Bottom": (0, -1, 0), "Front": (0, 0, -1), "Back": (0, 0, 1)}
 
@@ -795,6 +799,8 @@ class Renderer:
         self.owner = np.zeros((self.height, self.width), dtype=np.int32)
         self.part_index = 0
         self.faces, self.face_colors, self.glowing = {}, {}, set()
+        self.gradients, self._meshes = {}, {}
+        self._face_extra = 0
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
         self._flat_z = memoryview(self.zbuf).cast("B").cast("f")
@@ -921,12 +927,57 @@ class Renderer:
             self._draw_packed_parts(parts)
             self._color_faces()
             return
+        extra = 0
         for self.part_index, part in enumerate(_as_list(parts)):
+            self._face_extra = extra
             self.add_part(part)
+            extra += self._extra_faces(part.get("mesh"))
         self._color_faces()
 
     def _face_id(self, number):
-        return self.part_index * FACES_PER_PART + number + 1
+        return self.part_index * FACES_PER_PART + self._face_extra + number + 1
+
+    def _extra_faces(self, mesh):
+        loaded = self._mesh_of(mesh)
+        return max(0, len(loaded.triangles) - FACES_PER_PART) if loaded else 0
+
+    def _mesh_of(self, mesh):
+        if not mesh or mesh.get("kind") not in TRIANGLE_MESH_KINDS or (mesh["kind"] == "FileMesh" and not mesh.get("file")):
+            return None
+        key = id(mesh)
+        if key not in self._meshes:
+            try:
+                if mesh["kind"] == "FileMesh":
+                    loaded = mesh_loader.load_mesh(mesh["file"], mesh.get("submesh"))
+                else:
+                    loaded = mesh_loader.inline_mesh(mesh["verts"], mesh["faces"], mesh.get("faceColors"))
+            except Exception as error:
+                loaded = None
+                message = f"rbxsim render: mesh {mesh.get('file') or mesh['kind']} drawn as a box: {error}"
+                if message not in _warned_meshes:
+                    _warned_meshes.add(message)
+                    print(message, file=sys.stderr)
+            self._meshes[key] = loaded
+        return self._meshes[key]
+
+    def caster_triangles(self, detail):
+        mesh = detail.get("mesh") or {}
+        loaded = self._mesh_of(mesh)
+        if loaded is None:
+            return None
+        local, _ = loaded.normalized()
+        size = detail.get("visualSize") or detail.get("size") or (1, 1, 1)
+        signs = np.sign(np.array(mesh.get("scale") or (1, 1, 1), dtype=np.float64))
+        signs[signs == 0] = 1
+        extent = np.array([abs(float(v)) for v in size], dtype=np.float64) * signs
+        tris = local * extent
+        if signs.prod() < 0:
+            tris = tris[:, [0, 2, 1]]
+        a = tris[:, 0]
+        e1 = tris[:, 1] - a
+        e2 = tris[:, 2] - a
+        normal = np.cross(e1, e2)
+        return a, e1, e2, normal
 
     def _face_color(self, face):
         if face not in self.face_colors:
@@ -943,11 +994,30 @@ class Renderer:
                 colors[face] = (*self._face_color(face), 255)
                 glows[face] = face in self.glowing
         np.copyto(self.rgba.view(np.uint32)[:, :, 0], colors.view(np.uint32)[self.owner, 0], where=self.owner > 0)
+        if self.gradients:
+            self._color_gradients(len(colors))
         if glows.any():
             self.emissive = np.where(glows[self.owner][:, :, None], self.rgba[:, :, :3], np.uint8(0))
 
+    def _color_gradients(self, count):
+        ids = [face for face in self.gradients if face < count]
+        if not ids:
+            return
+        slot_of = np.full(count, -1, dtype=np.int32)
+        slot_of[ids] = np.arange(len(ids))
+        slot = slot_of[self.owner]
+        ys, xs = np.nonzero(slot >= 0)
+        planes = np.array([self.gradients[face] for face in ids])[slot[ys, xs]]
+        values = planes[:, :, 0] * (xs + 0.5)[:, None] + planes[:, :, 1] * (ys + 0.5)[:, None] + planes[:, :, 2]
+        self.rgba[ys, xs, :3] = np.rint(np.clip(values, planes[:, :, 3], planes[:, :, 4])).astype(np.uint8)
+
     def _draw_packed_parts(self, parts):
         rows, details = parts["rows"], parts["details"]
+        extras = sorted((int(i), self._extra_faces(d["mesh"])) for i, d in details.items() if d.get("mesh"))
+        mesh_at = [i for i, _ in extras]
+        extra_before = [0]
+        for _, extra in extras:
+            extra_before.append(extra_before[-1] + extra)
         half = rows[:, 3:6] * 0.5
         ball = rows[:, 19] == 1
         half[ball] = half[ball].max(axis=1, keepdims=True)
@@ -990,6 +1060,7 @@ class Renderer:
             if not marks and (x0 >= x1 or y0 >= y1 or self._covered(x0, x1, y0, y1, w)):
                 continue
             self.part_index, self.opaque_edges, self.trans_faces = i, [], []
+            self._face_extra = extra_before[bisect.bisect_left(mesh_at, i)]
             self.add_part({"pos": r[0:3], "size": r[3:6], "right": r[6:9], "up": r[9:12], "look": r[12:15],
                            "color": r[15:18], "transparency": r[18], "shape": PACKED_SHAPES[int(r[19])],
                            "material": parts["materials"][int(r[20])], "id": part_id, **details.get(str(i), {})})
@@ -1005,10 +1076,19 @@ class Renderer:
 
     def add_part(self, part):
         shape = part.get("shape", "Block")
-        pos = tuple(map(float, part["pos"]))
-        size = tuple(map(float, part.get("size", [1, 1, 1])))
+        raw_pos = part.get("pos")
+        raw_size = part.get("size", [1, 1, 1])
+        if raw_pos is None or any(v is None for v in raw_pos) or any(v is None for v in raw_size):
+            return
+        pos = tuple(map(float, raw_pos))
+        size = tuple(map(float, raw_size))
+        if not (all(math.isfinite(v) for v in pos) and all(math.isfinite(v) for v in size)):
+            return
         mesh = part.get("mesh") or {}
-        if mesh.get("kind") in MESH_SHAPES:
+        triangle_mesh = self._mesh_of(mesh)
+        if triangle_mesh is not None:
+            size = tuple(abs(float(v)) for v in part.get("visualSize") or size)
+        elif mesh.get("kind") in MESH_SHAPES:
             shape = MESH_SHAPES[mesh["kind"]]
             size = part.get("visualSize") or [v * s for v, s in zip(size, mesh.get("scale", [1, 1, 1]))]
             size = tuple(abs(v) for v in size)
@@ -1018,9 +1098,16 @@ class Renderer:
                 or abs(cx) > cz * self.tanHalfH + rad * self.secH
                 or abs(cy) > cz * self.tanHalfV + rad * self.secV):
             return
-        right = tuple(map(float, part.get("right", [1, 0, 0])))
-        up = tuple(map(float, part.get("up", [0, 1, 0])))
-        look = tuple(map(float, part.get("look", [0, 0, -1])))
+        raw_right = part.get("right", [1, 0, 0])
+        raw_up = part.get("up", [0, 1, 0])
+        raw_look = part.get("look", [0, 0, -1])
+        if any(v is None for v in raw_right) or any(v is None for v in raw_up) or any(v is None for v in raw_look):
+            return
+        right = tuple(map(float, raw_right))
+        up = tuple(map(float, raw_up))
+        look = tuple(map(float, raw_look))
+        if not (all(math.isfinite(v) for v in right) and all(math.isfinite(v) for v in up) and all(math.isfinite(v) for v in look)):
+            return
         color = tuple(map(float, part.get("color", [0.8, 0.8, 0.8])))
         transparency = float(part.get("transparency", 0.0))
         alpha = int(round((1.0 - transparency) * 255.0))
@@ -1031,6 +1118,10 @@ class Renderer:
         nearby = self.nearby_lights(pos, rad)
         hl_indices = self.highlight_of.get(part.get("id"))
         silhouettes = [self.highlight_shapes[i] for i in hl_indices] if hl_indices else None
+
+        if triangle_mesh is not None:
+            self.add_mesh(triangle_mesh, mesh, pos, size, (right, up, look), color, alpha, material, nearby, silhouettes)
+            return
 
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
@@ -1108,6 +1199,153 @@ class Renderer:
                 self.add_fx_quad(patch, decal.get("color", [1, 1, 1]),
                                  0.38 * clamp(decal.get("alpha", 1)) * alpha / 255,
                                  bias=0.0002, sort_depth=depth - 1e-4)
+
+    def add_mesh(self, loaded, mesh, pos, size, basis, color, alpha, material, nearby, silhouettes):
+        local, corner_normals = loaded.normalized()
+        signs = np.sign(np.array(mesh.get("scale") or (1, 1, 1), dtype=np.float64))
+        signs[signs == 0] = 1
+        extent = np.array(size) * signs
+        part_right, part_up, part_look = (np.array(v) for v in basis)
+        axes = np.array([part_right, part_up, -part_look])
+        world = np.array(pos) + (local * extent) @ axes
+        if corner_normals is not None:
+            safe = np.where(np.abs(extent) < 1e-6, 1e-6, extent)
+            corner_normals = (corner_normals / safe) @ axes
+        order = [0, 2, 1] if signs.prod() < 0 else [0, 1, 2]
+        world = world[:, order]
+        if corner_normals is not None:
+            corner_normals = corner_normals[:, order]
+        normal = np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0])
+        length = np.linalg.norm(normal, axis=1)
+        normal /= np.maximum(length, 1e-12)[:, None]
+        facing = np.einsum("ij,ij->i", normal, world[:, 0] - self.cpos) < 0
+        if loaded.double_sided or mesh.get("doubleSided"):
+            normal[~facing] *= -1
+            if corner_normals is not None:
+                corner_normals[~facing] *= -1
+            facing[:] = True
+        camera = np.array([self.right, self.up, self.look]).T
+        seen = (world - self.cpos) @ camera
+        depth = seen[:, :, 2]
+        keep = facing & (length > 1e-12) & (depth.max(axis=1) >= NEAR)
+        scale = np.maximum(depth, NEAR)
+        x = np.clip((seen[:, :, 0] / (scale * self.tanHalfH) * 0.5 + 0.5) * self.width, -1e6, 1e6)
+        y = np.clip((0.5 - seen[:, :, 1] / (scale * self.tanHalfV) * 0.5) * self.height, -1e6, 1e6)
+        whole = depth.min(axis=1) >= NEAR
+        keep &= ~(whole & ((x.max(axis=1) < 0) | (x.min(axis=1) >= self.width)
+                           | (y.max(axis=1) < 0) | (y.min(axis=1) >= self.height)))
+        screen = np.stack([x, y, 1.0 / scale], axis=2)
+
+        if corner_normals is not None:
+            lengths = np.linalg.norm(corner_normals, axis=2, keepdims=True)
+            corner_normals = np.where(lengths > 1e-9, corner_normals / np.maximum(lengths, 1e-9), normal[:, None, :])
+            flat = np.abs(corner_normals - normal[:, None, :]).max(axis=(1, 2)) < 2e-3
+        else:
+            flat = np.ones(len(world), dtype=bool)
+        shades = loaded.colors.tolist() if loaded.varied else None
+        centers = world.mean(axis=1).tolist()
+        depths = depth.mean(axis=1).tolist()
+        emissive = material in ("Neon", "Glow")
+        batch, batch_faces, batch_normals = [], [], []
+        for number in np.flatnonzero(keep).tolist():
+            n = tuple(normal[number].tolist())
+            base = tuple(shades[number]) if shades else color
+            smooth = not (flat[number] or emissive)
+            if whole[number]:
+                triangles = [screen[number]]
+            else:
+                polygon = self.clip_near(seen[number].tolist())
+                if len(polygon) < 3:
+                    continue
+                verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in polygon]
+                triangles = [np.array([verts[0], verts[i], verts[i + 1]]) for i in range(1, len(verts) - 1)]
+                smooth = False
+            for shapes in silhouettes or ():
+                shapes.extend([tuple(v) for v in triangle.tolist()] for triangle in triangles)
+            average = max(NEAR, depths[number])
+            if alpha >= 255:
+                face = self._face_id(number)
+                self.faces[face] = base, n, material, world[number].tolist(), nearby, average
+                if smooth:
+                    corners = [self._opaque_shade(base, tuple(corner_normals[number, i].tolist()), material,
+                                                  tuple(world[number, i].tolist()), nearby, max(NEAR, float(depth[number, i])))
+                               for i in range(3)]
+                    plane = self._color_plane(screen[number], corners)
+                    if plane is None:
+                        smooth = False
+                    else:
+                        self.gradients[face] = plane
+                        self.face_colors[face] = corners[0]
+                if not smooth:
+                    self.face_colors[face] = self._opaque_shade(base, n, material, tuple(centers[number]), nearby, average)
+                if emissive:
+                    self.glowing.add(face)
+                for triangle in triangles:
+                    batch.append(triangle)
+                    batch_faces.append(face)
+                    batch_normals.append(n)
+            else:
+                col = self._shade(base, n, material, tuple(centers[number]), nearby, average)
+                for triangle in triangles:
+                    verts = [tuple(v) for v in triangle.tolist()]
+                    self.trans_faces.append((average, "poly", (verts, col, alpha, None, None, emissive, self.part_index, n)))
+        if batch:
+            self._raster_batch(np.array(batch), np.array(batch_faces, dtype=np.int64), batch_normals)
+
+    @staticmethod
+    def _color_plane(verts, colors):
+        (x0, y0), (x1, y1), (x2, y2) = verts[:, :2].tolist()
+        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if abs(area) < 1.0:
+            return None
+        plane = []
+        for c0, c1, c2 in zip(*colors):
+            a = ((c1 - c0) * (y2 - y0) - (c2 - c0) * (y1 - y0)) / area
+            b = ((c2 - c0) * (x1 - x0) - (c1 - c0) * (x2 - x0)) / area
+            plane.append((a, b, c0 - a * x0 - b * y0, min(c0, c1, c2), max(c0, c1, c2)))
+        return plane
+
+    def _raster_batch(self, triangles, faces, normals=None):
+        if self.highlight_geom:
+            for (v0, v1, v2), face, normal in zip(triangles.tolist(), faces.tolist(), normals or [None] * len(faces)):
+                self._raster_tri_opaque(v0, v1, v2, face, normal)
+            return
+        x, y, w = triangles[:, :, 0], triangles[:, :, 1], triangles[:, :, 2]
+        area = (x[:, 1] - x[:, 0]) * (y[:, 2] - y[:, 0]) - (y[:, 1] - y[:, 0]) * (x[:, 2] - x[:, 0])
+        triangles = np.where((area < 0)[:, None, None], triangles[:, [0, 2, 1]], triangles)
+        area = np.abs(area)
+        x, y, w = triangles[:, :, 0], triangles[:, :, 1], triangles[:, :, 2]
+        minx = np.maximum(0, np.floor(x.min(axis=1))).astype(np.int64)
+        maxx = np.minimum(self.width - 1, np.ceil(x.max(axis=1))).astype(np.int64)
+        miny = np.maximum(0, np.floor(y.min(axis=1))).astype(np.int64)
+        maxy = np.minimum(self.height - 1, np.ceil(y.max(axis=1))).astype(np.int64)
+        shown = (area >= 1e-4) & (minx <= maxx) & (miny <= maxy)
+        boxes = np.where(shown, (maxx - minx + 1) * (maxy - miny + 1), 0)
+        for i in np.flatnonzero(boxes > SMALL_TRIANGLE).tolist():
+            self._raster_tri_opaque(*triangles[i].tolist(), int(faces[i]))
+        small = np.flatnonzero((boxes > 0) & (boxes <= SMALL_TRIANGLE))
+        for start in range(0, len(small), 20000):
+            group = small[start:start + 20000]
+            counts = boxes[group]
+            which = np.repeat(group, counts)
+            step = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+            width = (maxx - minx + 1)[which]
+            col, row = minx[which] + step % width, miny[which] + step // width
+            px, py = col + 0.5, row + 0.5
+            (x0, x1, x2), (y0, y1, y2), (w0, w1, w2) = x[which].T, y[which].T, w[which].T
+            e0 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+            e1 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
+            e2 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
+            inside = (e0 >= 0) & (e1 >= 0) & (e2 >= 0)
+            invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area[which])).astype(np.float32)[inside]
+            pixel, face = (row * self.width + col)[inside], faces[which][inside]
+            best = np.lexsort((face, -invz, pixel))
+            best = best[np.r_[True, pixel[best][1:] != pixel[best][:-1]]] if best.size else best
+            pixel, invz, face = pixel[best], invz[best], face[best]
+            zbuf, owner = self.zbuf.reshape(-1), self.owner.reshape(-1)
+            wins = (invz > zbuf[pixel]) | ((invz == zbuf[pixel]) & (owner[pixel] > face))
+            zbuf[pixel[wins]] = invz[wins]
+            owner[pixel[wins]] = face[wins]
 
     @staticmethod
     def _face_center(world):

@@ -148,6 +148,17 @@ rbxsim gate . --overlay ../staged --analyze --strict --baseline boot \
 
 `gate` also exits 1 when nothing was really tested: no script ran, a mapped `.luau` file does not compile even if nobody requires it (`syntaxErrors`), an overlay maps no file into the project, a scenario is empty or never resumes, or the run takes longer than `--timeout S` (default 600 seconds of real time, 3600 for `capture`, `0` = never). A mistyped number, an extra argument and an option the command does not read exit 2.
 
+## Custom meshes
+
+`.obj` (+`.mtl`), `.glb` and `.gltf` files in a Rojo project load as `MeshPart`s, and a local `MeshId`, a `rbxsim_mesh` attribute or an `EditableMesh` draws as real triangles in pictures and ViewportFrames. Real Rojo ignores mesh files, and Roblox cannot load a local `MeshId`, so upload the mesh for the game itself.
+
+```
+rbxsim import-mesh sword.blend --out assets/sword.model.json --anchored
+blender --background --factory-startup --python tools/make_demo_blender_model.py -- out/
+```
+
+Textures are not drawn: colour comes from the material or vertex colours. A mesh made with `EditableMesh` on the server shows as a box in client views, so build it in a client script to see it there. Tests: `python tests/test_mesh_loader.py`.
+
 ## `--act` DSL
 
 `--act "<token>; <token>; ..."` works on `inspect`, `gate`, `capture`, `diff`, and `fuzz`, and can be repeated. Tokens run in order. `eval` and `assert` step the simulation until their code returns, at most 10 simulated seconds. The gate stops right after the last token, so end with `wait:1` to catch a delayed error. Escape a literal semicolon with `\;`, as in `--act "eval:local a=1\; return a"`. A pair of backslashes before a separator leaves one literal backslash and starts the next action.

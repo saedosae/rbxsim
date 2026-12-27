@@ -6,6 +6,7 @@ local Signal=require("../core/Signal")
 local D=require("../core/Datatypes")
 local Types=require("../core/Types")
 local TextMetrics=require("./TextMetrics")
+local MeshLoader=require("./MeshLoader")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
 local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
@@ -382,6 +383,7 @@ local function assets(s,ctx)
 		local mesh=Instance.new("MeshPart",ctx)
 		mesh:_rawSet("MeshId",resolved,true)
 		if sourceObj then mesh.__contentObject=sourceObj end
+		MeshLoader.adopt(mesh,sourceObj)
 		return mesh
 	end
 	function s.AssetService:CreateEditableMesh()
