@@ -668,26 +668,36 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 	}
 end
 
-local function support(cf,half,shape,axis)
-	local d = cf:VectorToObjectSpace(axis)
-	local x,y,z = math.sign(d.X)*half.X,math.sign(d.Y)*half.Y,math.sign(d.Z)*half.Z
+local function dot(a: vector,b: vector): number return a.x*b.x+a.y*b.y+a.z*b.z end
+local function magnitude(a: vector): number return math.sqrt(a.x*a.x+a.y*a.y+a.z*a.z) end
+local function unit(a: vector): vector
+	local length = magnitude(a)
+	return nativeVector(a.x/length,a.y/length,a.z/length)
+end
+local function scaled(a: vector,s: number): vector return nativeVector(a.x*s,a.y*s,a.z*s) end
+local function cross(a: vector,b: vector): vector
+	return nativeVector(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+end
+
+local function support(d: vector,half: vector,shape): vector
+	local x,y,z = math.sign(d.x)*half.x,math.sign(d.y)*half.y,math.sign(d.z)*half.z
 	if shape == "Cylinder" then
-		local length = math.sqrt(d.Y*d.Y+d.Z*d.Z)
-		local scale = if length > EPS then math.min(half.Y,half.Z)/length else 0
-		y,z = d.Y*scale,d.Z*scale
-	elseif shape == "Wedge" and y*half.Z > z*half.Y then
-		local sign = math.sign(d.Y*half.Y+d.Z*half.Z)
-		y,z = sign*half.Y,sign*half.Z
+		local length = math.sqrt(d.y*d.y+d.z*d.z)
+		local scale = if length > EPS then math.min(half.y,half.z)/length else 0
+		y,z = d.y*scale,d.z*scale
+	elseif shape == "Wedge" and y*half.z > z*half.y then
+		local sign = math.sign(d.y*half.y+d.z*half.z)
+		y,z = sign*half.y,sign*half.z
 	end
-	return cf:VectorToWorldSpace(Vector3.new(x,y,z))
+	return nativeVector(x,y,z)
 end
 
 local function closestSimplex(points)
-	local dist, closest, contact, keep = INF
-	local function consider(p,q,a,b,c)
-		local d = p:Dot(p)
+	local dist, closest, contact, ka, kb, kc = INF
+	local function consider(p: vector,q: vector,a,b,c)
+		local d = dot(p,p)
 		if d < dist then
-			dist,closest,contact,keep = d,p,q,{a,b,c}
+			dist,closest,contact,ka,kb,kc = d,p,q,a,b,c
 		end
 	end
 	local enclosed = #points == 4
@@ -695,61 +705,74 @@ local function closestSimplex(points)
 		consider(a.p,a.q,a)
 		for j = i+1,#points do
 			local b = points[j]
-			local edge = b.p-a.p
-			local length2 = edge:Dot(edge)
+			local edge: vector = b.p-a.p
+			local length2 = dot(edge,edge)
 			if length2 < EPS*EPS then enclosed = false continue end
-			local t = -edge:Dot(a.p)/length2
-			if t > 0 and t < 1 then consider(a.p+edge*t,a.q:Lerp(b.q,t),a,b) end
+			local t = -dot(edge,a.p)/length2
+			if t > 0 and t < 1 then
+				local q: vector = a.q
+				consider(a.p+scaled(edge,t),q+scaled(b.q-q,t),a,b)
+			end
 			for k = j+1,#points do
 				local c = points[k]
-				local side = c.p-a.p
-				local n = edge:Cross(side)
-				local area = n:Dot(n)
+				local side: vector = c.p-a.p
+				local n = cross(edge,side)
+				local area = dot(n,n)
 				if area < EPS*EPS then enclosed = false continue end
-				if enclosed and n:Dot(a.p)*n:Dot(points[10-i-j-k].p-a.p) > 0 then enclosed = false end
-				local u = side:Cross(a.p):Dot(n)/area
-				local v = a.p:Cross(edge):Dot(n)/area
+				if enclosed and dot(n,a.p)*dot(n,points[10-i-j-k].p-a.p) > 0 then enclosed = false end
+				local u = dot(cross(side,a.p),n)/area
+				local v = dot(cross(a.p,edge),n)/area
 				if u >= 0 and v >= 0 and u+v <= 1 then
-					consider(n*(n:Dot(a.p)/area),a.q+(b.q-a.q)*u+(c.q-a.q)*v,a,b,c)
+					local q: vector = a.q
+					consider(scaled(n,dot(n,a.p)/area),q+scaled(b.q-q,u)+scaled(c.q-q,v),a,b,c)
 				end
 			end
 		end
 	end
-	return if enclosed then Vector3.zero else closest,contact,keep
+	return if enclosed then vector.zero else closest,contact,{ka,kb,kc}
 end
 
-local function sweepLocal(cf,half,radius,dir,part)
-	local size = get(part,"Size")/2
+local function sweepLocal(cf,half: vector?,radius,direction,part)
+	local full = get(part,"Size")
+	local size = nativeVector(full.X/2,full.Y/2,full.Z/2)
 	local shape = if isA(part,"WedgePart") then "Wedge" elseif isA(part,"Part") then enumName(get(part,"Shape")) else "Block"
-	local ball = if shape == "Ball" then math.min(size.X,size.Y,size.Z) else 0
+	local ball = if shape == "Ball" then math.min(size.x,size.y,size.z) else 0
 	local margin = radius + ball
-	local delta = cf.Position
+	local delta: vector = cf.__p
+	local cx: vector, cy: vector, cz: vector = cf.__x, cf.__y, cf.__z
+	local dir = nativeVector(direction.X,direction.Y,direction.Z)
 	local v,t,normal,points = delta,0,nil,{}
 	for _ = 1,48 do
-		if v.Magnitude < 1e-7 then return nil end
-		local axis = v.Unit
-		local q = if ball > 0 then Vector3.zero else support(CFrame.identity,size,shape,axis)
-		local p = delta + dir*t - q
-		if half then p += support(cf,half,"Block",-axis) end
-		local gap = p:Dot(axis)-margin
+		if magnitude(v) < 1e-7 then return nil end
+		local axis = unit(v)
+		local q = if ball > 0 then vector.zero else support(axis,size,shape)
+		local p: vector = delta + scaled(dir,t) - q
+		if half then
+			local back = -axis
+			local corner = support(nativeVector(dot(cx,back),dot(cy,back),dot(cz,back)),half,"Block")
+			p += nativeVector(cx.x*corner.x+cy.x*corner.y+cz.x*corner.z,
+				cx.y*corner.x+cy.y*corner.y+cz.y*corner.z,cx.z*corner.x+cy.z*corner.y+cz.z*corner.z)
+		end
+		local gap = dot(p,axis)-margin
 		if gap > 1e-6 then
-			local closing = -dir:Dot(axis)
+			local closing = -dot(dir,axis)
 			if closing <= EPS then return nil end
 			local step = gap/closing
 			t += step
 			if t > 1+1e-6 then return nil end
 			normal = axis
-			local shift = dir*step
+			local shift = scaled(dir,step)
 			p += shift
 			for _,point in points do point.p += shift end
 		end
 		table.insert(points,{p=p,q=q})
 		local contact
 		v,contact,points = closestSimplex(points)
-		if v.Magnitude <= margin+1e-5 then
+		if magnitude(v) <= margin+1e-5 then
 			if not normal then return nil end
-			if margin > 0 and v.Magnitude > EPS then normal = v.Unit end
-			return math.min(t,1),normal,contact+normal*ball
+			if margin > 0 and magnitude(v) > EPS then normal = unit(v) end
+			local at: vector = contact+scaled(normal,ball)
+			return math.min(t,1),Vector3.new(normal.x,normal.y,normal.z),Vector3.new(at.x,at.y,at.z)
 		end
 	end
 	return nil
@@ -762,10 +785,11 @@ function Physics:_shapeCast(ws,cf,half,radius,dir,params)
 	local a,b = cf.Position,cf.Position+dir
 	local lo,hi = a:Min(b)-extent,a:Max(b)+extent
 	local best,hit = INF,nil
+	local box = if half then nativeVector(half.X,half.Y,half.Z) else nil
 	for _,part in candidates(self:_index(ws),lo,hi) do
 		if not self:_near(part,lo,hi) or not self:_passesFilter(part,params,true) then continue end
 		local target = get(part,"CFrame")
-		local t,normal,position = sweepLocal(target:ToObjectSpace(cf),half,radius,target:VectorToObjectSpace(dir),part)
+		local t,normal,position = sweepLocal(target:ToObjectSpace(cf),box,radius,target:VectorToObjectSpace(dir),part)
 		if t and t < best then
 			best = t
 			hit = {Instance=part,Distance=t*dir.Magnitude,Normal=target:VectorToWorldSpace(normal),Position=target*position,

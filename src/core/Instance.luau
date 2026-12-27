@@ -1050,6 +1050,14 @@ function Instance:__newindex(key, value)
 	if type(key) ~= "string" then key:sub(1, 2) end
 	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
 	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
+	if getmetatable(value) == CF then
+		if key == "Transform" then
+			local class = self.__className
+			if class == "Motor6D" or class == "AnimationConstraint" then return Methods._rawSet(self, key, value) end
+		elseif key == "CFrame" and setKind(self.__className) == spatialKind then
+			return Methods._rawSet(self, key, value)
+		end
+	end
 	if key ~= "Parent" then
 		if type(value) == "userdata" and not items[value] then value = convert(value) end
 		local ok, result = Types.coerce(self.__className, key, value)
