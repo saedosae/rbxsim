@@ -92,6 +92,7 @@ local VALUE_OPTS = {
 	seconds = true,
 	resolution = true,
 	view = true,
+	follow = true,
 	port = true,
 	template = true,
 	code = true,
@@ -204,7 +205,7 @@ local COMMAND_OPTIONS = {
 	fuzz = optionSet(COMMON, "steps fuzz-steps exploit-remotes no-churn allow-remote deny-remote remote-types act no-telemetry view"),
 	boot = optionSet(COMMON, "audit-resolutions"),
 	capture = optionSet(COMMON, "view script overview png out sheet cols mp4 debug-ui no-telemetry no-hud act map-sheet",
-		"anim-sheet vfx-sheet viewport-sheet highlight-geom all-viewports frames step"),
+		"anim-sheet vfx-sheet viewport-sheet highlight-geom all-viewports frames step follow"),
 	eval = optionSet(COMMON, "dm code file"),
 	serve = optionSet(COMMON, "port watch no-watch view"),
 	proto = optionSet("template port force help version"),
@@ -308,7 +309,7 @@ Usage:
   rbxsim test    <project> <a.luau> <b.luau>... --jobs N   (N scenarios at a time, at most 4, a process each)
   rbxsim capture <project> [--seconds S] [--fps N] [--players N] [--view client:1] [--resolution 1280x720]
                            [--overlay DIR]... [--script scenario.luau] [--png out.png | --out out.png]
-                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png | --viewport-sheet out.png]
+                           [--map-sheet out.png | --anim-sheet out.png | --vfx-sheet out.png | --viewport-sheet out.png] [--follow rigPath]
                            [--frames N] [--step S] [--sheet sheet.png] [--cols N] [--mp4 out.mp4]
                            [--debug-ui] [--highlight-geom] [--all-viewports] [--no-telemetry] [--no-hud] [--overview]
                            --map-sheet defaults to --view server. --no-hud hides screen GUI in client captures.
@@ -1216,7 +1217,16 @@ function commands.capture(parsed): number
 		sim:setCamera(eye, target)
 	end
 	local highlightGeom = parsed.opts["highlight-geom"] == true
+	local follow = parsed.opts.follow
+	local audits = follow and require("./engine/SceneAudits")
 	local function snap(label)
+		if follow then
+			local rig = audits.resolveRig(sim, follow, view or Snapshot.defaultView(sim))
+			local pivot = rig:GetPivot()
+			local target = pivot.Position - Datatypes.Vector3.new(0, .35, 0)
+			local offset = pivot.RightVector * 9 + pivot.LookVector * 5 + Datatypes.Vector3.new(0, 2, 0)
+			sim:setCamera(target + offset, target, 40)
+		end
 		local function change(frame)
 			if type(label) == "string" and label ~= "" then frame.label = label end
 			if parsed.opts["no-hud"] then frame.gui = {} end

@@ -14,7 +14,7 @@ local events = {
 	GuiObject="InputBegan InputChanged InputEnded MouseEnter MouseLeave MouseMoved MouseWheelForward MouseWheelBackward SelectionGained SelectionLost TouchLongPress TouchTap TouchPan TouchPinch TouchRotate TouchSwipe",
 	GuiButton="Activated MouseButton1Click MouseButton1Down MouseButton1Up MouseButton2Click MouseButton2Down MouseButton2Up",
 	TextBox="Focused FocusLost ReturnPressedFromOnScreenKeyboard",
-	Humanoid="Died HealthChanged Running StateChanged MoveToFinished Jumping FreeFalling Seated AnimationPlayed",
+	Humanoid="Died HealthChanged Running StateChanged StateEnabledChanged MoveToFinished Jumping FreeFalling Seated AnimationPlayed",
 	Animator="AnimationPlayed", AnimationController="AnimationPlayed",
 	BaseRemoteEvent="OnServerEvent OnClientEvent", BindableEvent="Event",
 	Sound="Ended Stopped Played Paused Resumed DidLoop Loaded", VideoFrame="Played Paused",
@@ -267,6 +267,11 @@ end
 
 local function die(humanoid)
 	rawset(humanoid, "__dead", true)
+	if humanoid.Parent then
+		for _, node in collect(humanoid.Parent, {}) do
+			if node.__className == "AnimationConstraint" then node.Enabled = false end
+		end
+	end
 	fire(humanoid.__signals, "Died")
 	for _, item in if humanoid.Parent then humanoid.Parent:GetChildren() else {} do
 		if item.__className == "Tool" then dropGrip(item) end
@@ -703,6 +708,9 @@ local methodClasses = {
 	FireServer="BaseRemoteEvent", FireClient="BaseRemoteEvent", FireAllClients="BaseRemoteEvent",
 	InvokeServer="RemoteFunction", InvokeClient="RemoteFunction", Emit="ParticleEmitter", Clear="ParticleEmitter Trail",
 	Move="Humanoid Player", MoveTo="Humanoid Model", GetState="Humanoid", ChangeState="Humanoid", TakeDamage="Humanoid",
+	SetStateEnabled="Humanoid", GetStateEnabled="Humanoid",
+	CanSetNetworkOwnership="BasePart", GetJoints="BasePart", GetConnectedParts="BasePart",
+	Spherecast="WorldRoot", Blockcast="WorldRoot",
 	EquipTool="Humanoid", UnequipTools="Humanoid", Activate="Tool", Deactivate="Tool",
 }
 local methodCache = {}
@@ -1141,6 +1149,20 @@ function Methods:ApplyAngularImpulse(v)
 	local root = impulseRoot(self)
 	if not root.Anchored then root.AssemblyAngularVelocity += v / math.max(root:GetMass(), 0.1) end
 end
+function Methods:CanSetNetworkOwnership()
+	if self.Anchored or impulseRoot(self).Anchored then return false, "Anchored" end
+	return true, ""
+end
+function Methods:GetJoints()
+	local ws = self:FindFirstAncestorOfClass("Workspace")
+	local physics = self.__ctx.physicsProvider
+	return if ws and physics then physics:getJoints(ws, self) else {}
+end
+function Methods:GetConnectedParts(recursive)
+	local ws = self:FindFirstAncestorOfClass("Workspace")
+	local physics = self.__ctx.physicsProvider
+	return if ws and physics then physics:getConnectedParts(ws, self, recursive) else {}
+end
 function Methods:SetNetworkOwner(player) self.__owner = player end
 function Methods:GetNetworkOwner() return self.__owner end
 function Methods:GetTouchingParts()
@@ -1209,7 +1231,19 @@ function Methods:Move(dir, relative)
 	fire(self.__signals, "Running", dir.Magnitude * self.WalkSpeed)
 end
 function Methods:GetState() return self.__state or E.HumanoidStateType.Running end
+function Methods:GetStateEnabled(state)
+	local disabled = rawget(self, "__disabledStates")
+	return not (disabled and disabled[state])
+end
+function Methods:SetStateEnabled(state, enabled)
+	if self:GetStateEnabled(state) == enabled then return end
+	local disabled = rawget(self, "__disabledStates") or {}
+	rawset(self, "__disabledStates", disabled)
+	disabled[state] = if enabled then nil else true
+	fire(self.__signals, "StateEnabledChanged", state, enabled)
+end
 function Methods:ChangeState(state)
+	if state ~= E.HumanoidStateType.Dead and not self:GetStateEnabled(state) then return end
 	local old = self:GetState()
 	self.__state = state
 	if old ~= state then fire(self.__signals, "StateChanged", old, state) end
@@ -1516,8 +1550,9 @@ local function applyRig(ctx, rig)
 	end
 	local joints = {}
 	for _, node in collect(rig, {}) do
-		if node.__className == "Motor6D" then
-			local part1 = node.__props.Part1
+		if node.__className == "Motor6D" or node.__className == "AnimationConstraint" then
+			local attachment = node.__props.Attachment1
+			local part1 = if attachment then attachment.Parent else node.__props.Part1
 			if part1 then joints[part1.__props.Name] = node end
 		end
 	end
@@ -1643,6 +1678,7 @@ function Methods:Invoke(...)
 end
 for _, method in {"FireServer","FireClient","FireAllClients","InvokeServer","InvokeClient"} do
 	local lower = method:sub(1,1):lower() .. method:sub(2)
+	local cast = method:sub(-4) == "cast"
 	Methods[method] = function(self, ...)
 		local router = assert(self.__ctx.remoteRouter, "remoteRouter unavailable")
 		return (router[lower] or router[method])(router, self, ...)
@@ -1739,15 +1775,16 @@ function Methods:ViewportPointToRay(x, y, depth)
 end
 Methods.ScreenPointToRay = Methods.ViewportPointToRay
 
-for _, method in {"Raycast","GetPartBoundsInBox","GetPartBoundsInRadius","GetPartsInPart"} do
+for _, method in {"Raycast","Spherecast","Blockcast","GetPartBoundsInBox","GetPartBoundsInRadius","GetPartsInPart"} do
 	local lower = method:sub(1,1):lower() .. method:sub(2)
+	local cast = method:sub(-4) == "cast"
 	Methods[method] = function(self, ...)
 		local p = self.__ctx and self.__ctx.profiler
-		if p and method == "Raycast" then
+		if p and cast then
 			p.raycasts = (p.raycasts or 0) + 1
 		end
 		local provider = self.__ctx.physicsProvider
-		if not provider then return if method == "Raycast" then nil else {} end
+		if not provider then return if cast then nil else {} end
 		return provider[lower](provider, self, ...)
 	end
 end

@@ -94,6 +94,8 @@ local runtime = {
 	Lighting = {ClockTime=14},
 	Player = {UserId=0, DisplayName="", AccountAge=0, LocaleId="en-us", Neutral=true,
 		CameraMode=E.CameraMode.Classic, CameraMinZoomDistance=0.5, CameraMaxZoomDistance=128},
+	StarterPlayer = {HumanoidRigType=E.HumanoidRigType.R6},
+	AnimationConstraint = {Transform=CF.identity, IsKinematic=true, Enabled=true, MaxForce=10000, MaxTorque=10000},
 	WeldConstraint = {Enabled=true}, Motor6D = {Transform=D.CFrame.identity},
 	DataModel = {PlaceId=0, GameId=0, JobId="", PlaceVersion=0, CreatorId=0, PrivateServerId="", PrivateServerOwnerId=0},
 	Animation = {AnimationId=""},
@@ -166,6 +168,7 @@ local function build(name)
 	end
 	for key in Types.newerProperties(name) do known[key] = true end
 	for key,value in props do props[key] = D.fromRoblox(value) end
+	if name == "AnimationConstraint" then props.IsKinematic = true end
 	props.Name = name
 	if name == "RemoteFunction" then known.OnServerInvoke, known.OnClientInvoke = true, true end
 	if name == "BindableFunction" then known.OnInvoke = true end

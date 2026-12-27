@@ -57,10 +57,9 @@ local function unpackPose(value)
 	return D.fromRoblox(value.CFrame or value.cframe or value.Transform or value.transform)
 end
 
-local function floorUnder(rig, sim, root)
-	local ws = rig:FindFirstAncestorOfClass("Workspace") or (sim and sim.server and sim.server.workspace)
+local function floorUnder(rig, ws, root)
 	if not ws then return nil end
-	local physics = (sim and sim.physics) or (ws.__ctx and ws.__ctx.physicsProvider) or Physics.new()
+	local physics = (ws.__ctx and ws.__ctx.physicsProvider) or Physics.new()
 	if root and finite(root.CFrame) then
 		local hit = physics:raycast(ws, root.Position, V.new(0,-10000,0),
 			{FilterDescendantsInstances={rig}, RespectCanCollide=true})
@@ -80,28 +79,146 @@ local function rotationStep(a, b)
 	return math.min(deg, 360-deg)
 end
 
+function SceneAudits.resolveRig(sim, path, view)
+	view = view or "server"
+	local index = tonumber(view:match("^client:(%d+)$"))
+	assert(view == "server" or index, "Invalid rig view: " .. view)
+	local vm = if index then sim.clients[index] else sim.server
+	assert(vm, "No such view: " .. view)
+	local rig = vm.workspace
+	path = path:gsub("/", "."):gsub("^game%.", ""):gsub("^[Ww]orkspace%.", "")
+	for _, name in string.split(path, ".") do
+		rig = assert(rig:FindFirstChild(name), "Rig not found: " .. path .. " in " .. view)
+	end
+	assert(rig:IsA("Model"), "Expected a rig Model: " .. path)
+	return rig
+end
+
+local presets = {
+	combat = {maxJointStepDeg=85, maxDetachStuds=.35, floorTolerance=.4},
+	locomotion = {maxJointStepDeg=30, maxDetachStuds=.15, floorTolerance=.15},
+}
+
+local function terrainSampler(rig, ws, root, joints, opts, m, preset)
+	local params = {FilterDescendantsInstances={rig}, RespectCanCollide=true}
+	local penetrationLimit = opts.maxFootPenetration or opts.floorTolerance or preset.floorTolerance
+	local pelvis = rig:FindFirstChild("LowerTorso") or rig:FindFirstChild("Torso") or root
+	local feet, incoming = {}, {}
+	for _, j in joints do
+		local _, child = Physics.jointEndpoints(j)
+		if child then incoming[child] = j end
+	end
+	for _, side in {"Left","Right"} do
+		local foot = rig:FindFirstChild(side.."Foot",true) or rig:FindFirstChild(side.." Leg",true)
+		if not foot or not foot:IsA("BasePart") then continue end
+		local child, reach, offset = foot, 0, V.new(0,-foot.Size.Y/2,0)
+		local leg = {part=foot,sole=offset}
+		for _ = 1,3 do
+			local joint = incoming[child]
+			if not joint then break end
+			local parent = Physics.jointEndpoints(joint)
+			local c0,c1 = Physics.jointFrames(joint)
+			if not parent or not c0 or not c1 then break end
+			reach += (offset-c1.Position).Magnitude
+			child, offset = parent, c0.Position
+			if child == pelvis then
+				leg.hip,leg.reach = offset,reach
+				break
+			end
+		end
+		table.insert(feet,leg)
+	end
+	m.maxFootPenetration,m.maxFootFloat,m.maxFootSkate,m.pelvisDropRange,m.ikReachViolations = 0,0,0,0,0
+	local low, high = math.huge,-math.huge
+	local function ground(pos, lift)
+		local hit = ws:Raycast(pos + V.yAxis*lift,V.new(0,-10000,0),params)
+		return hit and hit.Position.Y
+	end
+	return function(valid, flag)
+		local hip = valid[pelvis]
+		if hip then
+			local floor = ground(hip.Position,0)
+			if floor then
+				local height = hip.Position.Y-floor
+				low,high = math.min(low,height),math.max(high,height)
+				m.pelvisDropRange = high-low
+				if opts.maxPelvisDropRange and m.pelvisDropRange > opts.maxPelvisDropRange then
+					flag("pelvis_drop",pelvis,string.format("Pelvis height varied %.3f studs",m.pelvisDropRange))
+				end
+			end
+		end
+		for _,leg in feet do
+			local foot,cf = leg.part,valid[leg.part]
+			local last = leg.planted
+			leg.planted = nil
+			if not cf then continue end
+			local sole = cf * leg.sole
+			if hip and leg.hip and (hip * leg.hip - sole).Magnitude > leg.reach + (opts.ikReachTolerance or .125) then
+				m.ikReachViolations += 1
+				if opts.maxIkReachViolations and m.ikReachViolations > opts.maxIkReachViolations then
+					flag("ik_reach",foot,"Foot exceeds the rest length of the leg")
+				end
+			end
+			local floor = ground(sole, math.max(1,foot.Size.Y))
+			if not floor then continue end
+			local gap = sole.Y-floor
+			m.maxFootPenetration = math.max(m.maxFootPenetration,-gap)
+			m.maxFootFloat = math.max(m.maxFootFloat,gap)
+			if penetrationLimit and -gap > penetrationLimit then
+				flag("foot_penetration",foot,string.format("Foot penetrated %.3f studs",-gap))
+			elseif opts.maxFootFloat and gap > opts.maxFootFloat then
+				flag("foot_float",foot,string.format("Foot floated %.3f studs",gap))
+			end
+			if math.abs(gap) <= (opts.contactTolerance or .1) then
+				leg.planted = sole
+				if last then
+					local slide = V.new(sole.X-last.X,0,sole.Z-last.Z).Magnitude
+					m.maxFootSkate = math.max(m.maxFootSkate,slide)
+					if opts.maxFootSkate and slide > opts.maxFootSkate then
+						flag("foot_skate",foot,string.format("Planted foot slid %.3f studs",slide))
+					end
+				end
+			end
+		end
+	end
+end
+
+local function jointPose(j, transforms)
+	local c0,c1 = Physics.jointFrames(j)
+	local sample = lookup(transforms,j)
+	if type(sample) == "table" and D.typeof(sample) ~= "CFrame" then
+		c0,c1 = unpackPose(sample.C0) or c0, unpackPose(sample.C1) or c1
+	end
+	return c0,c1,unpackPose(sample) or j.Transform or CF.identity
+end
+
 -- A sample may be a joint-name -> Transform map or {joints=..., parts=...}.
 -- Instance/full-path keys disambiguate duplicate names. Parts hold world CFrames.
 function SceneAudits.auditAnimation(rig, sim, opts)
 	opts = opts or {}
+	if type(rig) == "string" then rig = SceneAudits.resolveRig(sim,rig,opts.view) end
+	local ws = rig:FindFirstAncestorOfClass("Workspace") or (rig.__ctx and rig.__ctx.workspace) or (sim and sim.server.workspace)
+	local preset = if opts.preset then assert(presets[opts.preset],"Unknown animation preset") else {}
 	local joints, parts, tracked = {}, {}, {}
-	local m = {framesSampled=0, jointsTracked=0, maxJointStepDeg=0, maxDetachStuds=0, maxFloorClip=0}
+	local m = {framesSampled=0, jointsTracked=0, maxJointStepDeg=0, maxJointStepStuds=0, maxDetachStuds=0, maxFloorClip=0}
 	local result = report(m)
 	local function track(part)
 		if part and not tracked[part] then tracked[part] = true table.insert(parts,part) end
 	end
 	for _, obj in descendants(rig) do
 		if obj:IsA("BasePart") then track(obj) end
-		if obj:IsA("Motor6D") then
+		if obj:IsA("Motor6D") or obj:IsA("AnimationConstraint") then
 			table.insert(joints,obj)
-			track(obj.Part0)
-			track(obj.Part1)
+			local a,b = Physics.jointEndpoints(obj)
+			if a and a:IsA("BasePart") then track(a) end
+			if b and b:IsA("BasePart") then track(b) end
 		end
 	end
 	m.jointsTracked = #joints
-	if #joints == 0 then issue(result,"missing_joints","error",rig,"Rig has no Motor6D joints") end
+	if #joints == 0 then issue(result,"missing_joints","error",rig,"Rig has no Motor6D or AnimationConstraint joints") end
 	local root = rig:FindFirstChild("HumanoidRootPart",true) or rig.PrimaryPart or parts[1]
-	m.floorY = opts.floorY or floorUnder(rig,sim,root)
+	local terrain = opts.terrain and terrainSampler(rig,assert(ws,"Terrain audit requires Workspace"),root,joints,opts,m,preset)
+	m.floorY = opts.floorY or (if terrain then nil else floorUnder(rig,ws,root))
 	local history = opts.samples
 	local count = if history then #history else opts.frames or 30
 	local previous, reported = {}, {}
@@ -125,7 +242,8 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			-- hierarchy. Measured part poses always win, even when detached.
 			local incoming, queue = {}, {}
 			for _, j in joints do
-				if j.Part0 and j.Part1 then incoming[j.Part1] = j end
+				local a,b = Physics.jointEndpoints(j)
+				if a and b then incoming[b] = j end
 			end
 			for _, p in parts do
 				local cf = unpackPose(lookup(poses,p))
@@ -139,10 +257,11 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 				local parent = queue[head]
 				head += 1
 				for _, j in joints do
-					if j.Part0 ~= parent or not j.Part1 or recorded[j.Part1] then continue end
-					local tr = unpackPose(lookup(transforms,j)) or j.Transform or CF.identity
-					recorded[j.Part1] = recorded[parent] * j.C0 * tr * j.C1:Inverse()
-					table.insert(queue,j.Part1)
+					local a,b = Physics.jointEndpoints(j)
+					if a ~= parent or not b or recorded[b] then continue end
+					local c0,c1,tr = jointPose(j,transforms)
+					recorded[b] = recorded[parent] * c0 * tr * c1:Inverse()
+					table.insert(queue,b)
 				end
 			end
 		end
@@ -157,46 +276,53 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 				local lo = bounds(cf,p.Size)
 				local depth = m.floorY - lo.Y
 				m.maxFloorClip = math.max(m.maxFloorClip, depth)
-				if depth > (opts.floorTolerance or 0.35) then
+				if depth > (opts.floorTolerance or preset.floorTolerance or 0.35) then
 					flag("floor_clip",p,string.format("Bottom is %.3f studs below floor",depth))
 				end
 			end
 		end
+		if terrain then terrain(valid,flag) end
 		for _, j in joints do
-			local a,b = valid[j.Part0],valid[j.Part1]
-			if not j.Part0 or not j.Part1 then
-				flag("detached_limb",j,"Motor6D endpoint is missing")
+			local p0,p1 = Physics.jointEndpoints(j)
+			local a,b = valid[p0],valid[p1]
+			if not p0 or not p1 or not p0:IsA("BasePart") or not p1:IsA("BasePart") then
+				flag("detached_limb",j,j.ClassName.." endpoint is missing")
 				continue
 			end
-			local sampled = unpackPose(lookup(transforms,j))
-			local tr = sampled or j.Transform or CF.identity
-			if not finite(tr) or not finite(j.C0) or not finite(j.C1) then
+			local c0,c1,tr = jointPose(j,transforms)
+			if not finite(tr) or not finite(c0) or not finite(c1) then
 				flag("nan_transform",j,"Non-finite joint transform or offset")
 				continue
 			end
 			if not a or not b then continue end
-			local base, endpoint = a*j.C0, b*j.C1
-			local hasWorldPose = not history or recorded[j.Part1] ~= nil
+			local base, endpoint = a*c0, b*c1
+			local hasWorldPose = not history or recorded[p1] ~= nil
 			if hasWorldPose then
 				local gap = ((base * tr).Position - endpoint.Position).Magnitude
 				m.maxDetachStuds = math.max(m.maxDetachStuds,gap)
-				if gap > (opts.maxDetachStuds or 0.5) then
+				if gap > (opts.maxDetachStuds or preset.maxDetachStuds or 0.5) then
 					flag("detached_limb",j,string.format("Solved joint misses limb by %.3f studs",gap))
 				end
 			end
-			local relative = base:ToObjectSpace(endpoint)
+			local relative = a:ToObjectSpace(b)
 			local prior = previous[j]
 			if prior then
-				local deg = rotationStep(prior.transform, tr)
+				local deg = math.max(rotationStep(prior.transform,tr),rotationStep(prior.c0,c0),rotationStep(prior.c1,c1))
+				local shift = math.max((prior.transform.Position-tr.Position).Magnitude,
+					(prior.c0.Position-c0.Position).Magnitude,(prior.c1.Position-c1.Position).Magnitude)
+				m.maxJointStepStuds = math.max(m.maxJointStepStuds,shift)
+				if opts.maxJointStepStuds and shift > opts.maxJointStepStuds then
+					flag("joint_shift",j,string.format("Joint moved %.3f studs in one step",shift))
+				end
 				if hasWorldPose and prior.world then
 					deg = math.max(deg, rotationStep(prior.world, relative))
 				end
 				if deg > m.maxJointStepDeg then m.maxJointStepDeg, m.worstJoint = deg,j.Name end
-				if deg > (opts.maxJointStepDeg or 45) then
+				if deg > (opts.maxJointStepDeg or preset.maxJointStepDeg or 45) then
 					flag("joint_snap",j,string.format("Joint rotated %.2f degrees in one step",deg))
 				end
 			end
-			previous[j] = {transform=tr,world=hasWorldPose and relative}
+			previous[j] = {transform=tr,c0=c0,c1=c1,world=hasWorldPose and relative}
 		end
 	end
 	for _, key in {"framesSampled","jointsTracked","maxJointStepDeg","worstJoint"} do result[key] = m[key] end

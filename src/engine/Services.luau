@@ -440,23 +440,35 @@ local function assets(s,ctx)
 	end
 end
 
-function Services.character(ctx,name)
+function Services.character(ctx,name,opts)
+	local starter=ctx.vm and ctx.vm.services and ctx.vm.services.StarterPlayer
+	local template=starter and starter:FindFirstChild("StarterCharacter")
+	local templateHum=template and template:FindFirstChildOfClass("Humanoid")
+	local templateType=templateHum and templateHum.RigType
+	if template and template:FindFirstChild("UpperTorso") and template:FindFirstChild("LowerTorso") then
+		templateType=E.HumanoidRigType.R15
+	end
+	local rigType=(opts and opts.rigType) or templateType or (starter and starter.HumanoidRigType)
+	local r15=rigType=="R15" or rigType==E.HumanoidRigType.R15
 	local model=create(ctx,"Model",nil,name or "Character")
 	local spawn=ctx.workspace:FindFirstChildWhichIsA("SpawnLocation",true)
 	local origin=if spawn then spawn.Position+V.new(0,spawn.Size.Y/2+3,0) else V.new(0,3,0)
+	local offsets={}
 	local function part(label,size,offset)
 		local p=create(ctx,"Part",model,label)
+		offsets[p]=offset
 		p.Size,p.Position,p.Anchored=size,origin+offset,true
 		return p
 	end
 	local root=part("HumanoidRootPart",V.new(2,2,1),V.zero)
 	root.Transparency,root.CanCollide=1,false
 	model.PrimaryPart=root
-	local torso=part("Torso",V.new(2,2,1),V.zero)
+	local torso=if r15 then nil else part("Torso",V.new(2,2,1),V.zero)
 	local function joint(label,a,b,pivot)
-		local m=create(ctx,"Motor6D",a,label)
+		local m=create(ctx,"Motor6D",if r15 then b else a,label)
 		m.Part0,m.Part1=a,b
-		m.C0,m.C1=CF.new(pivot),CF.new(a.Position+pivot-b.Position)
+		m.C0,m.C1=CF.new(pivot),CF.new(offsets[a]+pivot-offsets[b])
+		return m
 	end
 	local function attach(host,label,cf)
 		local a=create(ctx,"Attachment",host,label)
@@ -464,13 +476,53 @@ function Services.character(ctx,name)
 		return a
 	end
 	attach(root,"RootAttachment",CF.identity)
-	local head=part("Head",V.new(2,1,1),V.new(0,1.5,0))
+	local head=if r15 then part("Head",V.one*1.2,V.new(0,1.6,0)) else part("Head",V.new(2,1,1),V.new(0,1.5,0))
 	local face=create(ctx,"Decal",head,"face")
 	face.Face=E.NormalId.Front
 	attach(head,"HairAttachment",CF.new(0,0.6,0))
 	attach(head,"HatAttachment",CF.new(0,0.6,0))
 	attach(head,"FaceFrontAttachment",CF.new(0,0,-0.6))
 	attach(head,"FaceCenterAttachment",CF.identity)
+	if r15 then
+		local function bind(label,a,b,pivot)
+			local motor=joint(label,a,b,pivot)
+			attach(a,label.."RigAttachment",motor.C0)
+			attach(b,label.."RigAttachment",motor.C1)
+		end
+		local lower=part("LowerTorso",V.new(2,.4,1),V.new(0,-.8,0))
+		local upper=part("UpperTorso",V.new(2,1.6,1),V.new(0,.2,0))
+		bind("Root",root,lower,-V.yAxis)
+		bind("Waist",lower,upper,V.new(0,.2,0))
+		bind("Neck",upper,head,V.new(0,.8,0))
+		attach(upper,"NeckAttachment",CF.new(0,.8,0))
+		attach(upper,"BodyFrontAttachment",CF.new(0,0,-.5))
+		attach(upper,"BodyBackAttachment",CF.new(0,0,.5))
+		attach(lower,"WaistFrontAttachment",CF.new(0,0,-.5))
+		attach(lower,"WaistCenterAttachment",CF.identity)
+		attach(lower,"WaistBackAttachment",CF.new(0,0,.5))
+		for side,sign in {Left=-1,Right=1} do
+			local arm=part(side.."UpperArm",V.new(1,1.1687,1),V.new(1.5*sign,.3687,0))
+			local forearm=part(side.."LowerArm",V.new(1,1.0519,1),V.new(1.5*sign,-.2241,0))
+			local hand=part(side.."Hand",V.new(1,.3,1),V.new(1.5*sign,-.85,0))
+			local thigh=part(side.."UpperLeg",V.new(1,1.2166,1),V.new(.5*sign,-1.4208,0))
+			local shin=part(side.."LowerLeg",V.new(1,1.1931,1),V.new(.5*sign,-2.2009,0))
+			local foot=part(side.."Foot",V.new(1,.3,1),V.new(.5*sign,-2.85,0))
+			bind(side.."Shoulder",upper,arm,V.new(sign,.563,0))
+			bind(side.."Elbow",arm,forearm,V.new(0,-.3341,0))
+			bind(side.."Wrist",forearm,hand,V.new(0,-.5009,0))
+			bind(side.."Hip",lower,thigh,V.new(.5*sign,-.2,0))
+			bind(side.."Knee",thigh,shin,V.new(0,-.401,0))
+			bind(side.."Ankle",shin,foot,V.new(0,-.5472,0))
+			attach(upper,side.."CollarAttachment",CF.new(sign,.8,0))
+			attach(arm,side.."ShoulderAttachment",CF.new(0,.58,0))
+			attach(hand,side.."GripAttachment",CF.Angles(-math.pi/2,0,0))
+			attach(foot,side.."FootAttachment",CF.new(0,-.15,0))
+		end
+		local hum=create(ctx,"Humanoid",model)
+		hum.RigType,hum.RootPart,hum.HipHeight=E.HumanoidRigType.R15,root,2
+		create(ctx,"Animator",hum)
+		return model
+	end
 	attach(torso,"NeckAttachment",CF.new(0,1,0))
 	attach(torso,"BodyFrontAttachment",CF.new(0,0,-0.5))
 	attach(torso,"BodyBackAttachment",CF.new(0,0,0.5))
@@ -728,7 +780,7 @@ function Services.build(ctx)
 	function players:GetPlayerByUserId(uid) for _,p in self:GetPlayers() do if p.UserId==uid then return p end end end
 	function players:GetPlayerFromCharacter(model) for _,p in self:GetPlayers() do if p.Character==model then return p end end end
 	function players:GetUserThumbnailAsync(_uid,_thumbType,_thumbSize) return "",true end
-	function players:CreateHumanoidModelFromDescription() return Services.character(ctx) end
+	function players:CreateHumanoidModelFromDescription(_,rigType) return Services.character(ctx,nil,{rigType=rigType}) end
 	players.CreateHumanoidModelFromDescriptionAsync=players.CreateHumanoidModelFromDescription
 	local cs=s.CollectionService
 	local tagEvents={Added={},Removed={}}
