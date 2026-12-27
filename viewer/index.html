@@ -228,6 +228,7 @@
     <button id="btnSnap" title="Save a PNG of the current view (Alt+S): browser download + <project>/_preview/snap_N.png">Snap</button>
     <span class="sep"></span>
     <span class="stat">t=<b id="statTime">0.00</b>s &nbsp;f=<b id="statFrame">0</b></span>
+    <span class="stat" id="statLight" style="cursor:pointer" title="Inspect Lighting" hidden>☀ <b id="statClock">14:00</b></span>
     <span class="stat" id="statFx" hidden></span>
     <span class="stat" id="statGeom" hidden></span>
     <span class="stat">players=<b id="statPlayers">0</b></span>
@@ -346,6 +347,33 @@ function css01(c) {
 function css01a(c, a) {
   return "rgba(" + ((clamp(c[0], 0, 1) * 255) | 0) + "," + ((clamp(c[1], 0, 1) * 255) | 0) + "," + ((clamp(c[2], 0, 1) * 255) | 0) + "," + clamp(a, 0, 1) + ")";
 }
+function vec3(v, fb) {
+  if (Array.isArray(v) && v.length >= 3) {
+    const x = +v[0], y = +v[1], z = +v[2];
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
+  } else if (v && typeof v === "object") {
+    const x = +(v.x ?? v.X), y = +(v.y ?? v.Y), z = +(v.z ?? v.Z);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
+  }
+  return fb;
+}
+function rgb01(v, fb) {
+  if (Array.isArray(v) && v.length >= 3) {
+    const r = +v[0], g = +v[1], b = +v[2];
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [clamp(r, 0, 1), clamp(g, 0, 1), clamp(b, 0, 1)];
+  } else if (v && typeof v === "object") {
+    const r = +(v.r ?? v.R), g = +(v.g ?? v.G), b = +(v.b ?? v.B);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [clamp(r, 0, 1), clamp(g, 0, 1), clamp(b, 0, 1)];
+  }
+  return fb;
+}
+function formatClockTime(clock) {
+  const c = (((Number.isFinite(clock) ? clock : 14) % 24) + 24) % 24;
+  const totalMin = Math.floor(c * 60 + 0.5) % 1440;
+  const hh = String(Math.floor(totalMin / 60)).padStart(2, "0");
+  const mm = String(totalMin % 60).padStart(2, "0");
+  return hh + ":" + mm;
+}
 
 /* --------------------------- API client --------------------------- */
 async function api(path, opts) {
@@ -461,7 +489,7 @@ function skyPalette(clock) {
   const t = ((clock % 24) + 24) % 24;
   const elev = Math.sin((t - 6) / 12 * Math.PI);
   const dayw = clamp((elev - 0.15) / 0.25, 0, 1);
-  const duskw = clamp(1 - Math.abs(elev) / 0.18, 0, 1);
+  const duskw = clamp(1 - Math.abs(elev - 0.06) / 0.34, 0, 1);
   function m3(a, b, c, wb, wc) { return mix3(mix3(a, b, wb), c, wc); }
   const z = m3([0.03, 0.04, 0.12], [0.16, 0.24, 0.48], [0.28, 0.50, 0.85], duskw, dayw);
   const hz = m3([0.06, 0.08, 0.16], [1.00, 0.55, 0.25], [0.62, 0.80, 0.94], duskw, dayw);
@@ -575,6 +603,125 @@ function highlightRgb(h) {
   }
   return [1, 0.9, 0.2];
 }
+const customMeshCache = new WeakMap();
+function parseCustomMeshRaw(mesh) {
+  if (!mesh || typeof mesh !== "object") return null;
+  let cached = customMeshCache.get(mesh);
+  if (cached !== undefined) return cached;
+  const rawVerts = mesh.verts;
+  const rawFaces = mesh.faces;
+  if (!Array.isArray(rawVerts) || !Array.isArray(rawFaces) || rawVerts.length === 0 || rawFaces.length === 0) {
+    customMeshCache.set(mesh, null);
+    return null;
+  }
+  const verts = [];
+  if (typeof rawVerts[0] === "number") {
+    for (let i = 0; i + 2 < rawVerts.length; i += 3) {
+      const x = +rawVerts[i], y = +rawVerts[i + 1], z = +rawVerts[i + 2];
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) { customMeshCache.set(mesh, null); return null; }
+      verts.push([x, y, z]);
+    }
+  } else {
+    for (let i = 0; i < rawVerts.length; i++) {
+      const p = vec3(rawVerts[i], null);
+      if (!p) { customMeshCache.set(mesh, null); return null; }
+      verts.push(p);
+    }
+  }
+  if (verts.length < 3) { customMeshCache.set(mesh, null); return null; }
+  const faces = [];
+  let minIdx = Infinity, maxIdx = -Infinity;
+  if (typeof rawFaces[0] === "number") {
+    for (let i = 0; i + 2 < rawFaces.length; i += 3) {
+      const a = rawFaces[i] | 0, b = rawFaces[i + 1] | 0, c = rawFaces[i + 2] | 0;
+      minIdx = Math.min(minIdx, a, b, c);
+      maxIdx = Math.max(maxIdx, a, b, c);
+      faces.push([a, b, c]);
+    }
+  } else {
+    for (let i = 0; i < rawFaces.length; i++) {
+      const f = rawFaces[i];
+      if (Array.isArray(f) && f.length >= 3) {
+        const idxs = [];
+        for (let k = 0; k < f.length; k++) {
+          const v = +f[k];
+          if (!Number.isFinite(v)) continue;
+          const vi = v | 0;
+          minIdx = Math.min(minIdx, vi);
+          maxIdx = Math.max(maxIdx, vi);
+          idxs.push(vi);
+        }
+        if (idxs.length >= 3) faces.push(idxs);
+      } else if (f && typeof f === "object") {
+        const a = +(f.a ?? f.i0 ?? f[1]), b = +(f.b ?? f.i1 ?? f[2]), c = +(f.c ?? f.i2 ?? f[3]);
+        if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)) {
+          const ia = a | 0, ib = b | 0, ic = c | 0;
+          minIdx = Math.min(minIdx, ia, ib, ic);
+          maxIdx = Math.max(maxIdx, ia, ib, ic);
+          faces.push([ia, ib, ic]);
+        }
+      }
+    }
+  }
+  if (!faces.length) { customMeshCache.set(mesh, null); return null; }
+  const offset = (minIdx >= 1 && maxIdx >= verts.length) ? 1 : 0;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < verts.length; i++) {
+    const v = verts[i];
+    if (v[0] < minX) minX = v[0]; if (v[0] > maxX) maxX = v[0];
+    if (v[1] < minY) minY = v[1]; if (v[1] > maxY) maxY = v[1];
+    if (v[2] < minZ) minZ = v[2]; if (v[2] > maxZ) maxZ = v[2];
+  }
+  const mid = [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+  const ext = [maxX - minX, maxY - minY, maxZ - minZ];
+  const unitVerts = verts.map((v) => [
+    ext[0] > 1e-6 ? (v[0] - mid[0]) / ext[0] : 0,
+    ext[1] > 1e-6 ? (v[1] - mid[1]) / ext[1] : 0,
+    ext[2] > 1e-6 ? (v[2] - mid[2]) / ext[2] : 0
+  ]);
+  const validFaces = [];
+  const validColors = [];
+  const rawColors = Array.isArray(mesh.faceColors) ? mesh.faceColors : null;
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    let ok = true;
+    const mapped = new Array(f.length);
+    for (let k = 0; k < f.length; k++) {
+      const idx = f[k] - offset;
+      if (idx < 0 || idx >= unitVerts.length) { ok = false; break; }
+      mapped[k] = idx;
+    }
+    if (ok) {
+      validFaces.push(mapped);
+      validColors.push(rawColors && rawColors[i] ? rgb01(rawColors[i], null) : null);
+    }
+  }
+  cached = validFaces.length ? { unitVerts, faces: validFaces, faceColors: validColors } : null;
+  customMeshCache.set(mesh, cached);
+  return cached;
+}
+function buildCustomMeshFaces(mesh, size) {
+  const parsed = parseCustomMeshRaw(mesh);
+  if (!parsed) return null;
+  const sx = size[0], sy = size[1], sz = size[2];
+  const scaled = parsed.unitVerts.map((v) => [v[0] * sx, v[1] * sy, v[2] * sz]);
+  const out = new Array(parsed.faces.length);
+  for (let i = 0; i < parsed.faces.length; i++) {
+    const idxs = parsed.faces[i];
+    const poly = new Array(idxs.length);
+    for (let k = 0; k < idxs.length; k++) poly[k] = scaled[idxs[k]];
+    out[i] = poly;
+  }
+  return { faces: out, faceColors: parsed.faceColors };
+}
+function polyGeometricNormal(world) {
+  if (world.length < 3) return null;
+  const a = world[0], b = world[1], c = world[2];
+  const n = cross3([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+  const l = Math.hypot(n[0], n[1], n[2]);
+  return l > 1e-9 ? [n[0] / l, n[1] / l, n[2] / l] : null;
+}
 
 /* --------------------------- scene renderer --------------------------- */
 function render(canvas, snap, cam, w, h) {
@@ -582,20 +729,44 @@ function render(canvas, snap, cam, w, h) {
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.clearRect(0, 0, w, h);
   const light = snap.lighting || {};
-  const clock = light.clockTime != null ? light.clockTime : 14;
-  const ambient = light.ambient || [0.4, 0.4, 0.45];
-  const brightness = light.brightness != null ? light.brightness : 2.5;
-  const fogColor = light.fogColor || [0.75, 0.82, 0.9];
-  const fogStart = light.fogStart != null ? light.fogStart : 0;
-  const fogEnd = light.fogEnd != null ? light.fogEnd : 100000;
+  const clock = Number.isFinite(light.clockTime) ? light.clockTime : 14;
+  const ambient = rgb01(light.ambient, [0.4, 0.4, 0.45]);
+  const outdoorAmbient = light.outdoorAmbient != null ? rgb01(light.outdoorAmbient, ambient) : null;
+  const envDiffuse = Number.isFinite(light.environmentDiffuseScale) ? clamp(light.environmentDiffuseScale, 0, 2) : null;
+  const envSpecular = Number.isFinite(light.environmentSpecularScale) ? clamp(light.environmentSpecularScale, 0, 2) : 0;
+  const exposureComp = Number.isFinite(light.exposureCompensation) ? clamp(light.exposureCompensation, -5, 5) : 0;
+  const exposureMul = exposureComp !== 0 ? Math.pow(2, exposureComp) : 1;
+  const colorShiftTop = rgb01(light.colorShiftTop, [0, 0, 0]);
+  const colorShiftBottom = rgb01(light.colorShiftBottom, [0, 0, 0]);
+  const hasColorShift = colorShiftTop[0] > 0 || colorShiftTop[1] > 0 || colorShiftTop[2] > 0 ||
+    colorShiftBottom[0] > 0 || colorShiftBottom[1] > 0 || colorShiftBottom[2] > 0;
+  const brightness = Number.isFinite(light.brightness) ? light.brightness : 2.5;
+  const fogColor = rgb01(light.fogColor, [0.75, 0.82, 0.9]);
+  const fogStart = Number.isFinite(light.fogStart) ? light.fogStart : 0;
+  const fogEnd = Number.isFinite(light.fogEnd) ? light.fogEnd : 100000;
+  const atmo = light.atmosphere && typeof light.atmosphere === "object" ? light.atmosphere : null;
+  const atmoDensity = atmo && Number.isFinite(atmo.density) ? clamp(atmo.density, 0, 1) : 0;
+  const atmoOffset = atmo && Number.isFinite(atmo.offset) ? clamp(atmo.offset, 0, 1) : 0;
+  const atmoColor = atmo ? rgb01(atmo.color, fogColor) : fogColor;
+  const atmoDecay = atmo ? rgb01(atmo.decay, atmoColor) : fogColor;
+  const atmoHaze = atmo && Number.isFinite(atmo.haze) ? clamp(atmo.haze, 0, 10) : 0;
+  const atmoGlare = atmo && Number.isFinite(atmo.glare) ? clamp(atmo.glare, 0, 10) : 0;
+  const skyCfg = light.sky && typeof light.sky === "object" ? light.sky : null;
+  const celestialShown = skyCfg && skyCfg.celestialBodiesShown != null ? Boolean(skyCfg.celestialBodiesShown) : true;
+  const sunAngSize = skyCfg && Number.isFinite(skyCfg.sunAngularSize) ? clamp(skyCfg.sunAngularSize, 1, 60) : 11;
+  const moonAngSize = skyCfg && Number.isFinite(skyCfg.moonAngularSize) ? clamp(skyCfg.moonAngularSize, 1, 60) : 11;
+  const starCount = skyCfg && Number.isFinite(skyCfg.starCount) ? clamp(skyCfg.starCount, 0, 10000) : 3000;
+  const sunRaysCfg = light.sunRays && typeof light.sunRays === "object" ? light.sunRays : null;
+  const bloomCfg = light.bloom && typeof light.bloom === "object" ? light.bloom : null;
+  const ccCfg = light.colorCorrection && typeof light.colorCorrection === "object" ? light.colorCorrection : null;
   const sun = sunDirection(clock), sunC = sunColor(clock);
-  // Night lift, matching renderer/render.py.
   const night = clamp(-sun[1] / 0.3, 0, 1);
   const baseAmbient = ambient.map((c) => c * brightness);
   const luminance = baseAmbient[0] * 0.2126 + baseAmbient[1] * 0.7152 + baseAmbient[2] * 0.0722;
-  // An exposure of 0.28 maps to about 0.24 after tone mapping a white surface.
   const lift = night * Math.max(0, 0.28 - luminance);
   const litAmbient = baseAmbient.map((c) => c + lift);
+  const litOutdoor = outdoorAmbient ? outdoorAmbient.map((c) => c * brightness + lift) : null;
+  const oaStrength = outdoorAmbient ? (envDiffuse != null ? clamp(0.18 + envDiffuse * 0.32, 0, 0.75) : 0.22) : 0;
   const fx = snap.fx || {};
   // The viewer tints highlighted parts; the PNG renderer draws the silhouette outline.
   const highlightFill = new Map();
@@ -624,15 +795,33 @@ function render(canvas, snap, cam, w, h) {
   const scale = h / (2 * tanHalfV);
 
   function fogFactor(depth) {
-    if (fogEnd >= 2000 || fogEnd <= fogStart) return 0;
-    return clamp((depth - fogStart) / (fogEnd - fogStart), 0, 1);
+    let f = 0;
+    if (fogEnd < 2000 && fogEnd > fogStart) {
+      f = clamp((depth - fogStart) / (fogEnd - fogStart), 0, 1);
+    }
+    if (atmo && (atmoDensity > 0.001 || atmoHaze > 0.01)) {
+      const dist = Math.max(0, depth - atmoOffset * 40);
+      const k = atmoDensity * 0.0055 + atmoHaze * 0.0008;
+      const af = clamp(1 - Math.exp(-dist * k), 0, 0.92);
+      if (af > f) f = af;
+    }
+    return f;
+  }
+  function fogTint(depth) {
+    if (!atmo || (atmoDensity <= 0.001 && atmoHaze <= 0.01)) return fogColor;
+    const t = clamp(depth / 260, 0, 1);
+    return mix3(atmoColor, atmoDecay, t * (0.45 + clamp(atmoGlare * 0.05, 0, 0.35)));
   }
   function litColor(base, n, material, pos, nearby) {
-    if (isEmissive(material)) return base;
+    if (isEmissive(material)) {
+      if (exposureMul === 1) return base;
+      return base.map((b) => clamp(b * Math.pow(exposureMul, 0.35), 0, 1));
+    }
     let diffuse = Math.max(0, dot3(n, sun));
     if (MATTE_MATERIALS.has(material)) diffuse *= 0.88 + 0.24 * diffuse;
+    const specBoost = 1 + envSpecular * 0.35;
     const spec = SHINY_MATERIALS.has(material) && diffuse > 0
-      ? 0.28 * Math.max(0, dot3(n, norm3(add3(sun, norm3(sub(cam.pos, pos)))))) ** 18 : 0;
+      ? 0.28 * specBoost * Math.max(0, dot3(n, norm3(add3(sun, norm3(sub(cam.pos, pos)))))) ** 18 : 0;
     const strengths = [];
     for (const source of nearby) {
       const delta = sub(source.pos, pos);
@@ -650,13 +839,26 @@ function render(canvas, snap, cam, w, h) {
     for (const [weight, color] of strengths.slice(0, 4)) {
       for (let i = 0; i < 3; i++) local[i] += weight * color[i];
     }
-    // Lift dark material values in the ambient fill so detail survives between lamps.
-    return base.map((b, i) => 1 - Math.exp(-(lerp(b, Math.sqrt(clamp(b, 0, 1)), night) * litAmbient[i]
-      + b * (sunC[i] * diffuse * brightness + local[i]) + spec)));
+    const skyHem = clamp(0.5 + 0.5 * n[1], 0, 1);
+    const amb = litOutdoor && oaStrength > 0 ? mix3(litAmbient, litOutdoor, skyHem * oaStrength) : litAmbient;
+    const topW = hasColorShift ? Math.max(0, n[1]) * 0.55 : 0;
+    const botW = hasColorShift ? Math.max(0, -n[1]) * 0.55 : 0;
+    return base.map((b, i) => {
+      const shift = hasColorShift ? (colorShiftTop[i] * topW + colorShiftBottom[i] * botW) * brightness : 0;
+      const rad = lerp(b, Math.sqrt(clamp(b, 0, 1)), night) * amb[i]
+        + b * ((sunC[i] * diffuse * brightness) + shift + local[i]) + spec;
+      return 1 - Math.exp(-Math.max(0, rad * exposureMul));
+    });
   }
 
-  // sky
-  const [zenith, hor] = skyPalette(clock);
+  let [zenith, hor] = skyPalette(clock);
+  if (atmo) {
+    const horBlend = clamp(atmoDensity * 0.55 + atmoHaze * 0.07, 0, 0.85);
+    const zenBlend = clamp(atmoHaze * 0.05 + atmoDensity * 0.15, 0, 0.5);
+    const warmHor = mix3(atmoColor, atmoDecay, clamp(0.25 + atmoGlare * 0.08, 0, 0.75));
+    hor = mix3(hor, warmHor, horBlend);
+    zenith = mix3(zenith, atmoColor, zenBlend);
+  }
   const grad = ctx.createLinearGradient(0, 0, 0, h);
   grad.addColorStop(0, css01(zenith));
   grad.addColorStop(0.65, css01(zenith));
@@ -664,14 +866,13 @@ function render(canvas, snap, cam, w, h) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // stars
   const elev = Math.sin((((clock % 24) + 24) % 24 - 6) / 12 * Math.PI);
   const nightw = clamp((-elev - 0.05) / 0.4, 0, 1);
-  if (nightw > 0.01) {
-    // deterministic pseudo-random stars
+  if (nightw > 0.01 && starCount > 0) {
     let s = 1234;
     const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
-    const ns = Math.floor(w * h * 0.004);
+    const starScale = clamp(starCount / 3000, 0, 2.5);
+    const ns = Math.floor(w * h * 0.004 * starScale);
     ctx.fillStyle = "#fff";
     for (let i = 0; i < ns; i++) {
       const x = rnd() * w, y = rnd() * h * 0.62, b = rnd() * nightw;
@@ -679,6 +880,29 @@ function render(canvas, snap, cam, w, h) {
       ctx.fillRect(x, y, 1, 1);
     }
     ctx.globalAlpha = 1;
+  }
+  if (celestialShown) {
+    const isSunUp = sun[1] >= -0.08;
+    const bodyDir = isSunUp ? sun : [-sun[0], -sun[1], -sun[2]];
+    if (bodyDir[1] > -0.08) {
+      const bodyProj = project(add3(cam.pos, mul3(bodyDir, 600)), cam, w, h);
+      if (bodyProj && bodyProj.x >= -120 && bodyProj.x <= w + 120 && bodyProj.y >= -120 && bodyProj.y <= h + 120) {
+        const angDeg = isSunUp ? sunAngSize : moonAngSize;
+        const discR = Math.max(4, Math.tan((angDeg * Math.PI / 180) * 0.5) * scale * 1.35);
+        const raysInt = isSunUp && sunRaysCfg && Number.isFinite(sunRaysCfg.intensity) ? clamp(sunRaysCfg.intensity, 0, 1) : 0.18;
+        const raysSpread = isSunUp && sunRaysCfg && Number.isFinite(sunRaysCfg.spread) ? clamp(sunRaysCfg.spread, 0.1, 2) : 0.6;
+        const haloR = discR * (isSunUp ? (2.6 + raysSpread * 2.8) : 2.0);
+        const halo = ctx.createRadialGradient(bodyProj.x, bodyProj.y, discR * 0.35, bodyProj.x, bodyProj.y, haloR);
+        const coreCol = isSunUp ? sunC : [0.86, 0.9, 1.0];
+        halo.addColorStop(0, css01a([1, 1, 1], isSunUp ? 0.95 : 0.85));
+        halo.addColorStop(clamp(discR / haloR, 0.1, 0.8), css01a(coreCol, isSunUp ? clamp(0.35 + raysInt * 0.5, 0.2, 0.85) : 0.25));
+        halo.addColorStop(1, css01a(coreCol, 0));
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(bodyProj.x, bodyProj.y, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
   }
 
   // ground below horizon
@@ -1085,7 +1309,7 @@ function render(canvas, snap, cam, w, h) {
       return [screen.x, screen.y, (1 + bias) / p[2]];
     });
     transFaces.push({ kind: "poly", depth: sortDepth ?? depth, verts, alpha,
-      rgb: to255(mix3(color, fogColor, fogFactor(depth))) });
+      rgb: to255(mix3(color, fogTint(depth), fogFactor(depth))) });
   }
 
   function rasterSprite(pr, radius, rgb, alpha, shape, angle, additive) {
@@ -1118,9 +1342,16 @@ function render(canvas, snap, cam, w, h) {
     const part = parts[partId];
     if (!part || !part.pos) continue;
     const pos = part.pos;
-    const meshShape = part.mesh && MESH_SHAPES[part.mesh.kind];
-    let size = part.size || [1, 1, 1];
-    if (meshShape) size = (part.visualSize || size.map((v, i) => v * (part.mesh.scale?.[i] ?? 1))).map(Math.abs);
+    const meshObj = part.mesh && typeof part.mesh === "object" ? part.mesh : null;
+    const meshShape = meshObj && MESH_SHAPES[meshObj.kind];
+    let size = vec3(part.size, [1, 1, 1]);
+    if (meshShape) {
+      const mScale = vec3(meshObj.scale, [1, 1, 1]);
+      size = vec3(part.visualSize, [size[0] * mScale[0], size[1] * mScale[1], size[2] * mScale[2]]).map(Math.abs);
+    } else if (part.visualSize) {
+      size = vec3(part.visualSize, size).map(Math.abs);
+    }
+    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size) : null;
     const center = camspace(pos, cam);
     const [cx, cy, cz] = center;
     const boundRad = 0.5 * Math.hypot(size[0], size[1], size[2]);
@@ -1128,7 +1359,7 @@ function render(canvas, snap, cam, w, h) {
         Math.abs(cx) > cz * tanHalfH + boundRad * secH ||
         Math.abs(cy) > cz * tanHalfV + boundRad * secV) continue;
     const right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
-    const color = Array.isArray(part.color) ? part.color : [0.8, 0.8, 0.8];
+    const color = rgb01(part.color, [0.8, 0.8, 0.8]);
     const alpha = clamp(1 - (part.transparency != null ? part.transparency : 0), 0, 1);
     if (alpha <= 0.001) continue;
     const isOpaque = alpha >= 0.996;
@@ -1142,7 +1373,7 @@ function render(canvas, snap, cam, w, h) {
     const nearby = lights.filter((source) => Math.hypot(...sub(source.pos, pos)) < source.range + boundRad);
     const hl = highlightFill.has(part.id) ? highlightRgb(highlightFill.get(part.id)) : (part.id != null && String(part.id) === String(App.highlightId) ? [1, 0.9, 0.2] : null);
     const shape = meshShape || part.shape || "Block";
-    const localFaces = shapeLocalFaces(shape, size);
+    const localFaces = customMesh ? customMesh.faces : shapeLocalFaces(shape, size);
 
     if (localFaces === null) {
       if (cz < NEAR) continue;
@@ -1153,7 +1384,7 @@ function render(canvas, snap, cam, w, h) {
       const nc = norm3(sub(cam.pos, pos));
       let lit = litColor(color, nc, material, pos, nearby);
       if (hl) lit = mix3(lit, hl, 0.45);
-      lit = mix3(lit, fogColor, fogFactor(pc.depth));
+      lit = mix3(lit, fogTint(pc.depth), fogFactor(pc.depth));
       const colRgb = to255(lit);
       const outRgb = emissive && !hl ? null : to255(hl || mul3(lit, 0.35));
       const specRgb = emissive ? colRgb : to255(mix3(lit, [1, 1, 1], 0.55));
@@ -1169,14 +1400,25 @@ function render(canvas, snap, cam, w, h) {
       continue;
     }
 
-    const points = localFaces.flat();
-    const inside = localToWorld(pos, right, up, look, [0, 1, 2].map((axis) => points.reduce((sum, point) => sum + point[axis], 0) / points.length));
-    for (const lf of localFaces) {
+    let inside = null;
+    if (!customMesh) {
+      const points = localFaces.flat();
+      inside = localToWorld(pos, right, up, look, [0, 1, 2].map((axis) => points.reduce((sum, point) => sum + point[axis], 0) / points.length));
+    }
+    for (let fi = 0; fi < localFaces.length; fi++) {
+      const lf = localFaces[fi];
       const world = lf.map((lp) => localToWorld(pos, right, up, look, lp));
-      const n = faceNormal(world, inside);
-      if (!n) continue;
+      let n;
       const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
-      if (n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;
+      if (customMesh) {
+        n = polyGeometricNormal(world);
+        if (!n) continue;
+        if (n[0] * vx + n[1] * vy + n[2] * vz > 0) n = [-n[0], -n[1], -n[2]];
+      } else {
+        n = faceNormal(world, inside);
+        if (!n) continue;
+        if (n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;
+      }
       const csPoly = world.map((wp) => camspace(wp, cam));
       const clipped = clipNear(csPoly);
       if (clipped.length < 3) continue;
@@ -1191,15 +1433,15 @@ function render(canvas, snap, cam, w, h) {
         miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y);
         depthSum += c[2];
       }
-      // Include the full screen footprint of the last pixel on each axis.
       if (maxx < 0 || minx >= w || maxy < 0 || miny >= h) continue;
       const faceCenter = mul3(world.reduce(add3, [0, 0, 0]), 1 / world.length);
-      let baseLit = litColor(color, n, material, faceCenter, nearby);
+      const faceBaseColor = (customMesh && customMesh.faceColors[fi]) || color;
+      let baseLit = litColor(faceBaseColor, n, material, faceCenter, nearby);
       if (hl) baseLit = mix3(baseLit, hl, 0.45);
       const depth = depthSum / clipped.length;
-      const tlit = mix3(baseLit, fogColor, fogFactor(depth));
+      const tlit = mix3(baseLit, fogTint(depth), fogFactor(depth));
       const rgb = to255(tlit);
-      const smooth = shape === "MeshSphere" || shape === "MeshHead";
+      const smooth = shape === "MeshSphere" || shape === "MeshHead" || (customMesh && localFaces.length > 48);
       const outRgb = smooth || (emissive && !hl) ? null : to255(hl || mul3(tlit, 0.35));
       const slope = faceSlope(verts);
       if (isOpaque) {
@@ -1237,7 +1479,7 @@ function render(canvas, snap, cam, w, h) {
     const p1 = projectCS(seg[0], cam, w, h), p2 = projectCS(seg[1], cam, w, h);
     const depth = Math.min(seg[0][2], seg[1][2]);
     const width = beam.width != null ? beam.width : 1;
-    const col = mix3(beam.color || [1, 1, 1], fogColor, fogFactor(depth));
+    const col = mix3(beam.color || [1, 1, 1], fogTint(depth), fogFactor(depth));
     transFaces.push({
       depth: (p1.depth + p2.depth) / 2, kind: "beam", p1, p2, alpha,
       width: Math.max(1, width * scale / depth), rgb: to255(col), core: to255(mix3(col, [1, 1, 1], 0.5))
@@ -1252,7 +1494,7 @@ function render(canvas, snap, cam, w, h) {
     const pr = project(pc.pos, cam, w, h);
     if (!pr) continue;
     const radius = pc.radius != null ? pc.radius : 1.5;
-    const col = mix3(pc.color || [1, 1, 1], fogColor, fogFactor(pr.depth));
+    const col = mix3(pc.color || [1, 1, 1], fogTint(pr.depth), fogFactor(pr.depth));
     const r = Math.max(1, radius * scale / pr.depth);
     // Keep the existing particle pattern, which used seed 0 after numeric coercion.
     const rnd = mulberry(0);
@@ -1273,7 +1515,7 @@ function render(canvas, snap, cam, w, h) {
     const shape = String(p.shape ?? p.kind ?? "circle").toLowerCase();
     const angle = (p.rot ?? p.rotation ?? 0) * Math.PI / 180;
     const additive = shape === "spark" || p.additive || p.lightEmission > 0.5;
-    const rgb = to255(mix3(p.color || [1, 1, 1], fogColor, fogFactor(pr.depth)));
+    const rgb = to255(mix3(p.color || [1, 1, 1], fogTint(pr.depth), fogFactor(pr.depth)));
     transFaces.push({ depth: pr.depth, kind: "sprite", pr, radius: Math.max(0.8, size * scale / pr.depth),
       rgb, alpha, shape, angle, additive });
   }
@@ -1294,7 +1536,7 @@ function render(canvas, snap, cam, w, h) {
     if (!pr || alpha <= 0) continue;
     const rad = blast.radius * scale / pr.depth;
     if (rad < 0.6) continue;
-    const rgb = to255(mix3(blast.color || [1, 0.57, 0.21], fogColor, fogFactor(pr.depth)));
+    const rgb = to255(mix3(blast.color || [1, 0.57, 0.21], fogTint(pr.depth), fogFactor(pr.depth)));
     transFaces.push({ depth: pr.depth, kind: "ball", px: pr.x, py: pr.y, rad, worldRad: blast.radius,
       colRgb: rgb, alpha, outRgb: null, specRgb: rgb, ox: 0, oy: 0, pickIdx: 0, emissive: true });
   }
@@ -1327,17 +1569,40 @@ function render(canvas, snap, cam, w, h) {
     stat.title = typeof geomOverlay?.summary === "string" ? geomOverlay.summary
       : "Magenta Z-fights, red component clips, cyan turntable clips. Clip counts are parts.";
   }
+  if (ccCfg) {
+    const ccB = Number.isFinite(ccCfg.brightness) ? clamp(ccCfg.brightness, -1, 1) : 0;
+    const ccC = Number.isFinite(ccCfg.contrast) ? clamp(ccCfg.contrast, -1, 2) : 0;
+    const ccS = Number.isFinite(ccCfg.saturation) ? clamp(ccCfg.saturation, -1, 2) : 0;
+    const tint = rgb01(ccCfg.tintColor, [1, 1, 1]);
+    if (Math.abs(ccB) > 1e-4 || Math.abs(ccC) > 1e-4 || Math.abs(ccS) > 1e-4 ||
+        Math.abs(tint[0] - 1) > 1e-4 || Math.abs(tint[1] - 1) > 1e-4 || Math.abs(tint[2] - 1) > 1e-4) {
+      const cMul = 1 + ccC, sMul = Math.max(0, 1 + ccS), bAdd = ccB * 255;
+      const tr = tint[0], tg = tint[1], tb = tint[2];
+      for (let o = 0; o < data.length; o += 4) {
+        let r = data[o], g = data[o + 1], b = data[o + 2];
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = ((lum + (r - lum) * sMul - 127.5) * cMul + 127.5 + bAdd) * tr;
+        g = ((lum + (g - lum) * sMul - 127.5) * cMul + 127.5 + bAdd) * tg;
+        b = ((lum + (b - lum) * sMul - 127.5) * cMul + 127.5 + bAdd) * tb;
+        data[o] = r; data[o + 1] = g; data[o + 2] = b;
+      }
+    }
+  }
   ctx.putImageData(img, 0, 0);
   if (emission) {
-    const source = App.glowCanvas ||= document.createElement("canvas");
-    if (source.width !== w || source.height !== h) { source.width = w; source.height = h; }
-    source.getContext("2d").putImageData(emission, 0, 0);
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.48;
-    ctx.filter = "blur(8px)";
-    ctx.drawImage(source, 0, 0);
-    ctx.restore();
+    const bloomInt = bloomCfg && Number.isFinite(bloomCfg.intensity) ? clamp(bloomCfg.intensity, 0, 4) : 1;
+    const bloomSize = bloomCfg && Number.isFinite(bloomCfg.size) ? clamp(bloomCfg.size, 2, 56) : 24;
+    if (bloomInt > 0.005) {
+      const source = App.glowCanvas ||= document.createElement("canvas");
+      if (source.width !== w || source.height !== h) { source.width = w; source.height = h; }
+      source.getContext("2d").putImageData(emission, 0, 0);
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = clamp(0.48 * bloomInt, 0, 0.95);
+      ctx.filter = "blur(" + Math.round(clamp(bloomSize / 3, 2, 20)) + "px)";
+      ctx.drawImage(source, 0, 0);
+      ctx.restore();
+    }
   }
 
   const onTopFx = [];
@@ -1483,6 +1748,103 @@ function controllerGlyph(image) {
   })[key]);
 }
 
+function renderViewportScene(scene, vw, vh) {
+  if (!scene || !scene.camera || vw < 2 || vh < 2) return null;
+  const parts = arr(scene.parts);
+  if (!parts.length) return null;
+  const cam = scene.camera;
+  const w = Math.min(512, Math.max(2, Math.round(vw)));
+  const h = Math.min(512, Math.max(2, Math.round(vh)));
+  const vpCanvas = App.vpCanvas ||= document.createElement("canvas");
+  if (vpCanvas.width !== w || vpCanvas.height !== h) { vpCanvas.width = w; vpCanvas.height = h; }
+  const vctx = vpCanvas.getContext("2d");
+  vctx.clearRect(0, 0, w, h);
+  const amb = rgb01(scene.ambient, [0.78, 0.78, 0.78]);
+  const lcol = rgb01(scene.lightColor, [0.55, 0.55, 0.55]);
+  const rawDir = vec3(scene.lightDirection, [-1, -1, -1]);
+  const ldir = norm3([-rawDir[0], -rawDir[1], -rawDir[2]]);
+  const tint = rgb01(scene.imageColor, [1, 1, 1]);
+  const tris = [];
+  const scale = h / (2 * Math.tan((cam.fov || 70) * Math.PI / 360));
+  for (let pi = 0; pi < parts.length; pi++) {
+    const part = parts[pi];
+    if (!part || !part.pos) continue;
+    const alpha = clamp(1 - (part.transparency != null ? part.transparency : 0), 0, 1);
+    if (alpha <= 0.01) continue;
+    const pos = part.pos;
+    const right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
+    const meshObj = part.mesh && typeof part.mesh === "object" ? part.mesh : null;
+    const meshShape = meshObj && MESH_SHAPES[meshObj.kind];
+    let size = vec3(part.size, [1, 1, 1]);
+    if (meshShape) {
+      const mScale = vec3(meshObj.scale, [1, 1, 1]);
+      size = vec3(part.visualSize, [size[0] * mScale[0], size[1] * mScale[1], size[2] * mScale[2]]).map(Math.abs);
+    } else if (part.visualSize) {
+      size = vec3(part.visualSize, size).map(Math.abs);
+    }
+    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size) : null;
+    const baseCol = rgb01(part.color, [0.8, 0.8, 0.8]);
+    const emissive = isEmissive(part.mat || part.material || "");
+    const shape = meshShape || part.shape || "Block";
+    const localFaces = customMesh ? customMesh.faces : shapeLocalFaces(shape, size);
+    if (localFaces === null) {
+      const cs = camspace(pos, cam);
+      if (cs[2] < NEAR) continue;
+      const pc = projectCS(cs, cam, w, h);
+      const rad = Math.max(size[0], size[1], size[2]) * 0.5 * scale / pc.depth;
+      if (rad < 0.5) continue;
+      const lit = emissive ? baseCol : baseCol.map((b, i) => clamp(b * (amb[i] + lcol[i] * 0.7), 0, 1) * tint[i]);
+      tris.push({ depth: pc.depth, ball: true, x: pc.x, y: pc.y, r: rad, col: css01a(lit, alpha) });
+      continue;
+    }
+    let inside = null;
+    if (!customMesh) {
+      const pts = localFaces.flat();
+      inside = localToWorld(pos, right, up, look, [0, 1, 2].map((ax) => pts.reduce((s, p) => s + p[ax], 0) / pts.length));
+    }
+    for (let fi = 0; fi < localFaces.length; fi++) {
+      const world = localFaces[fi].map((lp) => localToWorld(pos, right, up, look, lp));
+      let n;
+      const vx = world[0][0] - cam.pos[0], vy = world[0][1] - cam.pos[1], vz = world[0][2] - cam.pos[2];
+      if (customMesh) {
+        n = polyGeometricNormal(world);
+        if (!n) continue;
+        if (n[0] * vx + n[1] * vy + n[2] * vz > 0) n = [-n[0], -n[1], -n[2]];
+      } else {
+        n = faceNormal(world, inside);
+        if (!n || n[0] * vx + n[1] * vy + n[2] * vz >= 0) continue;
+      }
+      const clipped = clipNear(world.map((wp) => camspace(wp, cam)));
+      if (clipped.length < 3) continue;
+      let dSum = 0;
+      const pts2d = clipped.map((c) => { dSum += c[2]; return projectCS(c, cam, w, h); });
+      const diff = Math.max(0, dot3(n, ldir));
+      const fCol = (customMesh && customMesh.faceColors[fi]) || baseCol;
+      const lit = emissive
+        ? fCol.map((b, i) => clamp(b * tint[i], 0, 1))
+        : fCol.map((b, i) => clamp(b * (amb[i] + lcol[i] * diff), 0, 1) * tint[i]);
+      tris.push({ depth: dSum / clipped.length, pts: pts2d, col: css01a(lit, alpha), stroke: alpha > 0.9 && (!customMesh || localFaces.length <= 48) ? css01a(mul3(lit, 0.45), alpha) : null });
+    }
+  }
+  tris.sort((a, b) => b.depth - a.depth);
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    vctx.fillStyle = t.col;
+    vctx.beginPath();
+    if (t.ball) {
+      vctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+      vctx.fill();
+    } else {
+      vctx.moveTo(t.pts[0].x, t.pts[0].y);
+      for (let k = 1; k < t.pts.length; k++) vctx.lineTo(t.pts[k].x, t.pts[k].y);
+      vctx.closePath();
+      vctx.fill();
+      if (t.stroke) { vctx.strokeStyle = t.stroke; vctx.lineWidth = 0.75; vctx.stroke(); }
+    }
+  }
+  return vpCanvas;
+}
+
 function drawGui(ctx, g, w, h) {
   if (g.center) {
     // Rotated: draw upright around the given centre, then turn. The clip stays in screen space.
@@ -1517,6 +1879,21 @@ function drawGui(ctx, g, w, h) {
   if (bgA > 0) {
     ctx.fillStyle = g.gradient ? gradientFill(ctx, g.gradient, x0, y0, bw, bh, bg, bgA) : css01a(bg, bgA);
     ctx.fill();
+  }
+  if (g.viewport3d) {
+    const vpAlpha = clamp(1 - (g.viewport3d.imageTransparency ?? 0), 0, 1);
+    if (vpAlpha > 0) {
+      const vpImg = renderViewportScene(g.viewport3d, bw, bh);
+      if (vpImg) {
+        ctx.save();
+        roundRectPath(ctx, x0, y0, bw, bh, radius);
+        ctx.clip();
+        ctx.globalAlpha *= vpAlpha;
+        ctx.drawImage(vpImg, x0, y0, bw, bh);
+        ctx.restore();
+        roundRectPath(ctx, x0, y0, bw, bh, radius);
+      }
+    }
   }
   if (stW > 0 && stA > 0) { ctx.strokeStyle = css01a(stroke, stA); ctx.lineWidth = stW; ctx.stroke(); }
 
@@ -1900,14 +2277,40 @@ async function pollSnapshot(force) {
     if (App.activeView !== targetView || App.geomHighlight !== geomHighlight) return;
     const prev = App.snap && App.snap.meta;
     const nextM = snap && snap.meta;
+    const prevLightKey = App.lastLightKey;
+    const nextLightKey = JSON.stringify([snap?.lighting, snap?.camera]);
+    App.lastLightKey = nextLightKey;
     const changed = !prev || !nextM ||
       prev.frame !== nextM.frame || prev.simTime !== nextM.simTime ||
       prev.view !== nextM.view || prev.instanceCount !== nextM.instanceCount ||
       prev.errorCount !== nextM.errorCount ||
+      prevLightKey !== nextLightKey ||
       arr(App.snap && App.snap.parts).length !== arr(snap && snap.parts).length ||
       arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length ||
       (geomHighlight && JSON.stringify(App.snap?.geomOverlay) !== JSON.stringify(snap.geomOverlay));
     App.snap = snap;
+    const lightEl = $("statLight");
+    if (lightEl) {
+      const lt = snap && snap.lighting;
+      lightEl.hidden = !lt;
+      if (lt) {
+        const fxTags = [];
+        if (lt.atmosphere) fxTags.push("Atmo");
+        if (lt.colorCorrection) fxTags.push("CC");
+        if (lt.bloom) fxTags.push("Bloom");
+        if (lt.sunRays) fxTags.push("Rays");
+        if (lt.sky) fxTags.push("Sky");
+        $("statClock").textContent = (typeof lt.timeOfDay === "string" && lt.timeOfDay.length >= 4 ? lt.timeOfDay.slice(0, 5) : formatClockTime(lt.clockTime)) +
+          (fxTags.length ? " +" + fxTags.length + "FX" : "");
+        const tip = ["ClockTime " + (Number.isFinite(lt.clockTime) ? lt.clockTime.toFixed(2) : "14.00"),
+          "Brightness " + (Number.isFinite(lt.brightness) ? lt.brightness.toFixed(2) : "2.00")];
+        if (Number.isFinite(lt.exposureCompensation) && lt.exposureCompensation !== 0) tip.push("Exposure " + (lt.exposureCompensation > 0 ? "+" : "") + lt.exposureCompensation.toFixed(2));
+        if (lt.technology) tip.push("Tech " + lt.technology);
+        if (fxTags.length) tip.push("FX: " + fxTags.join(", "));
+        tip.push("Click to inspect Lighting");
+        lightEl.title = tip.join(" · ");
+      }
+    }
     const stats = snap.particleStats;
     const fx = $("statFx");
     fx.hidden = !stats;
@@ -2019,6 +2422,11 @@ $("btnResetCam").onclick = () => {
   App.dirty = true;
 };
 
+$("statLight").onclick = () => {
+  App.selectedNode = "Lighting";
+  renderTree();
+  inspect("Lighting");
+};
 $("btnSnap").onclick = async () => {
   const view = String(App.activeView || "view").replace(/[^\w.-]+/g, "_");
   const frame = App.state && App.state.frame != null ? App.state.frame : 0;
@@ -2033,7 +2441,12 @@ $("btnSnap").onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }, "image/png");
   try {
-    const r = await post("/api/control" + (App.geomHighlight ? "?geom=1" : ""), { action: "capture" });
+    const body = { action: "capture", view: App.activeView || undefined };
+    if (App.orbit) {
+      const cam = currentCamera();
+      if (cam && cam.pos && cam.look) body.camera = { pos: cam.pos, look: cam.look, fov: cam.fov };
+    }
+    const r = await post("/api/control" + (App.geomHighlight ? "?geom=1" : ""), body);
     const msg = r && r.ok && r.path ? "[snap] saved " + r.path : "[snap] server capture failed: " + ((r && r.error) || "unknown");
     console.log(msg);
     appendLog({ severity: r && r.ok ? "info" : "error", text: msg });
