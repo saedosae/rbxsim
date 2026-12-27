@@ -1110,9 +1110,20 @@ class Renderer:
         ball = rows[:, 19] == 1
         half[ball] = half[ball].max(axis=1, keepdims=True)
         for i, detail in details.items():
-            if detail.get("visualSize"):
-                half[int(i)] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
-                ball[int(i)] = False
+            idx = int(i)
+            mesh = detail.get("mesh") or {}
+            if self._mesh_of(mesh) is not None:
+                if detail.get("visualSize"):
+                    half[idx] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
+                ball[idx] = False
+            elif mesh.get("kind") in MESH_SHAPES:
+                if detail.get("visualSize"):
+                    half[idx] = np.abs(np.array(detail["visualSize"], dtype=np.float64)) * 0.5
+                else:
+                    half[idx] = np.abs(half[idx] * np.array(mesh.get("scale", [1, 1, 1]), dtype=np.float64))
+                ball[idx] = MESH_SHAPES[mesh["kind"]] == "Ball"
+                if ball[idx]:
+                    half[idx] = half[idx].max()
         camera = np.array([self.right, self.up, self.look]).T
         center = (rows[:, :3] - self.cpos) @ camera
         cx, cy, cz = center.T

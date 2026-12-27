@@ -425,16 +425,29 @@ local function assets(s,ctx)
 		Services.asset(ctx,"CreateMeshPartAsync",resolved)
 		local mesh=Instance.new("MeshPart",ctx)
 		mesh:_rawSet("MeshId",resolved,true)
-		if sourceObj then mesh.__contentObject=sourceObj end
+		if sourceObj then
+			mesh.__contentObject=sourceObj
+			if type(sourceObj)=="table" and sourceObj.__owners then
+				sourceObj.__owners[mesh]=true
+			end
+		end
 		MeshLoader.adopt(mesh,sourceObj)
 		return mesh
 	end
 	function s.AssetService:CreateEditableMesh()
-		local mesh={ClassName="EditableMesh",vertices={},faces={}}
-		function mesh:AddVertex(v) table.insert(self.vertices,v) return #self.vertices end
-		function mesh:AddTriangle(a,b,c) table.insert(self.faces,{a,b,c}) return #self.faces end
+		local owners=setmetatable({},{__mode="k"})
+		local mesh={ClassName="EditableMesh",vertices={},faces={},__owners=owners}
+		local function notify()
+			for part in owners do
+				if not part.__destroyed and part.__ctx and part.__ctx.onReplicate then
+					part.__ctx.onReplicate(part,"editable","EditableMesh",mesh)
+				end
+			end
+		end
+		function mesh:AddVertex(v) table.insert(self.vertices,v) notify() return #self.vertices end
+		function mesh:AddTriangle(a,b,c) table.insert(self.faces,{a,b,c}) notify() return #self.faces end
 		function mesh:GetPosition(id) return self.vertices[id] end
-		function mesh:SetPosition(id,v) self.vertices[id]=v end
+		function mesh:SetPosition(id,v) self.vertices[id]=v notify() end
 		function mesh:GetFaceVertices(id) return self.faces[id] end
 		for _,key in {"vertices","faces"} do
 			mesh[if key=="faces" then "GetFaces" else "GetVertices"]=function()

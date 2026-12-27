@@ -518,10 +518,18 @@ function MeshLoader.adopt(part: any, editable: any?)
 		if verts then center, size = c, s end
 	else
 		local ctx = rawget(part, "__ctx")
+		local root, overlays = projectOf(ctx)
+		local ref = part:_rawGet("MeshId")
+		local function loadBounds()
+			local path = MeshLoader.resolve(ref, root, overlays)
+			if path then
+				return { union(MeshLoader.parse(path)) }
+			end
+			return nil
+		end
+		local result
 		local inScheduler = ctx and ctx.scheduler and ctx.scheduler.running and ctx.scheduler.running > 0
 		if inScheduler then
-			local root, overlays = projectOf(ctx)
-			local ref = part:_rawGet("MeshId")
 			if type(ref) == "string" and MeshLoader.isMeshPath(ref) then
 				local p = string.gsub(ref, "\\", "/")
 				if string.sub(p, 1, 7) == "file://" then
@@ -533,14 +541,17 @@ function MeshLoader.adopt(part: any, editable: any?)
 					if overlaid then p = overlaid end
 				end
 				local cached = parsedCache[p]
-				if cached then center, size = union(cached) end
+				if cached then
+					center, size = union(cached)
+				elseif type(ctx.scheduler.hostCall) == "function" then
+					result = ctx.scheduler:hostCall(loadBounds)
+				end
 			end
 		else
-			local root, overlays = projectOf(ctx)
-			local path = MeshLoader.resolve(part:_rawGet("MeshId"), root, overlays)
-			if path then
-				center, size = union(MeshLoader.parse(path))
-			end
+			result = loadBounds()
+		end
+		if result then
+			center, size = result[1], result[2]
 		end
 	end
 	if not size then return end

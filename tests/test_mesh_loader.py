@@ -358,6 +358,48 @@ def test_import_writes_model_files(folder):
         assert import_mesh.main([os.path.join(folder, "none.obj")]) == 1
 
 
+def test_packed_missing_mesh_fallback_matches_json(folder):
+    part = {
+        "name": "MissingOffCenter",
+        "pos": [4.5, 0.0, 0.0],
+        "size": [4.0, 4.0, 4.0],
+        "right": [1, 0, 0],
+        "up": [0, 1, 0],
+        "look": [0, 0, -1],
+        "color": [0.8, 0.2, 0.2],
+        "transparency": 0.0,
+        "shape": "Block",
+        "material": "Plastic",
+        "visualSize": [0.1, 0.1, 0.1],
+        "mesh": {"kind": "FileMesh", "file": os.path.join(folder, "nope.obj")},
+    }
+    cam = {"pos": [0, 0, 10], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 30}
+    plain_snap = {"camera": cam, "lighting": {"clockTime": 12}, "parts": [part], "gui": [], "lights": []}
+    rows = np.array([[
+        4.5, 0.0, 0.0, 4.0, 4.0, 4.0,
+        1, 0, 0, 0, 1, 0, 0, 0, -1,
+        0.8, 0.2, 0.2, 0.0, 0, 0, -1,
+    ]], dtype=np.float32)
+    packed_snap = {
+        "camera": cam,
+        "lighting": {"clockTime": 12},
+        "parts": {
+            "rows": rows,
+            "materials": ["Plastic"],
+            "details": {"0": {"visualSize": [0.1, 0.1, 0.1], "mesh": part["mesh"]}},
+        },
+        "gui": [],
+        "lights": [],
+    }
+    with contextlib.redirect_stderr(io.StringIO()):
+        r_plain = Renderer(plain_snap, 63, 35)
+        img_plain = np.asarray(r_plain.render())
+        r_packed = Renderer(packed_snap, 63, 35)
+        img_packed = np.asarray(r_packed.render())
+    assert int((r_plain.owner > 0).sum()) > 100
+    assert np.array_equal(img_plain, img_packed)
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failed = 0

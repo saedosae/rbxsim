@@ -689,7 +689,16 @@ def cast_shadows(r):
     dark = near_dark & ~mixed
     colors = r.rgba.view(np.uint32).reshape(-1)
     ratios = np.concatenate([ratios, np.ones((len(ratios), 1), np.float32)], axis=1)
+    split_inv = [(1.0 / far, (1.0 / near) if near > 0 else np.inf) for near, far, _ in maps]
     for pixels in _block_pixels(dark, r.height, r.width):
+        inv_z = inverse_depth.take(pixels)
+        keep = np.zeros(len(pixels), dtype=bool)
+        for lo_inv, hi_inv in split_inv:
+            keep |= (inv_z > lo_inv) & (inv_z <= hi_inv)
+        if not keep.all():
+            pixels = pixels.take(np.flatnonzero(keep))
+            if not pixels.size:
+                continue
         _darken(colors, pixels, ratios.take(ids.take(owner.take(pixels)), axis=0))
     for pixels in _block_pixels(mixed, r.height, r.width):
         shade = ids.take(owner.take(pixels))

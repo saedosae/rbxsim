@@ -132,7 +132,7 @@ local function build(client,item)
 			else props[k]=property(client,dest,k,v) end
 		end
 	end
-	if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
+	if src.__className=="Motor6D" or src.__className=="AnimationConstraint" then rawset(dest,"__serverPose",item.props.Transform) end
 	if item.moves then rawset(dest,"__moves",item.moves) end
 	if item.editable then rawset(dest,"__contentObject",item.editable) end
 	if item.meshBounds then rawset(dest,"__meshBounds",item.meshBounds) end
@@ -268,6 +268,9 @@ local function apply(change)
 	elseif kind=="tag" then
 		if value then dest:AddTag(key) else dest:RemoveTag(key) end
 	elseif kind=="emit" then dest:Emit(key)
+	elseif kind=="editable" then
+		rawset(dest,"__contentObject",change.editable)
+		if change.meshBounds then rawset(dest,"__meshBounds",change.meshBounds) end
 	elseif kind=="pose" then
 		-- A track this client plays on the same joint wins until it stops.
 		rawset(dest,"__serverPose",value)
@@ -332,6 +335,8 @@ function Replication:_send()
 			change.value=obj.__attributes[change.key]
 		elseif kind=="tag" then
 			change.value=obj.__tags[change.key]==true
+		elseif kind=="editable" then
+			change.editable,change.meshBounds=cloneEditable(obj)
 		end
 		table.insert(self.queue,change)
 	end
@@ -339,7 +344,7 @@ end
 
 function Replication:join(client)
 	local server=self.world.server
-	client.calls,client.fresh,client.roots,client.merged={},{},{},{prop={},attr={},tag={},pose={}}
+	client.calls,client.fresh,client.roots,client.merged={},{},{},{prop={},attr={},tag={},pose={},editable={}}
 	client.sent,client.pendingRefs,client.serverToClient=setmetatable({},{__mode="k"}),setmetatable({},{__mode="k"}),setmetatable({},{__mode="k"})
 	client.clientToServer=setmetatable({},{__mode="kv"})
 	pair(client,server.game,client.game)

@@ -434,8 +434,8 @@ local function cameraFrom(cf: any, fov: any): any
 	}
 end
 
-local function cameraInfo(sim: any, vm: any, ws: any): (any, any)
-	local override = field(sim, "_cameraOverride")
+local function cameraInfo(sim: any, vm: any, ws: any, cameraOverride: any?): (any, any)
+	local override = cameraOverride or field(sim, "_cameraOverride")
 	if type(override) == "table" and override.pos and override.lookAt then
 		return cameraFrom(CFrame.lookAt(override.pos, override.lookAt), override.fov), nil
 	end
@@ -1165,12 +1165,12 @@ local function fxInstances(descendants: { any }): { any }
 	return out
 end
 
-local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any): any
+local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any, cameraOverride: any?): any
 	view = view or Snapshot.defaultView(sim)
 	local vm, kind, idx = Snapshot.resolveVM(sim, view)
 	local ws = workspaceOf(vm)
 	local wsDescendants = rawDescendants(ws)
-	local camera, camInst = cameraInfo(sim, vm, ws)
+	local camera, camInst = cameraInfo(sim, vm, ws, cameraOverride)
 	local scheduler = field(sim, "scheduler")
 
 	local viewport = field(vm, "viewport") or (camInst and field(camInst, "ViewportSize"))
@@ -1243,8 +1243,8 @@ local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any):
 	}
 end
 
-function Snapshot.capture(sim: any, view: string?): any
-	return capture(sim, view, function(_, descendants) return collectParts(descendants) end)
+function Snapshot.capture(sim: any, view: string?, cameraOverride: any?): any
+	return capture(sim, view, function(_, descendants) return collectParts(descendants) end, cameraOverride)
 end
 
 Snapshot.PACKED = "rbxsim packed snapshots\n"

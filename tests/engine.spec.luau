@@ -4454,4 +4454,77 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			cleanup()
 			if not okRun then error(errRun, 0) end
 		end)
+
+	t.test("stopping a client animation track restores joined server AnimationConstraint pose", function()
+		sandbox({ players = 0 }, function(sim)
+			sim:evalServer([[
+				local rig = Instance.new("Model")
+				rig.Name = "AcRig"
+				local root = Instance.new("Part")
+				root.Name, root.Anchored, root.Size = "Root", true, Vector3.new(2, 2, 2)
+				root.Parent = rig
+				local limb = Instance.new("Part")
+				limb.Name, limb.Anchored, limb.Size = "Limb", false, Vector3.new(1, 2, 1)
+				limb.Parent = rig
+				local a0 = Instance.new("Attachment")
+				a0.Parent = root
+				local a1 = Instance.new("Attachment")
+				a1.Parent = limb
+				local ac = Instance.new("AnimationConstraint")
+				ac.Name, ac.Attachment0, ac.Attachment1, ac.IsKinematic = "Joint", a0, a1, true
+				ac.Transform = CFrame.new(5, 0, 0)
+				ac.Parent = root
+				local hum = Instance.new("Humanoid")
+				hum.Parent = rig
+				Instance.new("Animator").Parent = hum
+				rig.Parent = workspace
+			]])
+			sim:step(1 / 60)
+			local client = sim:addPlayer("Joiner")
+			sim:step(1 / 60)
+			t.eq(client:eval("return workspace.AcRig.Root.Joint.Transform.Position.X"), 5)
+			client:eval([[
+				local kfs = Instance.new("KeyframeSequence")
+				local kf = Instance.new("Keyframe")
+				kf.Time = 0
+				local pose = Instance.new("Pose")
+				pose.Name = "Limb"
+				pose.CFrame = CFrame.new(9, 0, 0)
+				pose.Parent = kf
+				kf.Parent = kfs
+				local kf2 = Instance.new("Keyframe")
+				kf2.Time = 1
+				local pose2 = Instance.new("Pose")
+				pose2.Name = "Limb"
+				pose2.CFrame = CFrame.new(9, 0, 0)
+				pose2.Parent = kf2
+				kf2.Parent = kfs
+				_G.acTrack = workspace.AcRig.Humanoid.Animator:LoadAnimation(kfs)
+				_G.acTrack:Play(0)
+			]])
+			sim:step(1 / 60)
+			t.eq(client:eval("return workspace.AcRig.Root.Joint.Transform.Position.X"), 9)
+			client:eval("_G.acTrack:Stop(0)")
+			sim:step(1 / 60)
+			t.eq(client:eval("return workspace.AcRig.Root.Joint.Transform.Position.X"), 5)
+		end)
+	end)
+
+	t.test("physics query compiled filter skips NaN entries and honors truthy __auditGeometry", function()
+		local ws = Instance.new("Workspace")
+		local p = Instance.new("Part")
+		p.Name, p.Anchored, p.CanQuery = "Hidden", true, false
+		p.Size = Vector3.new(4, 4, 4)
+		p.CFrame = CFrame.new(0, 0, -10)
+		p.Parent = ws
+		local phys = Physics.new()
+		local nanParams = { FilterDescendantsInstances = { 0 / 0 }, FilterType = Enum.RaycastFilterType.Exclude }
+		t.eq(phys:raycast(ws, Vector3.new(0, 0, 0), Vector3.new(0, 0, -20), nanParams), nil)
+		local auditParams = { FilterDescendantsInstances = { 0 / 0 }, __auditGeometry = 1 }
+		local hit = phys:raycast(ws, Vector3.new(0, 0, 0), Vector3.new(0, 0, -20), auditParams)
+		t.ok(hit ~= nil and hit.Instance == p)
+		local hits = phys:getPartBoundsInBox(ws, CFrame.new(0, 0, -10), Vector3.new(2, 2, 2), auditParams)
+		t.eq(#hits, 1)
+		t.eq(hits[1], p)
+	end)
 end

@@ -326,6 +326,69 @@ return function(t)
 		end)
 	end)
 
+	t.test("cold-cache CreateMeshPartAsync inside scheduled script resolves real bounds", function()
+		local root, cleanup = project()
+		local ok, err = pcall(function()
+			fs.writeFile(root .. "/assets/cold.obj", table.concat({
+				"v 0 0 0", "v 12 0 0", "v 12 7 0", "v 0 7 0",
+				"v 0 0 3", "v 12 0 3", "v 12 7 3", "v 0 7 3",
+				"f 1 2 3 4", "f 5 8 7 6",
+			}, "\n") .. "\n")
+			local sim = SimWorld.boot(root, { players = 1 })
+			sim:evalServer([[
+				_G.coldDone = false
+				task.spawn(function()
+					local p = game:GetService("AssetService"):CreateMeshPartAsync("assets/cold.obj")
+					p.Name = "ColdObj"
+					p.Anchored = true
+					p.Parent = workspace
+					_G.coldSize = p.Size
+					_G.coldDone = true
+				end)
+			]])
+			sim:step(1 / 30)
+			t.eq(sim:evalServer("return _G.coldDone"), true)
+			local sz = sim:evalServer("return { _G.coldSize.X, _G.coldSize.Y, _G.coldSize.Z }")
+			t.eq(sz, { 12, 7, 3 })
+		end)
+		cleanup()
+		assert(ok, err)
+	end)
+
+	t.test("server EditableMesh edits replicate geometry changes to connected clients", function()
+		withSim(function(sim)
+			sim:evalServer([[
+				local assets = game:GetService("AssetService")
+				local em = assets:CreateEditableMesh()
+				local v1 = em:AddVertex(Vector3.new(0, 0, 0))
+				local v2 = em:AddVertex(Vector3.new(4, 0, 0))
+				local v3 = em:AddVertex(Vector3.new(0, 4, 0))
+				em:AddTriangle(v1, v2, v3)
+				local p = assets:CreateMeshPartAsync(Content.fromObject(em))
+				p.Name = "LiveEditable"
+				p.Anchored = true
+				p.Parent = workspace
+				_G.liveEm = em
+			]])
+			sim:step(1 / 30)
+			local function widthOf(view)
+				local snap = Snapshot.capture(sim, view)
+				for _, part in snap.parts do
+					if part.name == "LiveEditable" then
+						return part.visualSize and part.visualSize[1] or part.size[1]
+					end
+				end
+				return nil
+			end
+			t.eq(widthOf("server"), 4)
+			t.eq(widthOf("client:1"), 4)
+			sim:evalServer("_G.liveEm:SetPosition(2, Vector3.new(8, 0, 0))")
+			sim:step(1 / 30)
+			t.eq(widthOf("server"), 8)
+			t.eq(widthOf("client:1"), 8)
+		end)
+	end)
+
 	t.slow("rbxsim import-mesh writes a model and reports it", function()
 		local root, cleanup = project()
 		local ok, err = pcall(function()

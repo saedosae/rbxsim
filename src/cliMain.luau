@@ -1446,8 +1446,10 @@ function commands.serve(parsed): number
 			end
 			local outPath = string.format("%s/snap_%d.png", dir, n)
 			local capOpts: any = { view = view }
-			if type(captureOpts) == "table" and captureOpts.highlightGeom == true then
-				capOpts.highlightGeom = true
+			if type(captureOpts) == "table" then
+				if captureOpts.highlightGeom == true then
+					capOpts.highlightGeom = true
+				end
 				if type(captureOpts.snapshot) == "table" then
 					local snapPath = string.gsub(outPath, "%.png$", "") .. string.format(".%08x.snapshot.json", math.random(0, 0x7ffffffe))
 					fs.writeFile(snapPath, serde.encode("json", captureOpts.snapshot))

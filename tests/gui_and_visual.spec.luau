@@ -3017,6 +3017,48 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		end)
 	end)
 
+	t.test("Server capture with temporary camera does not clobber a concurrent setCamera override", function()
+		local root = tempDir("srvcamrace")
+		writeFiles(root, {
+			["default.project.json"] = PROJECT,
+			["src/server/Scene.server.luau"] = SCENE,
+			["src/shared/Stub.luau"] = "return {}",
+		})
+		local live = SimWorld.boot(root, { players = 1 })
+		live:setCamera(Vector3.new(1, 5, 10), Vector3.new(0, 0, 0), 70)
+		local capturedCamPos
+		local serverUrl
+		local server = Server.start(live, {
+			port = 0,
+			fps = 30,
+			onCapture = function(_, _, options)
+				capturedCamPos = options and options.snapshot and options.snapshot.camera and options.snapshot.camera.pos
+				local setRes = request("POST", serverUrl .. "/api/control", {
+					action = "setCamera",
+					pos = { 3, 5, 10 },
+					lookAt = { 0, 0, 0 },
+					fov = 70,
+				})
+				t.eq(setRes.statusCode, 200)
+				return root .. "/_preview/snap_race.png"
+			end,
+		})
+		serverUrl = server.url
+		local ok, err = pcall(function()
+			local capRes, capBody = request("POST", server.url .. "/api/control", {
+				action = "capture",
+				camera = { pos = { 2, 5, 10 }, lookAt = { 0, 0, 0 }, fov = 70 },
+			})
+			t.eq(capRes.statusCode, 200)
+			t.eq(capBody.ok, true)
+			t.eq(capturedCamPos, { 2, 5, 10 })
+			t.eq(live._cameraOverride.pos.X, 3)
+		end)
+		server.stop()
+		pcall(fs.removeDir, root)
+		if not ok then error(err, 0) end
+	end)
+
 	t.test("auditDevice steps a frame, so a Heartbeat-driven responsive UI error is recorded", function()
 		local sim, cleanup = boot()
 		guard(cleanup, function()

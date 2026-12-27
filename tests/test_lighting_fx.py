@@ -396,6 +396,21 @@ def test_sun_rays_need_open_sky():
     assert np.array_equal(draw([], lighting(16), **behind)[1], draw([], lighting(16, sunRays=rays), **behind)[1])
 
 
+def test_distant_wall_beyond_shadow_cutoff_not_darkened_through_gap():
+    light = lighting(12, globalShadows=True)
+    near_left = part((-20.12, 5, -10), (40, 20, 1), (0.6, 0.6, 0.6))
+    near_right = part((20.12, 5, -10), (40, 20, 1), (0.6, 0.6, 0.6))
+    blocker = part((0, 18, -6), (80, 2, 40), (0.3, 0.3, 0.3))
+    far_wall = part((0, 5, -700), (400, 200, 2), (0.8, 0.8, 0.8))
+    parts = [near_left, near_right, blocker, far_wall]
+    r_sh, img_sh = draw(parts, light, size=(120, 80), pos=(0, 5, 0), yaw=0, pitch=0)
+    r_no, img_no = draw(parts, lighting(12, globalShadows=False), size=(120, 80), pos=(0, 5, 0), yaw=0, pitch=0)
+    z = np.where(r_sh.zbuf > 0, 1.0 / np.maximum(r_sh.zbuf, 1e-12), np.inf)
+    distant = (r_sh.owner > 0) & (z > 650) & np.isfinite(z)
+    assert int(distant.sum()) > 0
+    assert np.array_equal(img_sh[distant], img_no[distant])
+
+
 def test_everything_together_and_timing():
     light = lighting(17, globalShadows=True, bloom={"intensity": 0.6, "size": 24, "threshold": 0.9},
                      sunRays={"intensity": 0.3, "spread": 0.7}, colorCorrection={"contrast": 0.1, "saturation": 0.1},

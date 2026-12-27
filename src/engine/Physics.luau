@@ -493,13 +493,13 @@ function Physics:_compileFilter(params: any, forQuery: boolean): (((any) -> bool
 	if params == nil then
 		return if forQuery then passCanQuery else passAny, false
 	end
-	local auditGeometry = type(params) == "table" and rawget(params, "__auditGeometry") == true
+	local auditGeometry = type(params) == "table" and rawget(params, "__auditGeometry") and true or false
 	local checkCanQuery = forQuery and not auditGeometry
 	local list = filterList(params)
 	local include = isInclude(params)
 	local roots: { [any]: boolean }? = nil
 	for _, f in list do
-		if f ~= nil then
+		if f ~= nil and f == f then
 			if not roots then
 				roots = {}
 			end

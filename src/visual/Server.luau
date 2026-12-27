@@ -361,30 +361,37 @@ function Server.start(sim: any, opts: any?)
 				return json(400, {ok=false,error="capture handler unavailable"})
 			end
 			local view = if type(body.view) == "string" and body.view ~= "" then body.view else viewFromQuery(query)
-			local prevOverride = field(s, "_cameraOverride")
-			local hasTempCam = false
-			if type(body.camera) == "table" and type(field(s, "setCamera")) == "function" then
+			local tempCam = nil
+			if type(body.camera) == "table" then
 				local pos, lookAt, fov = resolveCameraSpec(s, body.camera, view)
 				if pos and lookAt then
-					hasTempCam = true
-					s:setCamera(pos, lookAt, fov)
+					tempCam = { pos = pos, lookAt = lookAt, fov = fov }
 				end
 			end
+			local highlightGeom = body.highlightGeom == true or geomRequested(query)
 			local ok, path
-			if body.highlightGeom == true or geomRequested(query) then
+			if highlightGeom or tempCam ~= nil then
 				local snapOk, snapshot = pcall(function()
-					return Snapshot.attachGeomOverlay(Snapshot.capture(s, view), s, view)
+					local snap = Snapshot.capture(s, view, tempCam)
+					if highlightGeom then
+						return Snapshot.attachGeomOverlay(snap, s, view)
+					end
+					return snap
 				end)
 				if snapOk then
-					ok, path = pcall(opts.onCapture, s, view, { highlightGeom = true, snapshot = snapshot })
+					local capOpts: any = { snapshot = snapshot }
+					if highlightGeom then
+						capOpts.highlightGeom = true
+					end
+					if tempCam ~= nil then
+						capOpts.camera = tempCam
+					end
+					ok, path = pcall(opts.onCapture, s, view, capOpts)
 				else
 					ok, path = false, snapshot
 				end
 			else
 				ok, path = pcall(opts.onCapture, s, view)
-			end
-			if hasTempCam then
-				s._cameraOverride = prevOverride
 			end
 			if not ok or type(path) ~= "string" then
 				return json(500, {ok=false,error=tostring(path)})

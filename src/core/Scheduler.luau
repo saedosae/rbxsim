@@ -54,13 +54,43 @@ function Scheduler:stopRun(run)
 	for _, thread in threads do self:cancel(thread) end
 end
 
+local HOST_CALL = newproxy()
+
+function Scheduler:hostCall(fn, arg)
+	if self._hostThread == coroutine.running() and coroutine.isyieldable() then
+		local ok, val = coroutine.yield(HOST_CALL, fn, arg)
+		if not ok then
+			error(val, 0)
+		end
+		return val
+	end
+	return fn(arg)
+end
+
 function Scheduler:resumeThread(thread, ...)
 	if coroutine.status(thread) ~= "suspended" or self:_stopped(thread) then return false end
+	local prevHost = self._hostThread
+	local canBubble = self.running == 0 or prevHost == coroutine.running()
+	self._hostThread = if canBubble then thread else nil
 	self.running += 1
-	local ok, err = coroutine.resume(thread, ...)
+	local ok, a, b, c = coroutine.resume(thread, ...)
 	self.running -= 1
+	self._hostThread = prevHost
+	while ok and a == HOST_CALL and coroutine.status(thread) == "suspended" do
+		local callOk, callVal
+		if self.running > 0 then
+			callOk, callVal = coroutine.yield(HOST_CALL, b, c)
+		else
+			callOk, callVal = pcall(b, c)
+		end
+		self._hostThread = if canBubble then thread else nil
+		self.running += 1
+		ok, a, b, c = coroutine.resume(thread, callOk, callVal)
+		self.running -= 1
+		self._hostThread = prevHost
+	end
 	if not ok then
-		self:_error(err, debug.traceback(thread, tostring(err)), self.contexts[thread])
+		self:_error(a, debug.traceback(thread, tostring(a)), self.contexts[thread])
 	end
 	return ok
 end
