@@ -422,6 +422,40 @@ return function(t)
 		track:Stop(0)
 	end)
 
+	t.test("stress/anim: duplicate part names lose animation on the earlier joint (BUG, board finding 23)", function()
+		local ctx = makeCtx()
+		local rig = Instance.new("Model", ctx)
+		local root = newPart(ctx, rig, "Root")
+		local function makeLimb(name)
+			local limb = newPart(ctx, rig, name, Vector3.new(0, 3, 0))
+			local m = Instance.new("Motor6D", ctx)
+			m.Part0, m.Part1, m.Parent = root, limb, rig
+			return m, limb
+		end
+		local m1 = makeLimb("Arm")
+		local m2 = makeLimb("Arm")
+		local controller = Instance.new("AnimationController", ctx)
+		controller.Parent = rig
+		local function clip(endY)
+			local seq = Instance.new("KeyframeSequence", ctx)
+			seq.Priority, seq.Loop = Enum.AnimationPriority.Movement, true
+			for _, t in { 0, 1 } do
+				local f = Instance.new("Keyframe", ctx)
+				f.Time, f.Parent = t, seq
+				local p = Instance.new("Pose", ctx)
+				p.Name, p.CFrame, p.Parent = "Arm", CFrame.new(0, t * endY, 0), f
+			end
+			return seq
+		end
+		local t1 = controller:LoadAnimation(clip(2))
+		local t2 = controller:LoadAnimation(clip(4))
+		t1:Play(0)
+		t2:Play(0)
+		Instance.stepAnimations(ctx, 0.5)
+		t.eq(m1.Transform.Position.Y, 0, "BUG: first same-named joint is never driven (board finding 23)")
+		t.ok(m2.Transform.Position.Y > 0, "last same-named joint is driven with the blended pose")
+	end)
+
 	-----------------------------------------------------------------------
 	-- Snapshot NaN crash (BUG, board finding 13) and packed/JSON parity
 	-----------------------------------------------------------------------
