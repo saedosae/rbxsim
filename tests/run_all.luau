@@ -46,6 +46,12 @@ local SPECS = {
 			return require("./mesh_import.spec")
 		end,
 	},
+	{
+		name = "stress_audit",
+		load = function()
+			return require("./stress_audit.spec")
+		end,
+	},
 }
 
 ---------------------------------------------------------------------------
