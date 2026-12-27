@@ -1635,6 +1635,94 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.eq(h:GetState(),states.Dead)
 	end)
 
+	t.test("EncodingService encodes and decodes Base64 buffers and rejects invalid input", function()
+		local sim, clean = bootEmpty({players=1})
+		for _, vm in {sim.server, sim:getClient(1)} do
+			local service = vm.game:GetService("EncodingService")
+			for _, pair in {{"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+				{"foobar", "Zm9vYmFy"}, {"\0\255\128", "AP+A"}, {"\251\255\255", "+///"}} do
+				local raw, encoded = buffer.fromstring(pair[1]), buffer.fromstring(pair[2])
+				local result = service:Base64Encode(raw)
+				t.eq(typeof(result), "buffer")
+				t.eq(buffer.tostring(result), pair[2])
+				local decoded = service:Base64Decode(encoded)
+				t.eq(typeof(decoded), "buffer")
+				t.eq(buffer.tostring(decoded), pair[1])
+			end
+			local bytes = buffer.create(256)
+			for i = 0, 255 do buffer.writeu8(bytes, i, i) end
+			t.eq(buffer.tostring(service:Base64Decode(service:Base64Encode(bytes))), buffer.tostring(bytes))
+			for _, input in {"Zg=", "=m9v", "Zg==Zm9v", "Zm v", "====", "Zh==", "Zm9="} do
+				t.throws(function() service:Base64Decode(buffer.fromstring(input)) end, "Invalid Base64 data")
+			end
+			t.eq(pcall(service.Base64Decode, service, "Zg=="), false)
+			t.eq(pcall(service.Base64Encode, service, "f"), false)
+		end
+		t.eq(sim:getSimGaps(), {})
+		sim:assertNoErrors()
+		clean()
+	end)
+
+	t.test("UserInputService.JumpRequest fires on unconsumed jump inputs with a character", function()
+		local sim, clean = bootEmpty({players=1})
+		local client = sim:getClient(1)
+		local count, serverCount, argc = 0, 0, nil
+		client.services.UserInputService.JumpRequest:Connect(function(...)
+			count += 1
+			argc = select("#", ...)
+		end)
+		sim.server.services.UserInputService.JumpRequest:Connect(function() serverCount += 1 end)
+		client:pressKey("F")
+		client:pressKey("Space")
+		client:connectGamepad(1)
+		client:pressGamepad("ButtonA")
+		t.eq({count, serverCount, argc}, {2, 0, 0})
+		client:setInputMode("touch")
+		local button = client.playerGui.TouchGui.TouchControlFrame.JumpButton
+		local record = client.layout:getRecord(button,client.playerGui,client.viewport,client.guiInset)
+		local center = client.layout:drawnCenter(record)
+		t.eq(client:tapScreen(center.X, center.Y), button)
+		t.eq(count, 3)
+		client:setInputMode("desktop")
+		local actions = client.services.ContextActionService
+		actions:BindAction("ConsumeJump", function() return Enum.ContextActionResult.Sink end, false, Enum.KeyCode.Space)
+		client:pressKey("Space")
+		actions:UnbindAction("ConsumeJump")
+		local box = Instance.new("TextBox", client.ctx)
+		box:CaptureFocus()
+		client:pressKey("Space")
+		box:ReleaseFocus()
+		client.player.Character = nil
+		client:pressKey("Space")
+		t.eq(count, 3)
+		t.eq(sim:getSimGaps(), {})
+		sim:assertNoErrors()
+		clean()
+	end)
+
+	t.test("Players:GetHumanoidDescriptionFromUserIdAsync returns a detached description", function()
+		local sim, clean = bootEmpty({players=1})
+		local ctx = sim.server.ctx
+		local players = sim.server.services.Players
+		local player = players:GetPlayers()[1]
+		local description = Instance.new("HumanoidDescription", ctx)
+		description.Shirt = 123
+		player.Character = players:CreateHumanoidModelFromDescriptionAsync(description, Enum.HumanoidRigType.R15)
+		description.Shirt = 456
+		local result = players:GetHumanoidDescriptionFromUserIdAsync(player.UserId)
+		t.eq(result.ClassName, "HumanoidDescription")
+		t.eq(result.Parent, nil)
+		t.eq(result.Shirt, 123)
+		result.Shirt = 789
+		t.eq(players:GetHumanoidDescriptionFromUserIdAsync(player.UserId).Shirt, 123)
+		local offline = players:GetHumanoidDescriptionFromUserIdAsync(123456)
+		t.eq(offline.ClassName, "HumanoidDescription")
+		t.eq(offline.Parent, nil)
+		t.eq(sim:getSimGaps(), {})
+		sim:assertNoErrors()
+		clean()
+	end)
+
 	t.test("Procedural: kinematic AnimationConstraint solves, rebinds, reports dynamics once and disables on death", function()
 		local ctx,ws,physics = makeEnv()
 		local model = Instance.new("Model",ctx)
@@ -1661,19 +1749,32 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		y.Parent = c
 		physics:step(ws,1/60)
 		t.vec(c.Position,-1,3,0)
+		x.CFrame = CFrame.new(0,4,0)*CFrame.Angles(0,0,-math.pi/2)
+		y.CFrame = CFrame.new(0,-2,0)*CFrame.Angles(0,math.pi/2,0)
+		physics:step(ws,1/60)
+		local expected = a.CFrame*x.CFrame*j.Transform*y.CFrame:Inverse()
+		t.vec(c.Position,0,6,0)
+		t.near(c.CFrame.RightVector:Dot(expected.RightVector),1,1e-5)
 		t.eq(names(a:GetConnectedParts()),{"C"})
 		local report = SceneAudits.auditAnimation(model,nil,{samples={{[j]=CFrame.identity},{[j]=j.Transform}}})
 		t.eq(report.jointsTracked,1)
 		t.eq(kindSet(report).joint_snap,1)
 		j.IsKinematic = false
+		t.eq(ctx.simGaps["AnimationConstraint:IsKinematic"].count,1)
+		c.Anchored = true
+		j.Transform = CFrame.new(20,0,0)
 		physics:step(ws,1/60)
+		t.vec(c.Position,0,6,0)
 		t.eq(a:GetJoints(),{})
 		j.Enabled = false
 		physics:step(ws,1/60)
 		t.eq(ctx.simGaps["AnimationConstraint:IsKinematic"].count,1)
 		j.IsKinematic,j.Enabled = true,true
+		local enabled = {}
+		j:GetPropertyChangedSignal("Enabled"):Connect(function() table.insert(enabled,j.Enabled) end)
 		h.Health = 0
 		t.eq(j.Enabled,false)
+		t.eq(enabled,{false})
 	end)
 
 	t.test("Procedural: R15 anatomy, spawn paths and two-foot terrain audit", function()
@@ -1712,6 +1813,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.near(m.maxFootFloat,.4,1e-4)
 		t.near(m.maxFootSkate,.2,1e-4)
 		t.near(m.maxFootPenetration,.5,1e-4)
+		t.near(m.p95FootPenetration,.5,1e-4)
+		t.near(m.meanSkateSpeed,6,1e-4)
+		t.near(m.p95SkateSpeed,12,1e-4)
+		t.near(m.maxNormalErrorDeg,0,1e-4)
+		t.ok(m.maxIkOverstretch > .125)
+		t.near(m.maxJointTranslation,.6,1e-4)
 		t.near(m.pelvisDropRange,.2,1e-4)
 		t.eq(m.ikReachViolations,1)
 		t.ok(issues.foot_float and issues.foot_skate and issues.foot_penetration and issues.ik_reach and issues.pelvis_drop)
@@ -1732,6 +1839,59 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		other:addPlayer("Third")
 		t.ok(other.server.workspace.Third.LowerTorso)
 		finish()
+	end)
+
+	t.test("Procedural: terrain audit measures contact in the moving ramp frame and skips the fixed foot plane", function()
+		local ctx, ws = makeEnv()
+		local rig = Instance.new("Model", ctx)
+		rig.Parent = ws
+		local ramp = part(ctx, ws, "Ramp", nil, Vector3.new(10,2,10))
+		local torso = part(ctx, rig, "Torso")
+		local foot = part(ctx, rig, "Left Leg")
+		local joint = Instance.new("Motor6D", ctx)
+		joint.Part0, joint.Part1, joint.Parent = torso, foot, torso
+		joint.C0 = CFrame.new(0,-6,0)
+		local frames = 0
+		local live = {step = function()
+			frames += 1
+			ramp.CFrame = CFrame.new(frames,-2-frames,0) * CFrame.Angles(0,frames*.2,0) * CFrame.Angles(0,0,math.rad(20))
+			local sole = ramp.CFrame * Vector3.new(if frames == 3 then .25 else 0,1,0)
+			foot.Position = sole + Vector3.yAxis
+			torso.Position = foot.Position + Vector3.yAxis*6
+		end}
+		local audit = SceneAudits.auditAnimation(rig,live,{frames=3,dt=.25,terrain=true,floorY=0,maxFootSkate=.1})
+		local m = audit.metrics
+		t.eq(kindSet(audit).floor_clip,nil)
+		t.eq(kindSet(audit).foot_skate,1)
+		t.near(m.maxFootSkate,.25,1e-4)
+		t.near(m.p95SkateSpeed,1,1e-4)
+		t.near(m.meanSkateSpeed,.5,1e-4)
+		t.near(m.maxNormalErrorDeg,20,1e-3)
+		t.near(m.p95FootPenetration,0,1e-4)
+		t.eq(kindSet(SceneAudits.auditAnimation(rig,nil,{frames=1,floorY=0})).floor_clip,1)
+	end)
+
+	t.test("Procedural: terrain presets and joint translation distinguish R6 hips from detached limbs", function()
+		local sim, clean = bootEmpty({players=1})
+		local rig = sim.server.workspace.Player1
+		part(sim.server.ctx, sim.server.workspace, "Ground", Vector3.new(0,-.9,0), Vector3.new(50,2,50))
+		local samples = {{["Left Hip"]=CFrame.new(0,-.4,0)}}
+		local combat = sim:auditAnimation(rig,{terrain=true,frames=1,preset="combat"})
+		local locomotion = sim:auditAnimation(rig,{terrain=true,frames=1,preset="locomotion"})
+		t.near(combat.metrics.maxFootPenetration,.1,1e-4)
+		t.eq(kindSet(combat).foot_penetration,nil)
+		t.eq(kindSet(locomotion).foot_penetration,2)
+		local report = sim:auditAnimation(rig,{terrain=true,samples=samples,maxJointTranslation=.2})
+		t.near(report.metrics.maxJointTranslation,.4,1e-4)
+		t.eq(kindSet(report).joint_translation,1)
+		t.eq(kindSet(report).detached_limb,nil)
+		local hip = rig.Torso["Left Hip"]
+		local combined = sim:auditAnimation(rig,{samples={{[hip]={C0=hip.C0+Vector3.xAxis*.15,
+			Transform=CFrame.new(0,.15,0)}}}})
+		t.near(combined.metrics.maxJointTranslation,math.sqrt(.15^2+.15^2),1e-4)
+		local rotation = sim:auditAnimation(rig,{samples={{[hip]=CFrame.Angles(0,0,1)}}})
+		t.near(rotation.metrics.maxJointTranslation,0,1e-4)
+		clean()
 	end)
 
 	t.test("Procedural: client animation updates in the same step across all late callbacks", function()
@@ -1766,6 +1926,9 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			run.Heartbeat:Once(function() x.Position = Vector3.yAxis end)
 			sim:step()
 			t.vec(rig.Head.Position,4,8,0)
+			run.PreSimulation:Once(function() y.CFrame = CFrame.new(0,-1,0) end)
+			sim:step()
+			t.vec(rig.Head.Position,4,9,0)
 			t.near(sim.server.workspace.Player1.Torso.Position.X,0,1e-5)
 			local solves,solve = 0,client.physics._solveJoints
 			client.physics._solveJoints = function(self,index)
@@ -1789,12 +1952,12 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		local count = 0
 		local animation = client.services.RunService.Heartbeat:Connect(function()
 			count += 1
-			motor.C0 = CFrame.new(0,0,.2*count)*CFrame.Angles(math.rad(50*count),0,0)
+			motor.C0 = CFrame.new(0,0,.2*count)*CFrame.Angles(math.rad(90*count),0,0)
 		end)
 		local a = AgentTools.runActions(sim,"auditAnim:game.Workspace.Pilot:3:client:1")
 		t.ok(a.ok,a.error)
 		t.eq(count,3)
-		t.near(a.log[1].result.maxJointStepDeg,50,.01)
+		t.near(a.log[1].result.maxJointStepDeg,90,.01)
 		t.ok(AgentTools.runActions(sim,"auditAnim:Pilot:2",{view="client:1"}).ok)
 		t.ok(AgentTools.runActions(sim,"auditAnim:Pilot:client:1").ok)
 		t.eq(AgentTools.runActions(sim,"auditAnim:Pilot:1").ok,false)
@@ -1825,13 +1988,24 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 			local run = game:GetService("RunService")
 			local h = workspace.Player1.Humanoid
 			run.Heartbeat:Once(function() h:GetBodyPartR15() end)
-			run.RenderStepped:Once(function() h:GetLimb() end)
+			run.PreSimulation:Once(function() h:GetLimb() end)
 			task.delay(.01,function() h:BuildRigFromAttachments() end)
 		]])
 		sim:stepFrames(2,60)
-		t.eq(#sim.errors,3)
-		t.eq(#sim:getSimGaps(),3)
-		for _,entry in sim.errors do t.contains(entry.message,"[rbxsim-gap]") end
+		local errors, gaps = sim:getErrors(), sim:getSimGaps()
+		t.eq(#errors,3)
+		t.eq(#gaps,3)
+		for _,gap in gaps do
+			t.eq(gap.count,1)
+			local matching = 0
+			for _,entry in errors do
+				if entry.message:find(gap.member,1,true) then
+					t.contains(entry.message,"[rbxsim-gap]")
+					matching += 1
+				end
+			end
+			t.eq(matching,1)
+		end
 		clean()
 	end)
 

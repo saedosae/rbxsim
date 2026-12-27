@@ -752,6 +752,12 @@ end
 
 Instance.recordGap = recordGap
 
+function Instance.recordDynamicAnimationConstraint(inst)
+	if rawget(inst, "__kinematicGap") then return end
+	rawset(inst, "__kinematicGap", true)
+	recordGap(inst, "IsKinematic", "Property")
+end
+
 local direct = {}
 local derived = {ContentText=true, WorldPivot=true, Mass=true, CenterOfMass=true, AssemblyMass=true, AssemblyRootPart=true,
 	AssemblyCenterOfMass=true, WorldCFrame=true, WorldPosition=true}
@@ -1057,6 +1063,9 @@ function Instance:__newindex(key, value)
 			error(string.format('%s is not a valid member of %s "%s"', tostring(key), self.__className, self:GetFullName()), 2)
 		end
 	end
+	if key == "IsKinematic" and value == false and self.__className == "AnimationConstraint" then
+		Instance.recordDynamicAnimationConstraint(self)
+	end
 	Methods._rawSet(self,key,value)
 end
 
@@ -1230,6 +1239,11 @@ function Methods:Move(dir, relative)
 	self.__walk = nil
 	fire(self.__signals, "Running", dir.Magnitude * self.WalkSpeed)
 end
+function Methods:GetAppliedDescription()
+	local description = self:FindFirstChildOfClass("HumanoidDescription")
+	return (description and description:Clone()) or Instance.new("HumanoidDescription", self.__ctx)
+end
+
 function Methods:GetState() return self.__state or E.HumanoidStateType.Running end
 function Methods:GetStateEnabled(state)
 	local disabled = rawget(self, "__disabledStates")
@@ -1315,7 +1329,7 @@ end
 
 -- Flatten a KeyframeSequence into sorted keyframes, markers and per-part pose curves.
 local function compile(sequence)
-	local frames, curves, markers = {}, {}, {}
+	local frames, curves = {}, {}
 	for _, kf in sequence.__children do
 		if kf:IsA("Keyframe") then table.insert(frames, kf) end
 	end
@@ -1323,7 +1337,8 @@ local function compile(sequence)
 	local out = {}
 	for _, kf in frames do
 		local time = kf.__props.Time or 0
-		table.insert(out, {time=time, name=kf.__props.Name})
+		local markers = {}
+		table.insert(out, {time=time, name=kf.__props.Name, markers=markers})
 		for _, node in collect(kf, {}) do
 			if node:IsA("Pose") then
 				local props = node.__props
@@ -1335,12 +1350,12 @@ local function compile(sequence)
 				table.insert(curve, {time=time, cframe=props.CFrame or CF.identity, weight=props.Weight or 1,
 					style=props.EasingStyle, direction=props.EasingDirection})
 			elseif node:IsA("KeyframeMarker") then
-				table.insert(markers, {time=time, name=node.__props.Name, value=node.__props.Value})
+				table.insert(markers, {name=node.__props.Name, value=node.__props.Value})
 			end
 		end
 	end
 	local length = if #out > 0 then out[#out].time else nil
-	return {keyframes=out, curves=curves, markers=markers, length=length}
+	return {keyframes=out, curves=curves, length=length}
 end
 
 local function sampleCurve(curve, t)
@@ -1398,6 +1413,8 @@ function Track:Play(fadeTime, weight, speed)
 	if not self.IsPlaying then
 		if self.TimePosition >= self.Length then self.TimePosition = 0 end
 		self._fromStart = self.TimePosition == 0
+		self._emittedInitialForwardBoundary = nil
+		self._wrappedBackward = nil
 	end
 	self.IsPlaying = true
 	self.Speed = speed or 1
@@ -1447,14 +1464,16 @@ end
 function Track:_fireBetween(from, to, inclusiveStart)
 	local clip = self._clip
 	if not clip then return end
-	local function crossed(time)
-		return (time > from or (inclusiveStart and time == from)) and time <= to
-	end
-	for _, kf in clip.keyframes do
-		if crossed(kf.time) and kf.name ~= "Keyframe" then self.KeyframeReached:Fire(kf.name) end
-	end
-	for _, marker in clip.markers do
-		if crossed(marker.time) then
+	local direction = if to < from then -1 else 1
+	local frames = clip.keyframes
+	local first, last = 1, #frames
+	if direction < 0 then first, last = last, first end
+	for i = first, last, direction do
+		local kf = frames[i]
+		if (kf.time - to) * direction > 0 then break end
+		if (kf.time - from) * direction < 0 or (kf.time == from and not inclusiveStart) then continue end
+		if kf.name ~= "Keyframe" then self.KeyframeReached:Fire(kf.name) end
+		for _, marker in kf.markers do
 			local sig = self._markers[marker.name]
 			if sig then sig:Fire(marker.value) end
 		end
@@ -1478,44 +1497,57 @@ function Track:_step(dt)
 	end
 	if not self.IsPlaying then return end
 	local length, prev = self.Length, self.TimePosition
-	local now = prev + dt * (self.Speed or 1)
-	local fromStart = self._fromStart
+	local delta = dt * (self.Speed or 1)
+	local reverse = delta < 0
+	local start, finish = 0, length
+	if reverse then start, finish = finish, start end
+	local fromStart = self._fromStart and prev == 0
 	self._fromStart = nil
-	if length > 0 and now >= length then
+	local includesStart = fromStart and not reverse
+	if reverse then
+		self._emittedInitialForwardBoundary = nil
+	elseif includesStart then
+		self._emittedInitialForwardBoundary = true
+	end
+	if reverse and prev == 0 and self.Looped and (self._wrappedBackward or fromStart) then
+		prev = length
+		includesStart = fromStart
+	end
+	if delta ~= 0 or prev ~= 0 then self._wrappedBackward = nil end
+	local now = prev + delta
+	if length > 0 and ((not reverse and now >= length) or (reverse and now <= 0)) then
 		if self.Looped then
-			-- Bound callback work for extreme speeds, but retain the exact remainder.
-			local cycles = math.min(100, math.floor(now / length))
-			now %= length
+			local beyond = math.abs(now - finish)
+			local cycles = math.min(100, 1 + math.floor(beyond / length))
+			local remainder = beyond % length
 			for _ = 1, cycles do
-				self:_fireBetween(prev, length, fromStart)
-				self.TimePosition = 0
+				self:_fireBetween(prev, finish, includesStart and not reverse)
+				self.TimePosition = start
 				self.DidLoop:Fire()
 				if not self.IsPlaying then return end
-				prev, fromStart = 0, true
+				if self._emittedInitialForwardBoundary then
+					self._emittedInitialForwardBoundary = nil
+				else
+					self:_fireBetween(start, start, true)
+					if not self.IsPlaying then return end
+				end
+				prev = start
+				includesStart = false
 			end
-			self.TimePosition = now
-			self:_fireBetween(0, now, true)
+			now = if reverse then start - remainder else remainder
+			self:_fireBetween(start, now, false)
+			self._wrappedBackward = reverse and remainder == 0
 		else
-			self:_fireBetween(prev, length, fromStart)
-			self.TimePosition = length
-			self:_samplePoses()
-			self:Stop(self._fadeTime)
-			return
-		end
-	elseif now < 0 then
-		if self.Looped and length > 0 then
-			now = now % length
-			self.DidLoop:Fire()
-		else
-			self.TimePosition = 0
+			self:_fireBetween(prev, finish, includesStart)
+			self.TimePosition = finish
 			self:_samplePoses()
 			self:Stop(self._fadeTime)
 			return
 		end
 	else
-		self:_fireBetween(prev, now, fromStart)
+		self:_fireBetween(prev, now, includesStart)
 	end
-	self.TimePosition = now
+	self.TimePosition = if self._wrappedBackward then 0 else now
 	self:_samplePoses()
 end
 

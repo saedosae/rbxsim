@@ -95,15 +95,20 @@ function SceneAudits.resolveRig(sim, path, view)
 end
 
 local presets = {
-	combat = {maxJointStepDeg=85, maxDetachStuds=.35, floorTolerance=.4},
-	locomotion = {maxJointStepDeg=30, maxDetachStuds=.15, floorTolerance=.15},
+	combat = {maxJointStepDeg=120, maxDetachStuds=.35, floorTolerance=.12},
+	locomotion = {maxJointStepDeg=60, maxDetachStuds=.15, floorTolerance=.08},
 }
+
+local function p95(samples)
+	table.sort(samples)
+	return samples[math.ceil(#samples * .95)] or 0
+end
 
 local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 	local params = {FilterDescendantsInstances={rig}, RespectCanCollide=true}
 	local penetrationLimit = opts.maxFootPenetration or opts.floorTolerance or preset.floorTolerance
 	local pelvis = rig:FindFirstChild("LowerTorso") or rig:FindFirstChild("Torso") or root
-	local feet, incoming = {}, {}
+	local feet, terrainParts, incoming = {}, {}, {}
 	for _, j in joints do
 		local _, child = Physics.jointEndpoints(j)
 		if child then incoming[child] = j end
@@ -111,6 +116,7 @@ local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 	for _, side in {"Left","Right"} do
 		local foot = rig:FindFirstChild(side.."Foot",true) or rig:FindFirstChild(side.." Leg",true)
 		if not foot or not foot:IsA("BasePart") then continue end
+		terrainParts[foot] = true
 		local child, reach, offset = foot, 0, V.new(0,-foot.Size.Y/2,0)
 		local leg = {part=foot,sole=offset}
 		for _ = 1,3 do
@@ -129,17 +135,19 @@ local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 		table.insert(feet,leg)
 	end
 	m.maxFootPenetration,m.maxFootFloat,m.maxFootSkate,m.pelvisDropRange,m.ikReachViolations = 0,0,0,0,0
+	m.maxNormalErrorDeg,m.maxIkOverstretch = 0,0
+	local penetrations, skateSpeeds = {}, {}
+	local totalSkateSpeed, dt = 0, opts.dt or 1/60
 	local low, high = math.huge,-math.huge
 	local function ground(pos, lift)
-		local hit = ws:Raycast(pos + V.yAxis*lift,V.new(0,-10000,0),params)
-		return hit and hit.Position.Y
+		return ws:Raycast(pos + V.yAxis*lift,V.new(0,-10000,0),params)
 	end
-	return function(valid, flag)
+	local function sample(valid, flag)
 		local hip = valid[pelvis]
 		if hip then
 			local floor = ground(hip.Position,0)
 			if floor then
-				local height = hip.Position.Y-floor
+				local height = hip.Position.Y-floor.Position.Y
 				low,high = math.min(low,height),math.max(high,height)
 				m.pelvisDropRange = high-low
 				if opts.maxPelvisDropRange and m.pelvisDropRange > opts.maxPelvisDropRange then
@@ -153,15 +161,20 @@ local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 			leg.planted = nil
 			if not cf then continue end
 			local sole = cf * leg.sole
-			if hip and leg.hip and (hip * leg.hip - sole).Magnitude > leg.reach + (opts.ikReachTolerance or .125) then
-				m.ikReachViolations += 1
-				if opts.maxIkReachViolations and m.ikReachViolations > opts.maxIkReachViolations then
-					flag("ik_reach",foot,"Foot exceeds the rest length of the leg")
+			if hip and leg.hip then
+				local overstretch = (hip * leg.hip - sole).Magnitude - leg.reach
+				m.maxIkOverstretch = math.max(m.maxIkOverstretch,overstretch)
+				if overstretch > (opts.ikReachTolerance or .125) then
+					m.ikReachViolations += 1
+					if opts.maxIkReachViolations and m.ikReachViolations > opts.maxIkReachViolations then
+						flag("ik_reach",foot,"Foot exceeds the rest length of the leg")
+					end
 				end
 			end
 			local floor = ground(sole, math.max(1,foot.Size.Y))
 			if not floor then continue end
-			local gap = sole.Y-floor
+			local gap = sole.Y-floor.Position.Y
+			table.insert(penetrations,math.max(0,-gap))
 			m.maxFootPenetration = math.max(m.maxFootPenetration,-gap)
 			m.maxFootFloat = math.max(m.maxFootFloat,gap)
 			if penetrationLimit and -gap > penetrationLimit then
@@ -170,10 +183,22 @@ local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 				flag("foot_float",foot,string.format("Foot floated %.3f studs",gap))
 			end
 			if math.abs(gap) <= (opts.contactTolerance or .1) then
-				leg.planted = sole
-				if last then
-					local slide = V.new(sole.X-last.X,0,sole.Z-last.Z).Magnitude
+				local support = floor.Instance
+				local space = if support:IsA("BasePart") then support.CFrame else CF.identity
+				local point = space:PointToObjectSpace(sole)
+				local normal = space:VectorToObjectSpace(floor.Normal)
+				leg.planted = {support=support, point=point}
+				local normalError = math.deg(math.acos(math.clamp(cf.UpVector:Dot(floor.Normal),-1,1)))
+				m.maxNormalErrorDeg = math.max(m.maxNormalErrorDeg,normalError)
+				if last and last.support == support then
+					local shift = point-last.point
+					local slide = (shift-normal*shift:Dot(normal)).Magnitude
 					m.maxFootSkate = math.max(m.maxFootSkate,slide)
+					if dt > 0 then
+						local speed = slide/dt
+						totalSkateSpeed += speed
+						table.insert(skateSpeeds,speed)
+					end
 					if opts.maxFootSkate and slide > opts.maxFootSkate then
 						flag("foot_skate",foot,string.format("Planted foot slid %.3f studs",slide))
 					end
@@ -181,6 +206,12 @@ local function terrainSampler(rig, ws, root, joints, opts, m, preset)
 			end
 		end
 	end
+	local function finishSamples()
+		m.p95FootPenetration = p95(penetrations)
+		m.p95SkateSpeed = p95(skateSpeeds)
+		m.meanSkateSpeed = if #skateSpeeds > 0 then totalSkateSpeed/#skateSpeeds else 0
+	end
+	return sample, terrainParts, finishSamples
 end
 
 local function jointPose(j, transforms)
@@ -200,7 +231,8 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 	local ws = rig:FindFirstAncestorOfClass("Workspace") or (rig.__ctx and rig.__ctx.workspace) or (sim and sim.server.workspace)
 	local preset = if opts.preset then assert(presets[opts.preset],"Unknown animation preset") else {}
 	local joints, parts, tracked = {}, {}, {}
-	local m = {framesSampled=0, jointsTracked=0, maxJointStepDeg=0, maxJointStepStuds=0, maxDetachStuds=0, maxFloorClip=0}
+	local m = {framesSampled=0, jointsTracked=0, maxJointStepDeg=0, maxJointStepStuds=0, maxJointTranslation=0,
+		maxDetachStuds=0, maxFloorClip=0}
 	local result = report(m)
 	local function track(part)
 		if part and not tracked[part] then tracked[part] = true table.insert(parts,part) end
@@ -217,11 +249,15 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 	m.jointsTracked = #joints
 	if #joints == 0 then issue(result,"missing_joints","error",rig,"Rig has no Motor6D or AnimationConstraint joints") end
 	local root = rig:FindFirstChild("HumanoidRootPart",true) or rig.PrimaryPart or parts[1]
-	local terrain = opts.terrain and terrainSampler(rig,assert(ws,"Terrain audit requires Workspace"),root,joints,opts,m,preset)
+	local terrain, terrainParts, finishTerrain
+	if opts.terrain then
+		terrain, terrainParts, finishTerrain = terrainSampler(rig,assert(ws,"Terrain audit requires Workspace"),root,joints,opts,m,preset)
+	end
 	m.floorY = opts.floorY or (if terrain then nil else floorUnder(rig,ws,root))
 	local history = opts.samples
 	local count = if history then #history else opts.frames or 30
-	local previous, reported = {}, {}
+	local previous, reported, restFrames = {}, {}, {}
+	for _, j in joints do restFrames[j] = {Physics.jointFrames(j)} end
 	if count < 1 then issue(result,"missing_frames","error",rig,"No animation frames to inspect") end
 	for frame = 1, count do
 		if not history and sim and sim.step then sim:step(opts.dt or 1/60) end
@@ -272,7 +308,7 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 				continue
 			end
 			valid[p] = cf
-			if m.floorY then
+			if m.floorY and not (terrainParts and terrainParts[p]) then
 				local lo = bounds(cf,p.Size)
 				local depth = m.floorY - lo.Y
 				m.maxFloorClip = math.max(m.maxFloorClip, depth)
@@ -295,6 +331,16 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 				continue
 			end
 			if not a or not b then continue end
+			local rest = restFrames[j]
+			local translation = tr.Position.Magnitude
+			if rest[1] and rest[2] then
+				local restPivotInChild = c1:PointToObjectSpace(rest[2].Position)
+				translation = ((c0*tr)*restPivotInChild-rest[1].Position).Magnitude
+			end
+			m.maxJointTranslation = math.max(m.maxJointTranslation,translation)
+			if opts.maxJointTranslation and translation > opts.maxJointTranslation then
+				flag("joint_translation",j,string.format("Joint translated %.3f studs from rest",translation))
+			end
 			local base, endpoint = a*c0, b*c1
 			local hasWorldPose = not history or recorded[p1] ~= nil
 			if hasWorldPose then
@@ -325,6 +371,7 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			previous[j] = {transform=tr,c0=c0,c1=c1,world=hasWorldPose and relative}
 		end
 	end
+	if finishTerrain then finishTerrain() end
 	for _, key in {"framesSampled","jointsTracked","maxJointStepDeg","worstJoint"} do result[key] = m[key] end
 	return finish(result,string.format("%d frames, %d joints, %.2f deg peak step",m.framesSampled,#joints,m.maxJointStepDeg))
 end

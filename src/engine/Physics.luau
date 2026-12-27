@@ -1417,10 +1417,7 @@ function Physics:_rejoin(index)
 			if inst.Attachment0 then linked[inst.Attachment0] = true end
 			if inst.Attachment1 then linked[inst.Attachment1] = true end
 			if not inst.IsKinematic then
-				if not rawget(inst,"__kinematicGap") then
-					Instance.recordGap(inst, "IsKinematic", "Property")
-					rawset(inst,"__kinematicGap",true)
-				end
+				Instance.recordDynamicAnimationConstraint(inst)
 				continue
 			end
 		end

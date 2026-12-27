@@ -8,7 +8,50 @@ local Types=require("../core/Types")
 local TextMetrics=require("./TextMetrics")
 local V,V2,CF,E=D.Vector3,D.Vector2,D.CFrame,D.Enum
 local Services={}
-local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
+local serviceNames="Workspace ReplicatedFirst ReplicatedStorage ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer Lighting SoundService RunService Players CollectionService TweenService UserInputService ContextActionService GuiService Debris PhysicsService HttpService EncodingService TextService DataStoreService MemoryStoreService MarketplaceService TeleportService AssetService InsertService ContentProvider GroupService PolicyService BadgeService AnalyticsService UserService Stats ScriptContext AvatarEditorService MessagingService PathfindingService HapticService GamepadService"
+local base64Alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local base64Values={}
+for i=1,#base64Alphabet do base64Values[string.byte(base64Alphabet,i)]=i-1 end
+
+local function base64Encode(_,input)
+	local len=buffer.len(input)
+	local out=buffer.create(math.ceil(len/3)*4)
+	local offset=0
+	for i=0,len-1,3 do
+		local a=buffer.readu8(input,i)
+		local b=if i+1<len then buffer.readu8(input,i+1) else 0
+		local c=if i+2<len then buffer.readu8(input,i+2) else 0
+		buffer.writeu8(out,offset,string.byte(base64Alphabet,math.floor(a/4)+1))
+		buffer.writeu8(out,offset+1,string.byte(base64Alphabet,(a%4)*16+math.floor(b/16)+1))
+		buffer.writeu8(out,offset+2,if i+1<len then string.byte(base64Alphabet,(b%16)*4+math.floor(c/64)+1) else 61)
+		buffer.writeu8(out,offset+3,if i+2<len then string.byte(base64Alphabet,c%64+1) else 61)
+		offset+=4
+	end
+	return out
+end
+
+local function base64Decode(_,input)
+	local len=buffer.len(input)
+	assert(len%4==0,"Invalid Base64 data")
+	local padding=0
+	if len>0 and buffer.readu8(input,len-1)==61 then
+		padding=if buffer.readu8(input,len-2)==61 then 2 else 1
+	end
+	local size=len/4*3-padding
+	local out=buffer.create(size)
+	local offset=0
+	for i=0,len-1,4 do
+		local a,b=base64Values[buffer.readu8(input,i)],base64Values[buffer.readu8(input,i+1)]
+		local c,d=base64Values[buffer.readu8(input,i+2)],base64Values[buffer.readu8(input,i+3)]
+		local bytes=math.min(3,size-offset)
+		assert(a and b and (if bytes==1 then b%16==0 else c and (if bytes==2 then c%4==0 else d)),"Invalid Base64 data")
+		buffer.writeu8(out,offset,a*4+math.floor(b/16))
+		if bytes>=2 then buffer.writeu8(out,offset+1,(b%16)*16+math.floor(c/4)) end
+		if bytes==3 then buffer.writeu8(out,offset+2,(c%4)*64+d) end
+		offset+=3
+	end
+	return out
+end
 local keyStrings={Space=" ",Zero="0",One="1",Two="2",Three="3",Four="4",Five="5",Six="6",Seven="7",Eight="8",Nine="9",
 	Return="\n",Tab="\t",Unknown=""}
 -- Gamepad KeyCodes and the platform strings Roblox reports for PlayStation pads.
@@ -682,6 +725,7 @@ function Services.build(ctx)
 	function game:IsLoaded() return true end
 	events(game,"Loaded")
 	for name in serviceNames:gmatch("%S+") do s[name]=create(ctx,name,game) end
+	s.EncodingService.Base64Decode,s.EncodingService.Base64Encode=base64Decode,base64Encode
 	game.Name="game"
 	game.PlaceId,game.GameId,game.JobId=w.opts.placeId or 0,w.opts.gameId or 0,"rbxsim-"..(w.opts.seed or 1)
 	local ws=s.Workspace
@@ -780,7 +824,17 @@ function Services.build(ctx)
 	function players:GetPlayerByUserId(uid) for _,p in self:GetPlayers() do if p.UserId==uid then return p end end end
 	function players:GetPlayerFromCharacter(model) for _,p in self:GetPlayers() do if p.Character==model then return p end end end
 	function players:GetUserThumbnailAsync(_uid,_thumbType,_thumbSize) return "",true end
-	function players:CreateHumanoidModelFromDescription(_,rigType) return Services.character(ctx,nil,{rigType=rigType}) end
+	function players:GetHumanoidDescriptionFromUserIdAsync(userId)
+		local player=self:GetPlayerByUserId(userId)
+		local humanoid=player and player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+		return if humanoid then humanoid:GetAppliedDescription() else Instance.new("HumanoidDescription",ctx)
+	end
+	function players:CreateHumanoidModelFromDescription(description,rigType)
+		local model=Services.character(ctx,nil,{rigType=rigType})
+		local copy=description and description:Clone()
+		if copy then copy.Parent=model:FindFirstChildOfClass("Humanoid") end
+		return model
+	end
 	players.CreateHumanoidModelFromDescriptionAsync=players.CreateHumanoidModelFromDescription
 	local cs=s.CollectionService
 	local tagEvents={Added={},Removed={}}
@@ -813,7 +867,7 @@ function Services.build(ctx)
 	function s.TweenService:Create(...) return ctx.tweenProvider:create(...) end
 	function s.TweenService:GetValue(alpha,style,dir) return ctx.tweenProvider.ease(style.Name,dir.Name,alpha) end
 	local input=s.UserInputService
-	events(input,"InputBegan InputChanged InputEnded WindowFocused WindowFocusReleased TouchTapInWorld TouchTap TouchStarted TouchMoved TouchEnded TouchLongPress TouchPan TouchPinch TouchSwipe TouchRotate GamepadConnected GamepadDisconnected LastInputTypeChanged TextBoxFocused TextBoxFocusReleased PointerAction")
+	events(input,"InputBegan InputChanged InputEnded JumpRequest WindowFocused WindowFocusReleased TouchTapInWorld TouchTap TouchStarted TouchMoved TouchEnded TouchLongPress TouchPan TouchPinch TouchSwipe TouchRotate GamepadConnected GamepadDisconnected LastInputTypeChanged TextBoxFocused TextBoxFocusReleased PointerAction")
 	input.TouchEnabled,input.KeyboardEnabled,input.MouseEnabled,input.GamepadEnabled=false,true,true,false
 	input.PreferredInput=E.PreferredInput.KeyboardAndMouse
 	input.MouseBehavior=E.MouseBehavior.Default
