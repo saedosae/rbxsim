@@ -1,8 +1,9 @@
 import functools
+import itertools
 import math
 
 import numpy as np
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageFilter
 
 EARTH_TILT = 23.5
 SHADOW_MAP_SIZE = 384
@@ -13,6 +14,8 @@ STAGGER = np.array([0, 2, 1, 3])
 TEXEL_BATCH = 2_000_000
 PARALLELOGRAM, TRIANGLE, BALL = 0, 1, 2
 FIELD_SCALE = 4
+STRIP = 16
+PIXEL_BATCH = 8192
 LUMA = (0.2126, 0.7152, 0.0722)
 
 
@@ -34,9 +37,39 @@ def sun_direction(clock_time, latitude):
     return math.sin(hour) * math.cos(tilt), -math.cos(hour) * math.cos(tilt), math.sin(tilt)
 
 
-def upscale(values, size):
-    pixels = np.clip(values * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    return Image.fromarray(pixels).resize(size, Image.Resampling.BILINEAR)
+def _strips(height):
+    return ((y, min(y + STRIP, height)) for y in range(0, height, STRIP))
+
+
+class Stretched:
+    def __init__(self, small, width, height):
+        count = small.height
+        self.wide = np.asarray(small.resize((width, count), Image.Resampling.BILINEAR)).reshape(count, width, -1)
+        at = np.clip((np.arange(height) + 0.5) * count / height - 0.5, 0, count - 1)
+        self.low = np.minimum(at.astype(np.intp), max(0, count - 2))
+        self.high = np.minimum(self.low + 1, count - 1)
+        self.weight = (at - self.low).astype(np.float32)[:, None]
+        filled = self.wide.any(axis=(1, 2))
+        self.filled = filled[self.low] | filled[self.high]
+        self.source = np.empty((2, STRIP + 2, width), dtype=np.float32)
+
+    def rows(self, y0, y1, channel, out, spare):
+        first, last = self.low[y0], self.high[y1 - 1] + 1
+        low = self.low[y0:y1] - first
+        source, step = self.source[:, :last - first]
+        np.copyto(source, self.wide[first:last, :, channel])
+        np.subtract(source[1:], source[:-1], out=step[:-1])
+        step[-1] = 0
+        source.take(low, axis=0, out=out, mode="clip")
+        step.take(low, axis=0, out=spare, mode="clip")
+        spare *= self.weight[y0:y1]
+        out += spare
+        out += 0.5
+        return np.floor(out, out=out)
+
+
+def _bytes_image(values):
+    return Image.fromarray(np.clip(values * 255.0 + 0.5, 0, 255).astype(np.uint8))
 
 
 class Lighting:
@@ -151,7 +184,10 @@ def _haze_fields(r):
     near = (0.5 + 0.5 * facing)[:, :, None]
     tint = (np.asarray(fx.haze_decay, np.float32) * (1 - near)
             + np.asarray(fx.haze_color, np.float32) * near) * fx.daylight
-    glare = fx.glare / 10 * min(1.0, fx.haze) * np.clip(facing, 0, 1) ** 8 * fx.sun_strength
+    glare = np.maximum(facing, 0)
+    for _ in range(3):
+        glare *= glare
+    glare *= fx.glare / 10 * min(1.0, fx.haze) * fx.sun_strength
     tint = tint + glare[:, :, None] * np.asarray(r.sun_color, np.float32)
     horizon = max(1.0, r.horizon_row() / FIELD_SCALE)
     height = np.clip((np.arange(h, dtype=np.float32) + 0.5) / horizon, 0, 1)[:, None]
@@ -164,12 +200,32 @@ def paint_sky(r, sky):
     if fx.celestial:
         _draw_disc(r, sky, fx.sun, fx.sun_size, mix(r.sun_color, (1, 1, 1), 0.5), clamp(fx.sun[1] / 0.05 + 1))
         _draw_disc(r, sky, tuple(-c for c in fx.sun), fx.moon_size, (0.82, 0.86, 0.95), 0.85 * fx.night)
-    image = Image.fromarray((np.clip(sky, 0, 1) * 255.0).astype(np.uint8), "RGB")
+    haze = weight = None
     if fx.atmosphere:
-        tint, weight = _haze_fields(r)
-        fx.haze_image = upscale(tint, (r.width, r.height))
-        image = Image.composite(fx.haze_image, image, upscale(weight, (r.width, r.height)))
-    return image
+        haze, weight = _haze_fields(r)
+        fx.haze_image = _bytes_image(haze)
+        haze, weight = Stretched(fx.haze_image, r.width, r.height), Stretched(_bytes_image(weight), r.width, r.height)
+    pixels = np.full((r.height, r.width, 4), 255, dtype=np.uint8)
+    plane, tint, mask, spare = np.empty((4, STRIP, r.width), dtype=np.float32)
+    for y0, y1 in _strips(r.height):
+        color_rows, tint_rows, mask_rows, spare_rows = (b[:y1 - y0] for b in (plane, tint, mask, spare))
+        hazy = haze is not None and weight.filled[y0:y1].any()
+        if hazy:
+            weight.rows(y0, y1, 0, mask_rows, spare_rows)
+            mask_rows *= 1 / 255
+        for channel in range(3):
+            np.multiply(sky[y0:y1, :, channel], 255, out=color_rows)
+            np.maximum(color_rows, 0, out=color_rows)
+            np.minimum(color_rows, 255, out=color_rows)
+            if hazy:
+                np.floor(color_rows, out=color_rows)
+                haze.rows(y0, y1, channel, tint_rows, spare_rows)
+                tint_rows -= color_rows
+                tint_rows *= mask_rows
+                color_rows += tint_rows
+                color_rows += 0.5
+            np.copyto(pixels[y0:y1, :, channel], color_rows, casting="unsafe")
+    return Image.fromarray(pixels, "RGBA")
 
 
 def expose_backdrop(r, canvas):
@@ -196,61 +252,129 @@ def _screen_rays(r):
 
 def _aerial_perspective(r):
     fx = r.lighting
-    solid = r.zbuf > 0
-    depth = np.divide(1.0, r.zbuf, out=np.zeros_like(r.zbuf), where=solid)
+    top, ground = r.height, None
     if r.cpos[1] > 0:
         xs, ys = _screen_rays(r)
-        fall = -(r.look[1] + r.right[1] * xs + r.up[1] * ys)
         top = int(clamp(r.horizon_row(), 0, r.height))
-        np.divide(r.cpos[1], np.maximum(fall[top:], 1e-6), out=depth[top:], where=~solid[top:])
-    fog = fx.fog_limit * (1 - np.exp(-fx.extinction * depth))
-    mask = Image.fromarray((fog * 255 + 0.5).astype(np.uint8), "L")
-    r.rgba[:, :, :3] = np.asarray(Image.composite(fx.haze_image, _rgb_image(r), mask))
-    if r.emissive is not None:
-        glow = Image.fromarray(r.emissive, "RGB")
-        r.emissive = np.array(Image.composite(Image.new("RGB", glow.size), glow, mask))
+        ground = (r.look[1] + r.right[1] * xs) / -r.cpos[1], ys * np.float32(r.up[1] / -r.cpos[1])
+    haze = Stretched(fx.haze_image, r.width, r.height)
+    nearness, fog, plane, tint, spare = np.empty((5, STRIP, r.width), dtype=np.float32)
+    for y0, y1 in _strips(r.height):
+        solid = r.zbuf[y0:y1]
+        rows = y1 - y0
+        if y1 <= top and not solid.any():
+            continue
+        inverse, mask, color_rows, tint_rows, spare_rows = (b[:rows] for b in (nearness, fog, plane, tint, spare))
+        np.copyto(inverse, solid)
+        empty = solid == 0
+        if empty.any():
+            inverse[empty] = np.inf
+            first = max(top, y0)
+            if ground and first < y1:
+                floor = np.maximum(ground[0] + ground[1][first:y1], 1e-6 / r.cpos[1])
+                np.copyto(inverse[first - y0:], floor, where=empty[first - y0:])
+        np.divide(-fx.extinction, inverse, out=mask)
+        np.exp(mask, out=mask)
+        np.subtract(1, mask, out=mask)
+        mask *= fx.fog_limit * 255
+        mask += 0.5
+        np.floor(mask, out=mask)
+        mask *= 1 / 255
+        for channel in range(3):
+            target = r.rgba[y0:y1, :, channel]
+            np.copyto(color_rows, target)
+            haze.rows(y0, y1, channel, tint_rows, spare_rows)
+            tint_rows -= color_rows
+            tint_rows *= mask
+            color_rows += tint_rows
+            color_rows += 0.5
+            np.copyto(target, color_rows, casting="unsafe")
+        if r.emissive is not None and r.emissive[y0:y1].any():
+            np.subtract(1, mask, out=mask)
+            for channel in range(3):
+                target = r.emissive[y0:y1, :, channel]
+                np.multiply(target, mask, out=color_rows)
+                color_rows += 0.5
+                np.copyto(target, color_rows, casting="unsafe")
+
+
+def _sunless_colors(r, base, normals, centers, nearby, depth):
+    fx = r.lighting
+    ambient = np.asarray(r.ambient)
+    if fx.sky_ambient is not None:
+        up = 0.5 + 0.5 * normals[:, 1:2]
+        ambient = np.asarray(fx.ground_ambient) * (1 - up) + np.asarray(fx.sky_ambient) * up
+    fill = base + (np.sqrt(np.clip(base, 0, 1)) - base) * r.night if r.night else base
+    light = fill * ambient
+    groups = {}
+    group = np.array([groups.setdefault(id(ids), (len(groups), ids))[0] for ids in nearby])
+    reached = np.zeros((len(groups), len(r.lights)), dtype=bool)
+    for number, ids in groups.values():
+        if ids is not None:
+            reached[number, ids] = True
+    lamps = np.flatnonzero(reached.any(axis=0))
+    if lamps.size:
+        faces = np.flatnonzero(reached.any(axis=1)[group])
+        delta = r.light_pos[lamps] - centers[faces, None, :]
+        distance = np.sqrt(np.einsum("ijk,ijk->ij", delta, delta))
+        delta /= np.maximum(distance, 1e-6)[:, :, None]
+        spread = light_spread(-np.einsum("ijk,jk->ij", delta, r.light_dir[lamps]), r.light_cone[lamps], r.light_surface[lamps])
+        weight = np.maximum(0, 1 - distance / r.light_range[lamps]) ** 2 * r.light_power[lamps] * spread
+        weight *= np.clip(np.einsum("ijk,ik->ij", delta, normals[faces]), 0.12, 1) * reached[group[faces]][:, lamps]
+        if lamps.size > 4:
+            np.put_along_axis(weight, np.argpartition(weight, -4, axis=1)[:, :-4], 0, axis=1)
+        light[faces] += base[faces] * (weight @ r.light_rgb[lamps])
+    shown = 1 - np.exp(-light * fx.exposure)
+    if not fx.aerial:
+        fog = np.array([r.fog_factor(d) for d in depth])[:, None]
+        shown += (np.asarray(r.fog_color) - shown) * fog
+    return np.rint(np.clip(shown, 0, 1) * 255)
+
+
+def _face_entries(r):
+    balls = r.lighting.balls
+    for face in filter(None, r.used_faces):
+        entry = r.faces.get(face)
+        if entry:
+            if entry[2] not in ("Neon", "Glow"):
+                yield face, entry, r.face_colors[face], 0.0
+            continue
+        first = next((face - k for k in range(3) if face - k in balls), None)
+        if first is not None:
+            entry, radius, tone = balls[first]
+            if entry[2] not in ("Neon", "Glow"):
+                yield face, entry, tone, radius
 
 
 def _shadow_tones(r):
-    fx, sun = r.lighting, r.sun
-    used = r.used_faces
-    ids = np.zeros(used[-1] + 1, dtype=np.int32)
-    ratios, normals, ball = [(1.0, 1.0, 1.0)], [(0.0, 0.0, 1.0)], [0.0]
-    basis = _light_basis(sun)
-    tones = {}
-    strength, r.sun_visible = r.sun_visible, 0.0
-    try:
-        for face in used:
-            if not face:
-                continue
-            entry = r.faces.get(face)
-            if entry:
-                n, radius = entry[1], 0.0
-            else:
-                ball_face = next((face - k for k in range(3) if face - k in fx.balls), None)
-                if ball_face is None:
-                    continue
-                shade, radius, lit = fx.balls[ball_face]
-                n = shade[1]
-            facing = sum(a * b for a, b in zip(n, sun))
-            if facing <= 0:
-                continue
-            if radius:
-                if ball_face not in tones:
-                    tones[ball_face] = r._opaque_shade(*shade)
-                dark = tones[ball_face]
-            else:
-                center = r._face_center(entry[3])
-                dark, lit = r._opaque_shade(entry[0], n, entry[2], center, entry[4], entry[5]), r.face_colors[face]
-            if dark == lit:
-                continue
-            ids[face] = len(ratios)
-            ratios.append(tuple(min(1.0, (d + 0.5) / (c + 0.5)) for d, c in zip(dark, lit)))
-            normals.append((0.0, 0.0, 1.0) if radius else tuple(float(v) for v in np.asarray(n) @ basis))
-            ball.append(radius)
-    finally:
-        r.sun_visible = strength
-    return ids, np.array(ratios, np.float32), np.array(normals, np.float32), np.array(ball, np.float32)
+    ids = np.zeros(r.used_faces[-1] + 1, dtype=np.int32)
+    found = list(_face_entries(r))
+    normals = _table([entry[1] for _, entry, _, _ in found])
+    sunny = np.flatnonzero(normals @ np.asarray(r.sun, dtype=np.float64) > 0)
+    if not sunny.size:
+        return ids, np.ones((1, 3), np.float32), None, None
+    faces, entries, lit, radii = zip(*[found[i] for i in sunny.tolist()])
+    base, _, _, worlds, nearby, depth = zip(*entries)
+    normals, faces, lit, radii = normals[sunny], np.array(faces), _table(lit), np.array(radii)
+    centers = np.zeros((len(entries), 3))
+    lamplit = [i for i, lamps in enumerate(nearby) if lamps is not None]
+    if lamplit:
+        worlds = [[worlds[i]] if radii[i] else worlds[i] for i in lamplit]
+        counts = np.array([len(world) for world in worlds])
+        points = _table(itertools.chain.from_iterable(worlds))
+        centers[lamplit] = np.add.reduceat(points, np.cumsum(counts) - counts, axis=0) / counts[:, None]
+    dark = _sunless_colors(r, _table(base), normals, centers, nearby, depth)
+    changed = np.flatnonzero((dark != lit).any(axis=1))
+    ids[faces[changed]] = np.arange(1, len(changed) + 1)
+    turned = np.where(radii[changed, None] > 0, (0.0, 0.0, 1.0), normals[changed] @ _light_basis(r.sun))
+    ratios = np.minimum(1.0, (dark[changed] + 0.5) / (lit[changed] + 0.5))
+    return (ids, np.concatenate([np.ones((1, 3)), ratios]).astype(np.float32),
+            np.concatenate([[(0.0, 0.0, 1.0)], turned]).astype(np.float32),
+            np.concatenate([[0.0], radii[changed]]).astype(np.float32))
+
+
+def _table(rows):
+    return np.fromiter(itertools.chain.from_iterable(rows), dtype=np.float64).reshape(-1, 3)
 
 
 def _light_basis(sun):
@@ -294,14 +418,36 @@ def _part_table(r):
             {i: p for i, p in enumerate(listed) if p.get("mesh") or p.get("castShadow") is False})
 
 
-def _casters(r, basis):
+def _reachable(pos, extent, regions):
+    radius = 0.5 * np.sqrt(np.einsum("ij,ij->i", extent, extent))
+    reachable = np.zeros(len(pos), dtype=bool)
+    for u0, u1, v0, v1, lowest in regions:
+        margin = radius + 0.02 * max(u1 - u0, v1 - v0, 1.0)
+        reachable |= ((pos[:, 0] + margin >= u0) & (pos[:, 0] - margin <= u1) & (pos[:, 1] + margin >= v0)
+                      & (pos[:, 1] - margin <= v1) & (pos[:, 2] + margin >= lowest))
+    return reachable
+
+
+def _casters(r, basis, eye, regions):
     table = _part_table(r)
     if table is None:
         return None
     pos, size, axes, transparency, shapes, details = table
-    boxes, prims = [], []
-    pos, axes = pos @ basis, axes @ basis
-    for i in np.flatnonzero(transparency < 0.5).tolist():
+    boxes, prims, local, owners = [], [], [], []
+    pos, axes = pos @ basis - eye, axes @ basis
+    extents = {}
+    for i, detail in details.items():
+        mesh = detail.get("mesh") or {}
+        if mesh:
+            scale = mesh.get("scale", [1, 1, 1]) if mesh.get("kind") in r.mesh_shapes else [1, 1, 1]
+            extent = detail.get("visualSize") or [v * s for v, s in zip(size[i].tolist(), scale)]
+            extents[i] = tuple(abs(float(v)) for v in extent)
+    reach = np.array(size, dtype=np.float64)
+    round_parts = [i for i, shape in enumerate(shapes) if (shape or "Block").lower() in ("ball", "sphere")]
+    if extents:
+        reach[list(extents)] = list(extents.values())
+    reach[round_parts] = reach[round_parts].max(axis=1, keepdims=True)
+    for i in np.flatnonzero((transparency < 0.5) & _reachable(pos, reach, regions)).tolist():
         detail = details.get(i)
         shape = shapes[i]
         extent = None
@@ -312,13 +458,12 @@ def _casters(r, basis):
             kind = mesh.get("kind")
             if kind in r.mesh_shapes:
                 shape = r.mesh_shapes[kind]
-                extent = detail.get("visualSize") or [v * s for v, s in zip(size[i], mesh.get("scale", [1, 1, 1]))]
-                extent = tuple(abs(float(v)) for v in extent)
+                extent = extents[i]
             elif mesh.get("file") or mesh.get("verts"):
                 resolve = getattr(r, "caster_triangles", None)
-                local = resolve(dict(detail, size=size[i].tolist())) if resolve else None
-                if local is not None:
-                    prims.append(_triangle_prims(local, pos[i], axes[i], cull=False))
+                triangles = resolve(dict(detail, size=size[i].tolist())) if resolve else None
+                if triangles is not None:
+                    prims.append(_triangle_prims(triangles[:3], pos[i], _handed(axes[i])))
                 continue
         name = (shape or "Block").lower()
         if name == "block" and extent is None:
@@ -327,9 +472,16 @@ def _casters(r, basis):
             radius = max(extent or size[i]) / 2
             prims.append(np.array([[*(pos[i] - (radius, radius, 0)), 2 * radius, 0, radius, 0, 2 * radius, 0, BALL]]))
         else:
-            local = _local_triangles(r.shape_mesh, shape, extent or tuple(size[i].tolist()))
-            if local is not None:
-                prims.append(_triangle_prims(local, pos[i], axes[i]))
+            triangles = _local_triangles(r.shape_mesh, shape, extent or tuple(size[i].tolist()))
+            if triangles is not None:
+                local.append(triangles)
+                owners.append(i)
+    if local:
+        turn = np.repeat(_handed(axes[owners]), [len(t[0]) for t in local], axis=0)
+        middle = np.repeat(pos[owners], [len(t[0]) for t in local], axis=0)
+        *corners, normal = (np.concatenate(values) for values in zip(*local))
+        keep = np.einsum("ij,ij->i", normal, turn[:, :, 2]) > 0
+        prims.append(_triangle_prims([c[keep] for c in corners], middle[keep], turn[keep]))
     if boxes:
         boxes = np.array(boxes)
         reach = axes[boxes] * size[boxes][:, :, None]
@@ -341,160 +493,232 @@ def _casters(r, basis):
     return np.concatenate(prims) if prims else None
 
 
-def _triangle_prims(local, pos, axes, cull=True):
-    turn = axes * np.array([[1.0], [1.0], [-1.0]])
-    a, e1, e2, normal = local
-    if cull:
-        keep = normal @ turn[:, 2] > 0
-        a, e1, e2 = a[keep], e1[keep], e2[keep]
-    return np.concatenate([a @ turn + pos, e1 @ turn, e2 @ turn, np.full((len(a), 1), TRIANGLE)], axis=1)
+def _handed(axes):
+    return axes * np.array([[1.0], [1.0], [-1.0]])
+
+
+def _triangle_prims(corners, pos, turn):
+    if turn.ndim == 2:
+        a, e1, e2 = (c @ turn for c in corners)
+    else:
+        a, e1, e2 = (np.einsum("ij,ijk->ik", c, turn) for c in corners)
+    return np.concatenate([a + pos, e1, e2, np.full((len(a), 1), TRIANGLE)], axis=1)
+
+
+def _row_spans(y0, y1):
+    counts = y1 - y0
+    owner = np.repeat(np.arange(len(y0)), counts)
+    return owner, np.arange(len(owner)) + np.repeat(y0 - np.cumsum(counts) + counts, counts)
+
+
+def _span_pixels(first, counts):
+    starts = np.cumsum(counts) - counts
+    steps = np.arange(starts[-1] + counts[-1])
+    return steps + np.repeat(first - starts, counts), steps - np.repeat(starts, counts)
+
+
+def _raster_flat(flat, columns, prims, inverse, x0, x1, y0, y1):
+    ou, ov, oh, au, av, ah, bu, bv, bh, mode = prims.T
+    owner, row = _row_spans(y0, y1)
+    sx, tx = bv * inverse, -av * inverse
+    dy = row + 0.5 - ov[owner]
+    slope_s, slope_t = sx[owner], tx[owner]
+    s = (-bu * inverse)[owner] * dy
+    t = (au * inverse)[owner] * dy
+    eps = 1e-5
+    pointed = mode[owner] == TRIANGLE
+    low, high = np.full(len(row), -np.inf), np.full(len(row), np.inf)
+    for slope, start in ((slope_s, s + eps), (slope_t, t + eps),
+                         (np.where(pointed, -slope_s - slope_t, -slope_s), 1 + eps - np.where(pointed, s + t, s)),
+                         (np.where(pointed, 0, -slope_t), np.where(pointed, 0, 1 + eps - t))):
+        at = -start / np.where(slope == 0, 1, slope)
+        low = np.where(slope > 0, np.maximum(low, at), np.where((slope == 0) & (start < 0), np.inf, low))
+        high = np.where(slope < 0, np.minimum(high, at), high)
+    left = ou[owner] - 0.5
+    first = np.ceil(np.clip(low + left, -1, columns + 1)).astype(np.int64)
+    last = np.floor(np.clip(high + left, -1, columns + 1)).astype(np.int64)
+    first, last = np.maximum(first, x0[owner]), np.minimum(last + 1, x1[owner])
+    shown = np.flatnonzero(last > first)
+    if not shown.size:
+        return
+    first, counts, owner = first[shown], (last - first)[shown], owner[shown]
+    dx = first - left[shown]
+    rise = (sx * ah + tx * bh)[owner]
+    start = oh[owner] + s[shown] * ah[owner] + t[shown] * bh[owner] + rise * dx
+    ends = np.cumsum(counts)
+    begin = 0
+    while begin < len(counts):
+        done = ends[begin - 1] if begin else 0
+        end = max(begin + 1, int(np.searchsorted(ends, done + TEXEL_BATCH, side="right")))
+        part = slice(begin, end)
+        pixels, steps = _span_pixels(row[shown[part]] * columns + first[part], counts[part])
+        value = np.repeat(rise[part].astype(np.float32), counts[part])
+        value *= steps
+        value += np.repeat(start[part].astype(np.float32), counts[part])
+        np.maximum.at(flat, pixels, value)
+        begin = end
+
+
+def _raster_balls(depth, prims, x0, x1, y0, y1):
+    for (u, v, h, width, _, bulge, _, _, _, _), left, right, low, high in zip(
+            prims.tolist(), x0.tolist(), x1.tolist(), y0.tolist(), y1.tolist()):
+        across = (np.arange(left, right, dtype=np.float32) + 0.5 - u) * (2 / width) - 1
+        down = (np.arange(low, high, dtype=np.float32) + 0.5 - v) * (2 / width) - 1
+        inside = 1 - across * across - (down * down)[:, None]
+        window = depth[low:high, left:right]
+        np.maximum(window, h + np.sqrt(np.maximum(inside, 0)) * bulge, out=window, where=inside >= 0)
 
 
 def _raster_depth(prims, columns, rows):
     depth = np.full((rows, columns), -np.inf, dtype=np.float32)
     ou, ov, oh, au, av, ah, bu, bv, bh, mode = prims.T
     det = au * bv - av * bu
-    us, vs = np.stack([ou, ou + au, ou + bu]), np.stack([ov, ov + av, ov + bv])
-    fourth = mode != TRIANGLE
-    umin, umax = us.min(axis=0), us.max(axis=0)
-    vmin, vmax = vs.min(axis=0), vs.max(axis=0)
-    far_u, far_v = ou + au + bu, ov + av + bv
-    umin, umax = np.where(fourth, np.minimum(umin, far_u), umin), np.where(fourth, np.maximum(umax, far_u), umax)
-    vmin, vmax = np.where(fourth, np.minimum(vmin, far_v), vmin), np.where(fourth, np.maximum(vmax, far_v), vmax)
-    x0 = np.clip(np.ceil(umin - 0.5), 0, columns).astype(np.int64)
-    x1 = np.clip(np.floor(umax - 0.5) + 1, 0, columns).astype(np.int64)
-    y0 = np.clip(np.ceil(vmin - 0.5), 0, rows).astype(np.int64)
-    y1 = np.clip(np.floor(vmax - 0.5) + 1, 0, rows).astype(np.int64)
+    square = mode != TRIANGLE
+    limits = []
+    for o, a, b, end in ((ou, au, bu, columns), (ov, av, bv, rows)):
+        low = o + np.where(square, np.minimum(a, 0) + np.minimum(b, 0), np.minimum(np.minimum(a, b), 0))
+        high = o + np.where(square, np.maximum(a, 0) + np.maximum(b, 0), np.maximum(np.maximum(a, b), 0))
+        limits.append(np.clip(np.ceil(low - 0.5), 0, end).astype(np.int64))
+        limits.append(np.clip(np.floor(high - 0.5) + 1, 0, end).astype(np.int64))
+    limits = np.stack(limits)
+    x0, x1, y0, y1 = limits
     area = np.maximum(0, x1 - x0) * np.maximum(0, y1 - y0)
     keep = (area > 0) & (np.abs(det) > 1e-7)
     inverse = 1.0 / np.where(np.abs(det) > 1e-7, det, 1.0)
     eps = 1e-5
     centers_x = np.arange(columns, dtype=np.float32) + 0.5
     centers_y = np.arange(rows, dtype=np.float32)[:, None] + 0.5
-
-    def heights(s, t, h, a, b, kind):
-        inside = (s >= -eps) & (t >= -eps) & (s <= 1 + eps) & (t <= 1 + eps)
-        inside &= (kind != TRIANGLE) | (s + t <= 1 + eps)
-        round_part = 1 - (2 * s - 1) ** 2 - (2 * t - 1) ** 2
-        inside &= (kind != BALL) | (round_part >= 0)
-        bulge = np.sqrt(np.maximum(round_part, 0)) * a
-        return np.where(inside, np.where(kind == BALL, h + bulge, h + s * a + t * b), -np.inf)
-
-    for i in np.flatnonzero(keep & (area > LARGE_PRIMITIVE)).tolist():
+    for i in np.flatnonzero(keep & (area > LARGE_PRIMITIVE) & (mode != BALL)).tolist():
         o_u, o_v, h, a_u, a_v, a_h, b_u, b_v, b_h, kind = prims[i].tolist()
         inv = float(inverse[i])
         dx, dy = centers_x[x0[i]:x1[i]] - o_u, centers_y[y0[i]:y1[i]] - o_v
         s, t = (b_v * inv) * dx - (b_u * inv) * dy, (a_u * inv) * dy - (a_v * inv) * dx
         window = depth[y0[i]:y1[i], x0[i]:x1[i]]
-        if kind == BALL:
-            np.maximum(window, heights(s, t, h, a_h, b_h, kind), out=window, casting="unsafe")
-            continue
         inside = (np.minimum(s, t) >= -eps) & ((s + t if kind == TRIANGLE else np.maximum(s, t)) <= 1 + eps)
         np.maximum(window, h + s * a_h + t * b_h, out=window, where=inside)
-
-    small = np.flatnonzero(keep & (area <= LARGE_PRIMITIVE))
-    ends = np.cumsum(area[small])
-    first = 0
-    flat = depth.ravel()
-    while first < len(small):
-        done = ends[first - 1] if first else 0
-        last = max(first + 1, int(np.searchsorted(ends, done + TEXEL_BATCH, side="right")))
-        chosen = small[first:last]
-        counts = area[chosen]
-        owner = np.repeat(chosen, counts)
-        offset = np.arange(len(owner)) - np.repeat(np.cumsum(counts) - counts, counts)
-        width = np.repeat(x1[chosen] - x0[chosen], counts)
-        row, column = np.divmod(offset, width)
-        column += x0[owner]
-        row += y0[owner]
-        dx, dy = column + 0.5 - ou[owner], row + 0.5 - ov[owner]
-        inv = inverse[owner]
-        s = (bv[owner] * dx - bu[owner] * dy) * inv
-        t = (au[owner] * dy - av[owner] * dx) * inv
-        value = heights(s, t, oh[owner], ah[owner], bh[owner], mode[owner])
-        hit = np.isfinite(value)
-        np.maximum.at(flat, row[hit] * columns + column[hit], value[hit].astype(np.float32))
-        first = last
+    small = keep & (area <= LARGE_PRIMITIVE) & (mode != BALL)
+    if small.any():
+        _raster_flat(depth.reshape(-1), columns, prims[small], inverse[small], *limits[:, small])
+    balls = keep & (mode == BALL)
+    if balls.any():
+        _raster_balls(depth, prims[balls], *limits[:, balls])
     return depth
 
 
+@functools.lru_cache(maxsize=8)
+def _coarse_grid(height, width, coarse, block):
+    down, across = np.arange(-(-height // coarse))[:, None], np.arange(-(-width // coarse))[None, :]
+    rows = np.minimum(down * coarse + STAGGER[across % coarse], height - 1)
+    columns = np.minimum(across * coarse + STAGGER[down % coarse], width - 1)
+    rows, columns = (v.ravel() for v in np.broadcast_arrays(rows, columns))
+    return rows, columns, rows * width + columns, (rows // block) * -(-width // block) + columns // block
+
+
+def _block_pixels(chosen, height, width):
+    every_row, every_column = np.nonzero(chosen)
+    inner = np.arange(BLOCK * BLOCK)
+    batch = PIXEL_BATCH // (BLOCK * BLOCK)
+    for start in range(0, len(every_row), batch):
+        rows, columns = every_row[start:start + batch], every_column[start:start + batch]
+        pixels = ((rows * width + columns)[:, None] * BLOCK + (inner // BLOCK * width + inner % BLOCK)).ravel()
+        if height % BLOCK or width % BLOCK:
+            inside = (rows[:, None] * BLOCK + inner // BLOCK < height) & (columns[:, None] * BLOCK + inner % BLOCK < width)
+            pixels = pixels[inside.ravel()]
+        yield pixels
+
+
+def _darken(colors, pixels, factor):
+    factor *= colors.take(pixels).view(np.uint8).reshape(-1, 4)
+    factor += 0.5
+    colors[pixels] = factor.astype(np.uint8).view(np.uint32)[:, 0]
+
+
 def cast_shadows(r):
-    if not r.owner.any():
+    if not r.used_faces[-1]:
         return
     ids, ratios, normals, balls = _shadow_tones(r)
     if len(ratios) == 1:
         return
     basis = _light_basis(r.sun)
-    prims = _casters(r, basis)
-    if prims is None:
-        return
     eye = np.asarray(r.cpos) @ basis
-    prims[:, :3] -= eye
     rays = (np.stack([r.right, r.up, r.look]) @ basis).astype(np.float32)
     xs, ys = _screen_rays(r)
+    ys = ys[:, 0]
     slope = -normals[:, :2] / np.maximum(normals[:, 2:], 0.05)
     softness = r.lighting.softness
+    owner, inverse_depth = r.owner.reshape(-1), r.zbuf.reshape(-1)
 
     def place(z, x, y):
         return [((rays[0, k] * x + rays[2, k]) + rays[1, k] * y) * z for k in range(3)]
 
-    grid = np.arange(-(-r.height // COARSE))[:, None], np.arange(-(-r.width // COARSE))[None, :]
-    rows = np.minimum(grid[0] * COARSE + STAGGER[grid[1] % COARSE], r.height - 1)
-    columns = np.minimum(grid[1] * COARSE + STAGGER[grid[0] % COARSE], r.width - 1)
-    shade = ids[r.owner[rows, columns]]
-    rows, columns, shade = rows[shade > 0], columns[shade > 0], shade[shade > 0]
-    if not rows.size:
+    rows, columns, pixels, cell = _coarse_grid(r.height, r.width, COARSE, BLOCK)
+    shade = ids.take(owner.take(pixels))
+    facing = np.flatnonzero(shade)
+    if not facing.size:
         return
-    z = 1.0 / r.zbuf[rows, columns]
-    where = place(z, xs[columns], ys[rows, 0])
-    maps, lit = [], np.ones(len(z), dtype=bool)
+    rows, columns, pixels, cell, shade = (v.take(facing) for v in (rows, columns, pixels, cell, shade))
+    z = 1.0 / inverse_depth.take(pixels)
+    where = place(z, xs.take(columns), ys.take(rows))
+    ranges = []
     for near, far in zip(SHADOW_SPLITS, SHADOW_SPLITS[1:]):
         chosen = np.flatnonzero((z >= near) & (z < far))
-        shadow_map = ShadowMap(prims, eye, *(values[chosen] for values in where)) if chosen.size else None
-        maps.append(shadow_map)
-        if shadow_map and shadow_map.depth is not None:
-            lit[chosen] = shadow_map.nearest(*(values[chosen] for values in where), shade[chosen], slope, balls)
+        if chosen.size:
+            ranges.append((near, far, chosen, [values.take(chosen) for values in where]))
+    if not ranges:
+        return
+    prims = _casters(r, basis, eye, [(float(u.min()), float(u.max()), float(v.min()), float(v.max()), float(h.min()))
+                                     for _, _, _, (u, v, h) in ranges])
+    if prims is None:
+        return
+    maps, lit = [], np.ones(len(z), dtype=bool)
+    for near, far, chosen, spots in ranges:
+        shadow_map = ShadowMap(prims, eye, *spots)
+        if shadow_map.depth is not None:
+            maps.append((near, far, shadow_map))
+            lit[chosen] = shadow_map.nearest(*spots, shade[chosen], slope, balls)
     if lit.all():
         return
 
     down, across = -(-r.height // BLOCK), -(-r.width // BLOCK)
-    cell = (rows // BLOCK) * across + columns // BLOCK
     receivers = np.bincount(cell, minlength=down * across).reshape(down, across)
     bright = np.bincount(cell[lit], minlength=down * across).reshape(down, across)
-    dark = (receivers > 0) & (bright == 0)
-    mixed = ((bright > 0) & (bright < receivers)) | (receivers == 0)
     around = np.pad(np.stack([bright > 0, bright < receivers]), ((0, 0), (1, 1), (1, 1)))
-    around = np.logical_or.reduce([around[:, 1 + dy:1 + dy + down, 1 + dx:1 + dx + across]
-                                   for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
-    mixed |= around[0] & around[1]
-    dark &= ~mixed
-    block_rows, block_columns = np.nonzero(mixed | dark)
-    inner = np.arange(BLOCK * BLOCK)
-    rows = (block_rows[:, None] * BLOCK + inner // BLOCK).ravel()
-    columns = (block_columns[:, None] * BLOCK + inner % BLOCK).ravel()
-    inside = (rows < r.height) & (columns < r.width)
-    rows, columns = rows[inside], columns[inside]
-    shade = ids[r.owner[rows, columns]]
-    rows, columns, shade = rows[shade > 0], columns[shade > 0], shade[shade > 0]
-    pixels = rows * r.width + columns
-    edge = mixed[rows // BLOCK, columns // BLOCK]
-    visible = np.zeros(len(pixels), dtype=np.float32)
-    z = 1.0 / r.zbuf.ravel()[pixels]
-    visible[z >= SHADOW_SPLITS[-1]] = 1.0
-    for near, far, shadow_map in zip(SHADOW_SPLITS, SHADOW_SPLITS[1:], maps):
-        chosen = np.flatnonzero(edge & (z >= near) & (z < far))
-        if not chosen.size:
+    around = around[:, :-2] | around[:, 1:-1] | around[:, 2:]
+    near_bright, near_dark = around[:, :, :-2] | around[:, :, 1:-1] | around[:, :, 2:]
+    mixed = (near_dark & near_bright) | ((receivers == 0) & (near_dark | near_bright))
+    dark = near_dark & ~mixed
+    colors = r.rgba.view(np.uint32).reshape(-1)
+    ratios = np.concatenate([ratios, np.ones((len(ratios), 1), np.float32)], axis=1)
+    for pixels in _block_pixels(dark, r.height, r.width):
+        _darken(colors, pixels, ratios.take(ids.take(owner.take(pixels)), axis=0))
+    for pixels in _block_pixels(mixed, r.height, r.width):
+        shade = ids.take(owner.take(pixels))
+        facing = np.flatnonzero(shade)
+        if not facing.size:
             continue
-        if shadow_map is None or shadow_map.depth is None:
-            visible[chosen] = 1.0
-            continue
-        where = place(z[chosen], xs[columns[chosen]], ys[rows[chosen], 0])
-        visible[chosen] = shadow_map.soft(*where, shade[chosen], slope, balls, softness)
-    shown = visible < 0.999
-    pixels, shade, visible = pixels[shown], shade[shown], visible[shown]
-    factor = 1 - (1 - visible[:, None]) * (1 - ratios[shade])
-    flat = r.rgba.reshape(-1, 4)
-    flat[pixels, :3] = (flat[pixels, :3] * factor + 0.5).astype(np.uint8)
+        if facing.size < len(pixels):
+            pixels, shade = pixels.take(facing), shade.take(facing)
+        z = 1.0 / inverse_depth.take(pixels)
+        rows = pixels // r.width
+        where = place(z, xs.take(pixels - rows * r.width), ys.take(rows))
+        visible = np.ones(len(pixels), dtype=np.float32)
+        for near, far, shadow_map in maps:
+            chosen = np.flatnonzero((z >= near) & (z < far))
+            if chosen.size == len(z):
+                visible = shadow_map.soft(*where, shade, slope, balls, softness)
+            elif chosen.size:
+                visible[chosen] = shadow_map.soft(*(values.take(chosen) for values in where), shade.take(chosen),
+                                                  slope, balls, softness)
+        hidden = np.flatnonzero(visible == 0)
+        if hidden.size:
+            _darken(colors, pixels.take(hidden), ratios.take(shade.take(hidden), axis=0))
+        shown = np.flatnonzero((visible > 0) & (visible < 0.999))
+        if shown.size:
+            factor = ratios.take(shade.take(shown), axis=0)
+            factor -= 1
+            factor *= 1 - visible.take(shown)[:, None]
+            factor += 1
+            _darken(colors, pixels.take(shown), factor)
 
 
 class ShadowMap:
@@ -505,7 +729,7 @@ class ShadowMap:
         self.first_u, self.first_v = math.floor((u0 + eye[0]) / texel) - 3, math.floor((v0 + eye[1]) / texel) - 3
         self.u0, self.v0 = self.first_u * texel - eye[0], self.first_v * texel - eye[1]
         self.columns, self.rows = int((u1 - self.u0) / texel) + 5, int((v1 - self.v0) / texel) + 5
-        self.depth = None
+        self.depth = self.tilt = None
         origin, a, b = prims[:, :3], prims[:, 3:6], prims[:, 6:9]
         low = origin + np.minimum(a, 0) + np.minimum(b, 0)
         high = origin + np.maximum(a, 0) + np.maximum(b, 0)
@@ -519,117 +743,196 @@ class ShadowMap:
             self.depth = _raster_depth(local, self.columns, self.rows).ravel()
 
     def _prepare(self, u, v, h, shade, slope, balls):
+        if self.tilt is None:
+            self.tilt = (slope * self.texel).astype(np.float32).T.copy()
+            self.bias = (0.03 + 0.25 * self.texel + np.where(balls > 0, 2 * self.texel + 0.1 * balls, 0)).astype(np.float32)
         scale = np.float32(1 / self.texel)
-        fu, fv = (u - np.float32(self.u0)) * scale - 0.5, (v - np.float32(self.v0)) * scale - 0.5
-        bias = (0.03 + 0.25 * self.texel + np.where(balls > 0, 2 * self.texel + 0.1 * balls, 0)).astype(np.float32)
-        turn = (slope * self.texel).astype(np.float32)[shade]
-        gu, gv = turn[:, 0], turn[:, 1]
-        return fu, fv, gu, gv, h + bias[shade] - gu * fu - gv * fv
+        fu, fv = (u - np.float32(self.u0)) * scale, (v - np.float32(self.v0)) * scale
+        fu -= 0.5
+        fv -= 0.5
+        gu, gv = self.tilt[0].take(shade), self.tilt[1].take(shade)
+        limit = self.bias.take(shade)
+        limit += h
+        limit -= gu * fu
+        limit -= gv * fv
+        return fu, fv, gu, gv, limit
+
+    def _covered(self, tu, tv, limit):
+        return self.depth.take((tv * np.float32(self.columns) + tu).astype(np.intp)) <= limit
 
     def nearest(self, *args):
         fu, fv, gu, gv, limit = self._prepare(*args)
-        tu = np.clip(np.rint(fu), 0, self.columns - 1).astype(np.int32)
-        tv = np.clip(np.rint(fv), 0, self.rows - 1).astype(np.int32)
-        return self.depth[tv * self.columns + tu] <= limit + gu * tu + gv * tv
+        tu, tv = _snapped(fu, 0, self.columns), _snapped(fv, 0, self.rows)
+        return self._covered(tu, tv, limit + gu * tu + gv * tv)
 
     def soft(self, u, v, h, shade, slope, balls, softness):
         fu, fv, gu, gv, limit = self._prepare(u, v, h, shade, slope, balls)
         spacing = np.float32(1 + 2 * softness)
-        lattice_u = (fu + np.float32(self.first_u)) / spacing
-        lattice_v = (fv + np.float32(self.first_v)) / spacing
-        base_u, base_v = np.floor(lattice_u), np.floor(lattice_v)
-        wu, wv = lattice_u - base_u, lattice_v - base_v
-        taps_u = [np.clip(np.rint((base_u + i) * spacing) - self.first_u, 0, self.columns - 1).astype(np.int32) for i in (0, 1)]
-        taps_v = [np.clip(np.rint((base_v + i) * spacing) - self.first_v, 0, self.rows - 1).astype(np.int32) for i in (0, 1)]
+        taps = []
+        for at, tilt, first, count in ((fu, gu, self.first_u, self.columns), (fv, gv, self.first_v, self.rows)):
+            at += np.float32(first)
+            at /= spacing
+            base = np.floor(at)
+            at -= base
+            pair = []
+            for i in (0, 1):
+                tap = _snapped((base + np.float32(i)) * spacing, first, count)
+                pair.append((tap, tilt * tap, at if i else 1 - at))
+            taps.append(pair)
         visible = np.zeros(len(u), dtype=np.float32)
-        for tu, weight_u in zip(taps_u, (1 - wu, wu)):
-            for tv, weight_v in zip(taps_v, (1 - wv, wv)):
-                visible += weight_u * weight_v * (self.depth[tv * self.columns + tu] <= limit + gu * tu + gv * tv)
+        for tv, lift_v, weight_v in taps[1]:
+            lifted = limit + lift_v
+            row = np.zeros(len(u), dtype=np.float32)
+            for tu, lift_u, weight_u in taps[0]:
+                row += weight_u * self._covered(tu, tv, lifted + lift_u)
+            row *= weight_v
+            visible += row
         return visible
 
 
-def _rgb_image(r):
-    return Image.fromarray(np.ascontiguousarray(r.rgba[:, :, :3]), "RGB")
+def _snapped(at, first, count):
+    at = np.rint(at)
+    if first:
+        at -= np.float32(first)
+    np.maximum(at, 0, out=at)
+    return np.minimum(at, np.float32(count - 1), out=at)
 
 
 def post_process(r):
     fx = r.lighting
     if r.highlight_geom or not (fx.bloom or fx.rays or fx.correction):
         return
-    image = _rgb_image(r)
-    if fx.bloom:
-        image = _bloom(r, image, fx.bloom)
-    if fx.rays:
-        image = _sun_rays(r, image, fx.rays)
-    if fx.correction:
-        image = color_correct(image, fx.correction)
-    r.rgba[:, :, :3] = np.asarray(image)
+    layers = [_bloom(r, fx.bloom) if fx.bloom else None, _sun_rays(r, fx.rays) if fx.rays else None]
+    layers = [Stretched(layer, r.width, r.height) for layer in layers if layer is not None]
+    if not layers and not fx.correction:
+        return
+    buffers = np.empty((5, STRIP, r.width), dtype=np.float32)
+    for y0, y1 in _strips(r.height):
+        lights = [layer for layer in layers if layer.filled[y0:y1].any()]
+        if not lights and not fx.correction:
+            continue
+        *planes, glow, spare = buffers[:, :y1 - y0]
+        for channel, plane in enumerate(planes):
+            np.copyto(plane, r.rgba[y0:y1, :, channel])
+            for layer in lights:
+                plane += layer.rows(y0, y1, channel, glow, spare)
+                np.minimum(plane, 255, out=plane)
+        if fx.correction:
+            _correct(planes, fx.correction, glow, spare)
+        for channel, plane in enumerate(planes):
+            np.copyto(r.rgba[y0:y1, :, channel], plane, casting="unsafe")
 
 
-def _bloom(r, image, bloom):
+def _bloom(r, bloom):
     intensity = max(0.0, float(bloom.get("intensity", 0.4)))
     threshold = max(0.0, float(bloom.get("threshold", 0.95)))
     size = clamp(float(bloom.get("size", 24.0)), 0.0, 56.0)
     if intensity == 0:
-        return image
-    level = np.maximum(np.maximum(r.rgba[:, :, 0], r.rgba[:, :, 1]), r.rgba[:, :, 2]).astype(np.uint16)
-    if r.emissive is not None:
-        level += r.emissive.max(axis=2)
-    gain = np.clip((np.arange(511) / 255.0 - threshold) / 0.05, 0, 1) * 255
-    gain = Image.fromarray(gain.astype(np.uint8)[level], "L")
-    if gain.getbbox() is None:
-        return image
-    bright = ImageChops.multiply(image, Image.merge("RGB", (gain, gain, gain)))
-    small = bright.resize((max(1, r.width // 4), max(1, r.height // 4)), Image.Resampling.BOX)
+        return None
+    gains = np.floor(np.clip((np.arange(511) / 255.0 - threshold) / 0.05, 0, 1) * 255).astype(np.float32)
+    if not gains.any():
+        return None
+    cut = int(np.flatnonzero(gains)[0])
+    w, h = max(1, r.width // 4), max(1, r.height // 4)
+    even = r.width % 4 == 0 and r.height % 4 == 0
+    bright = np.zeros((h, w, 3) if even else (r.height, r.width, 3), dtype=np.uint8)
+    found = False
+    for y0, y1 in _strips(r.height):
+        level = _brightest(r.rgba[y0:y1])
+        if r.emissive is not None and r.emissive[y0:y1].any():
+            level = level.astype(np.uint16) + _brightest(r.emissive[y0:y1])
+        hot = np.flatnonzero(level.max(axis=0) >= cut)
+        if not hot.size:
+            continue
+        found = True
+        x0, x1 = int(hot[0]) & ~3, min(r.width, (int(hot[-1]) | 3) + 1)
+        gain = gains.take(level[:, x0:x1])
+        gain *= 1 / 255
+        for channel in range(3):
+            plane = r.rgba[y0:y1, x0:x1, channel] * gain
+            plane += 0.5
+            np.floor(plane, out=plane)
+            if even:
+                plane = np.floor((plane[:, ::4] + plane[:, 1::4] + plane[:, 2::4] + plane[:, 3::4]) * 0.25 + 0.5)
+                plane = (plane[::4] + plane[1::4] + plane[2::4] + plane[3::4]) * 0.25 + 0.5
+                bright[y0 // 4:y1 // 4, x0 // 4:x1 // 4, channel] = plane
+            else:
+                bright[y0:y1, x0:x1, channel] = plane
+    if not found:
+        return None
+    small = Image.fromarray(bright, "RGB")
+    if not even:
+        small = small.resize((w, h), Image.Resampling.BOX)
     glow = small.filter(ImageFilter.GaussianBlur(max(0.5, size * r.height / 720 / 4)))
-    glow = glow.point([min(255, round(i * intensity)) for i in range(256)] * 3)
-    return ImageChops.add(image, glow.resize(image.size, Image.Resampling.BILINEAR))
+    return glow.point([min(255, round(i * intensity)) for i in range(256)] * 3)
 
 
-def _sun_rays(r, image, rays):
+def _brightest(pixels):
+    channels = pixels.shape[2]
+    flat = pixels.reshape(-1)
+    level = np.maximum(flat[:-2], flat[1:-1])
+    np.maximum(level, flat[2:], out=level)
+    return level[::channels].reshape(pixels.shape[:2])
+
+
+def _sun_rays(r, rays):
     intensity, spread = clamp(float(rays.get("intensity", 0.25))), clamp(float(rays.get("spread", 1.0)))
     fx = r.lighting
     at = _sun_screen(r, fx.sun)
     strength = intensity * clamp(fx.sun[1] / 0.05)
     if at is None or strength <= 0:
-        return image
+        return None
     margin = r.height * 0.5
     if not (-margin < at[0] < r.width + margin and -margin < at[1] < r.height + margin):
-        return image
+        return None
     open_sky = r.zbuf == 0
     open_sky[int(clamp(r.horizon_row(), 0, r.height)):] = False
     w, h = max(1, r.width // 4), max(1, r.height // 4)
-    mask = Image.fromarray(open_sky.astype(np.uint8) * 255, "L").resize((w, h), Image.Resampling.BOX)
-    mask = np.asarray(mask, dtype=np.float32) / 255
+    mask = Image.fromarray(open_sky.view(np.uint8) * np.uint8(255), "L").resize((w, h), Image.Resampling.BOX)
     sx, sy = at[0] * w / r.width, at[1] * h / r.height
-    xs, ys = np.arange(w, dtype=np.float32) + 0.5, np.arange(h, dtype=np.float32)[:, None] + 0.5
+    xs, ys = np.arange(w, dtype=np.float32) + 0.5, np.arange(h, dtype=np.float32) + 0.5
     reach = h * (0.12 + 0.55 * spread)
-    falloff = np.exp(-((xs - sx) ** 2 + (ys - sy) ** 2) / (reach * reach))
-    source = np.exp(-((xs - sx) ** 2 + (ys - sy) ** 2) / (0.2 * reach) ** 2) * mask
+
+    def around(radius):
+        return np.exp(-((ys - sy) / radius) ** 2)[:, None] * np.exp(-((xs - sx) / radius) ** 2)
+
+    source = np.zeros((h + 1, w + 1), dtype=np.float32)
+    np.multiply(around(0.2 * reach), np.asarray(mask, dtype=np.float32) / 255, out=source[:h, :w])
     light = np.zeros((h, w), dtype=np.float32)
     steps = 16
     for i in range(steps):
         t = i / steps
-        px = np.floor(xs + (sx - xs) * t).astype(np.int32)
-        py = np.floor(ys + (sy - ys) * t).astype(np.int32)
-        inside = (px >= 0) & (px < w) & (py >= 0) & (py < h)
-        light += np.where(inside, source[np.clip(py, 0, h - 1), np.clip(px, 0, w - 1)], 0)
-    light *= falloff * (1.6 * strength / steps)
+        px, py = np.floor(xs + (sx - xs) * t).astype(np.intp), np.floor(ys + (sy - ys) * t).astype(np.intp)
+        px[(px < 0) | (px >= w)] = w
+        py[(py < 0) | (py >= h)] = h
+        light += source.take(py, axis=0).take(px, axis=1)
+    light *= around(reach) * (1.6 * strength / steps)
     streaks = np.clip(light, 0, 1)[:, :, None] * np.asarray(r.sun_color, np.float32)
-    streaks = Image.fromarray((streaks * 255).astype(np.uint8), "RGB").filter(ImageFilter.GaussianBlur(1))
-    return ImageChops.add(image, streaks.resize(image.size, Image.Resampling.BILINEAR))
+    return Image.fromarray((streaks * 255).astype(np.uint8), "RGB").filter(ImageFilter.GaussianBlur(1))
 
 
-def color_correct(image, correction):
+def _correct(planes, correction, luma, spare):
     brightness = clamp(float(correction.get("brightness", 0.0)), -1.0, 1.0)
     contrast = 1 + clamp(float(correction.get("contrast", 0.0)), -1.0, 1.0)
     saturation = 1 + clamp(float(correction.get("saturation", 0.0)), -1.0, 1.0)
     tint = color(correction.get("tintColor"), (1, 1, 1))
     offset = ((brightness - 0.5) * contrast + 0.5) * 255
-    matrix = []
-    for channel in range(3):
-        for source in range(3):
-            weight = LUMA[source] * (1 - saturation) + (saturation if source == channel else 0)
-            matrix.append(weight * contrast * tint[channel])
-        matrix.append(offset * tint[channel])
-    return image.convert("RGB", tuple(matrix))
+    if saturation != 1:
+        np.multiply(planes[0], LUMA[0] * (1 - saturation), out=luma)
+        for plane, weight in zip(planes[1:], LUMA[1:]):
+            np.multiply(plane, weight * (1 - saturation), out=spare)
+            luma += spare
+    for plane, strength in zip(planes, tint):
+        plane *= saturation
+        if saturation != 1:
+            plane += luma
+        plane *= contrast * strength
+        plane += offset * strength + 0.5
+        np.maximum(plane, 0, out=plane)
+        np.minimum(plane, 255, out=plane)
+
+
+def color_correct(image, correction):
+    planes = np.ascontiguousarray(np.moveaxis(np.asarray(image.convert("RGB")), 2, 0), dtype=np.float32)
+    _correct(planes, correction, *np.empty((2, *planes.shape[1:]), dtype=np.float32))
+    return Image.fromarray(np.moveaxis(planes, 0, 2).astype(np.uint8), "RGB")
