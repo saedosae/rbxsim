@@ -326,30 +326,52 @@ return function(t)
 		end)
 	end)
 
-	t.test("cold-cache CreateMeshPartAsync inside scheduled script resolves real bounds", function()
+	t.test("cold-cache CreateMeshPartAsync inside scheduled, isolated, and coroutine.resume threads resolves real bounds", function()
 		local root, cleanup = project()
 		local ok, err = pcall(function()
-			fs.writeFile(root .. "/assets/cold.obj", table.concat({
+			local objSrc = table.concat({
 				"v 0 0 0", "v 12 0 0", "v 12 7 0", "v 0 7 0",
 				"v 0 0 3", "v 12 0 3", "v 12 7 3", "v 0 7 3",
 				"f 1 2 3 4", "f 5 8 7 6",
-			}, "\n") .. "\n")
+			}, "\n") .. "\n"
+			fs.writeFile(root .. "/assets/cold_spawn.obj", objSrc)
+			fs.writeFile(root .. "/assets/cold_iso.obj", objSrc)
+			fs.writeFile(root .. "/assets/cold_co.obj", objSrc)
+			fs.writeFile(root .. "/assets/cold_wrap.obj", objSrc)
 			local sim = SimWorld.boot(root, { players = 1 })
 			sim:evalServer([[
 				_G.coldDone = false
 				task.spawn(function()
-					local p = game:GetService("AssetService"):CreateMeshPartAsync("assets/cold.obj")
-					p.Name = "ColdObj"
-					p.Anchored = true
-					p.Parent = workspace
+					local p = game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_spawn.obj")
 					_G.coldSize = p.Size
 					_G.coldDone = true
 				end)
 			]])
 			sim:step(1 / 30)
 			t.eq(sim:evalServer("return _G.coldDone"), true)
-			local sz = sim:evalServer("return { _G.coldSize.X, _G.coldSize.Y, _G.coldSize.Z }")
-			t.eq(sz, { 12, 7, 3 })
+			t.eq(sim:evalServer("return { _G.coldSize.X, _G.coldSize.Y, _G.coldSize.Z }"), { 12, 7, 3 })
+			local coOk, coX, coStatus = sim:evalServer([[
+				local co = coroutine.create(function()
+					return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_co.obj").Size.X
+				end)
+				local ok2, x = coroutine.resume(co)
+				return ok2, x, coroutine.status(co)
+			]])
+			t.eq(coOk, true)
+			t.eq(coX, 12)
+			t.eq(coStatus, "dead")
+			local wrapX = sim:evalServer([[
+				local f = coroutine.wrap(function()
+					return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_wrap.obj").Size.X
+				end)
+				return f()
+			]])
+			t.eq(wrapX, 12)
+			local iso = SimWorld.boot(root, { players = 1, breadcrumbPath = root .. "/crumb.json" })
+			local isoX = iso:evalServer([[
+				return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_iso.obj").Size.X
+			]])
+			t.eq(isoX, 12)
 		end)
 		cleanup()
 		assert(ok, err)

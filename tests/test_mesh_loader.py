@@ -361,7 +361,7 @@ def test_import_writes_model_files(folder):
 def test_packed_missing_mesh_fallback_matches_json(folder):
     part = {
         "name": "MissingOffCenter",
-        "pos": [4.5, 0.0, 0.0],
+        "pos": [5.5, 0.0, 0.0],
         "size": [4.0, 4.0, 4.0],
         "right": [1, 0, 0],
         "up": [0, 1, 0],
@@ -376,7 +376,7 @@ def test_packed_missing_mesh_fallback_matches_json(folder):
     cam = {"pos": [0, 0, 10], "right": [1, 0, 0], "up": [0, 1, 0], "look": [0, 0, -1], "fov": 30}
     plain_snap = {"camera": cam, "lighting": {"clockTime": 12}, "parts": [part], "gui": [], "lights": []}
     rows = np.array([[
-        4.5, 0.0, 0.0, 4.0, 4.0, 4.0,
+        5.5, 0.0, 0.0, 4.0, 4.0, 4.0,
         1, 0, 0, 0, 1, 0, 0, 0, -1,
         0.8, 0.2, 0.2, 0.0, 0, 0, -1,
     ]], dtype=np.float32)

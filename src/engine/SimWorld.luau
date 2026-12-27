@@ -263,35 +263,15 @@ local function resolve(world,vm,from,path)
 	return node
 end
 
--- Lune file I/O yields to its host scheduler. Relay writes through nested
--- simulation resumes to the host before allowing the script to continue.
-local writeRequest={}
 local function writeBreadcrumb(world,json)
-	if world.writingThreads[coroutine.running()] then
-		local ok,err=coroutine.yield(writeRequest,json)
-		if not ok then error(err,0) end
-	else
-		world.fs.writeFile(world.opts.breadcrumbPath,json)
-	end
+	world.scheduler:hostCall(function(text)
+		world.fs.writeFile(world.opts.breadcrumbPath,text)
+	end,json)
 end
 
 local function installBreadcrumbWriter(world)
 	world.fs=require("@lune/fs")
 	world.serde=require("@lune/serde")
-	world.writingThreads={}
-	function world.scheduler:resumeThread(thread,...)
-		if coroutine.status(thread)~="suspended" or self:_stopped(thread) then return false end
-		world.writingThreads[thread]=true
-		self.running+=1
-		local ok,value,json=coroutine.resume(thread,...)
-		while ok and value==writeRequest do
-			ok,value,json=coroutine.resume(thread,pcall(writeBreadcrumb,world,json))
-		end
-		self.running-=1
-		world.writingThreads[thread]=nil
-		if not ok then self:_error(value,debug.traceback(thread,tostring(value)),self.contexts[thread]) end
-		return ok
-	end
 end
 
 local function breadcrumb(world,vm,phase,obj,name,bytes)
@@ -312,6 +292,8 @@ local function environment(world,vm,obj)
 	local env=D.buildEnvDatatypes(world.scheduler)
 	for k,v in globals do env[k]=v end
 	env.math=vm.math
+	world._coroutineLib=world._coroutineLib or world.scheduler:makeCoroutineLib()
+	env.coroutine=world._coroutineLib
 	env.Random={new=function(seed) return D.Random.new(seed or vm.random:NextInteger(0,4294967295)) end}
 	env.game,env.workspace,env.script,env._G,env.shared=vm.game,vm.workspace,obj,vm.globals,vm.shared
 	env.task=world.scheduler:makeTaskLib({vm=vm,script=obj,run=obj and vm.started[obj]})

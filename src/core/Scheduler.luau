@@ -95,6 +95,51 @@ function Scheduler:resumeThread(thread, ...)
 	return ok
 end
 
+function Scheduler:resumeUser(thread, ...)
+	if type(thread) ~= "thread" then
+		return coroutine.resume(thread, ...)
+	end
+	local prevHost = self._hostThread
+	local canBubble = self.running == 0 or prevHost == coroutine.running()
+	self._hostThread = if canBubble then thread else nil
+	self.running += 1
+	local results = table.pack(coroutine.resume(thread, ...))
+	self.running -= 1
+	self._hostThread = prevHost
+	while results[1] and results[2] == HOST_CALL and coroutine.status(thread) == "suspended" do
+		local callOk, callVal
+		if self.running > 0 then
+			callOk, callVal = coroutine.yield(HOST_CALL, results[3], results[4])
+		else
+			callOk, callVal = pcall(results[3], results[4])
+		end
+		self._hostThread = if canBubble then thread else nil
+		self.running += 1
+		results = table.pack(coroutine.resume(thread, callOk, callVal))
+		self.running -= 1
+		self._hostThread = prevHost
+	end
+	return table.unpack(results, 1, results.n)
+end
+
+function Scheduler:makeCoroutineLib()
+	local co = table.clone(coroutine)
+	co.resume = function(thread, ...)
+		return self:resumeUser(thread, ...)
+	end
+	co.wrap = function(fn)
+		local thread = coroutine.create(fn)
+		return function(...)
+			local results = table.pack(self:resumeUser(thread, ...))
+			if not results[1] then
+				error(results[2], 2)
+			end
+			return table.unpack(results, 2, results.n)
+		end
+	end
+	return co
+end
+
 -- True only inside a simulated thread. The host thread can yield too, but nothing resumes it.
 function Scheduler:canYield()
 	return self.running > 0 and coroutine.isyieldable()
