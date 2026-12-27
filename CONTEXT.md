@@ -1,6 +1,6 @@
 # Context
 
-rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agents can test the same game in parallel without taking a Studio slot. It loads real Rojo projects (`default.project.json`, `.rbxm(x)`, `.rbxl(x)`) with one Server VM and N Client VMs, deterministic virtual time, 3D physics/raycasts, GUI layout and hit-testing, particles, animation, scene audits and 39 services. Docs: `README.md` (commands, flags, APIs), `SKILL.md` (agent skill). Do not copy them here.
+rbxsim: Studio-free headless Roblox/Luau simulator on Lune 0.10.4, so many agents can test the same game in parallel without taking a Studio slot. It loads real Rojo projects (`default.project.json`, `.rbxm(x)`, `.rbxl(x)`) with one Server VM and N Client VMs, deterministic virtual time, 3D physics/raycasts, GUI layout and hit-testing, particles, animation, scene audits and 41 services. Docs: `README.md` (commands, flags, APIs), `SKILL.md` (agent skill). Do not copy them here.
 
 ## How it works
 

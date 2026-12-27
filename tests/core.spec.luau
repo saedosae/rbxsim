@@ -809,6 +809,118 @@ return function(t)
 		end
 	end)
 
+	local function trackWithBoundaries(looped)
+		local ctx = makeCtx()
+		local rig = Instance.new("Model", ctx)
+		local controller = Instance.new("AnimationController", ctx)
+		controller.Parent = rig
+		local sequence = Instance.new("KeyframeSequence", ctx)
+		sequence.Loop = looped
+		for i, name in {"Start", "Mid", "End"} do
+			local frame = Instance.new("Keyframe", ctx)
+			frame.Time, frame.Name, frame.Parent = (i - 1) / 2, name, sequence
+			local marker = Instance.new("KeyframeMarker", ctx)
+			marker.Name, marker.Value, marker.Parent = "Boundary", name, frame
+		end
+		local track = controller:LoadAnimation(sequence)
+		local frames, markers, loops = {}, {}, {}
+		track.KeyframeReached:Connect(function(name) table.insert(frames, name) end)
+		track:GetMarkerReachedSignal("Boundary"):Connect(function(name) table.insert(markers, name) end)
+		track.DidLoop:Connect(function() table.insert(loops, track.TimePosition) end)
+		return track, function(dt) Instance.stepAnimations(ctx, dt) end, frames, markers, loops
+	end
+
+	t.test("AnimationTrack fires the time-zero event once per forward wrap", function()
+		for _, case in {
+			{1, 0, 1, {"Start", "Mid", "End"}},
+			{2, 0, 2, {"Start", "Mid", "End", "Mid", "End", "Start"}},
+			{2.5, .5, 2, {"Start", "Mid", "End", "Mid", "End", "Start", "Mid"}},
+			{.5, .5, 0, {"Start", "Mid"}},
+		} do
+			local track, step, frames, markers, loops = trackWithBoundaries(true)
+			track:Play(0)
+			step(case[1])
+			t.eq(track.TimePosition, case[2])
+			t.eq(#loops, case[3])
+			t.eq(frames, case[4])
+			t.eq(markers, frames)
+			local split, stepHalf, splitFrames, splitMarkers, splitLoops = trackWithBoundaries(true)
+			split:Play(0)
+			for _ = 1, case[1]*2 do stepHalf(.5) end
+			t.eq(split.TimePosition, track.TimePosition)
+			t.eq(splitFrames, frames)
+			t.eq(splitMarkers, markers)
+			t.eq(splitLoops, loops)
+		end
+		local track, step, frames, markers, loops = trackWithBoundaries(true)
+		track:Play(0)
+		track.TimePosition = .75
+		step(.25)
+		step(.25)
+		t.eq(loops, {0})
+		t.eq(frames, {"End", "Start"})
+		t.eq(markers, frames)
+	end)
+
+	t.test("AnimationTrack fires reverse keyframes and markers in order across exact and partial wraps", function()
+		local track, step, frames, markers, loops = trackWithBoundaries(true)
+		track:Play(0, 1, -1)
+		track.TimePosition = 1
+		step(2)
+		t.eq(loops, {1, 1})
+		t.eq(frames, {"Mid", "Start", "End", "Mid", "Start", "End"})
+		t.eq(markers, frames)
+		t.eq(track.TimePosition, 0)
+		table.clear(frames)
+		table.clear(markers)
+		step(0)
+		step(.75)
+		t.eq(#loops, 2)
+		t.eq(frames, {"Mid"})
+		t.eq(markers, frames)
+		t.eq(track.TimePosition, .25)
+		step(.5)
+		t.eq(#loops, 3)
+		t.eq(markers, {"Mid", "Start", "End"})
+		t.eq(track.TimePosition, .75)
+		step(150.25)
+		t.eq(#loops, 103)
+		t.eq(track.TimePosition, .5)
+		local once, advance, singleFrames, singleMarkers, singleLoops = trackWithBoundaries(false)
+		once:Play(0, 1, -1)
+		once.TimePosition = 1
+		advance(1.5)
+		t.eq(singleFrames, {"Mid", "Start"})
+		t.eq(singleMarkers, singleFrames)
+		t.eq(singleLoops, {})
+		t.eq(once.IsPlaying, false)
+		t.eq(once.TimePosition, 0)
+		local seeking, tick = trackWithBoundaries(true)
+		seeking:Play(0, 1, -1)
+		seeking.TimePosition = 1
+		tick(1)
+		seeking:AdjustSpeed(0)
+		seeking.TimePosition = .5
+		tick(.1)
+		t.eq(seeking.TimePosition, .5)
+	end)
+
+	t.test("Humanoid:GetAppliedDescription returns an independent description", function()
+		local ctx = makeCtx()
+		local humanoid = Instance.new("Humanoid", ctx)
+		local default = humanoid:GetAppliedDescription()
+		t.eq(default.ClassName, "HumanoidDescription")
+		t.eq(default.Parent, nil)
+		default.Shirt = 20
+		t.ok(humanoid:GetAppliedDescription().Shirt ~= 20)
+		default.Parent = humanoid
+		local applied = humanoid:GetAppliedDescription()
+		t.eq(applied.Parent, nil)
+		t.eq(applied.Shirt, 20)
+		applied.Shirt = 40
+		t.eq(humanoid:GetAppliedDescription().Shirt, 20)
+	end)
+
 	t.test("AnimationTrack blends poses by priority, fires markers, loops and ends after its stop fade", function()
 		local ctx = makeCtx()
 		local rig = Instance.new("Model", ctx)

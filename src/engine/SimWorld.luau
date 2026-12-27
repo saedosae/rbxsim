@@ -1388,6 +1388,10 @@ local function dispatch(client,kind,key,state,processed,opts)
 		end
 	end
 	input[event]:Fire(obj,processed or false)
+	if state==E.UserInputState.Begin and not processed and not ctx.focus and client.player.Character
+		and ((kind==E.UserInputType.Keyboard and key==E.KeyCode.Space) or (isGamepadType(kind) and key==E.KeyCode.ButtonA)) then
+		input.JumpRequest:Fire()
+	end
 	return obj
 end
 local KEY_ALIASES={
@@ -1591,8 +1595,14 @@ local function ensureTouchGui(client)
 	frame.Parent=sg
 	make("Frame","DynamicThumbstickFrame",{Size=r.UDim2.fromOffset(130,130),Position=r.UDim2.new(0,20,1,-150),
 		BackgroundTransparency=0.8,Active=false}).Parent=frame
-	make("ImageButton","JumpButton",{Size=r.UDim2.fromOffset(70,70),Position=r.UDim2.new(1,-95,1,-90),
-		BackgroundTransparency=0.8,Image="rbxasset://textures/ui/Input/TouchControlsSheetV2.png"}).Parent=frame
+	local jump=make("ImageButton","JumpButton",{Size=r.UDim2.fromOffset(70,70),Position=r.UDim2.new(1,-95,1,-90),
+		BackgroundTransparency=0.8,Image="rbxasset://textures/ui/Input/TouchControlsSheetV2.png"})
+	jump.Parent=frame
+	jump.InputBegan:Connect(function(input)
+		if input.UserInputType==E.UserInputType.Touch and client.player.Character then
+			client.services.UserInputService.JumpRequest:Fire()
+		end
+	end)
 	client.touchGui=sg
 	if not rawget(client,"touchGuiSync") then
 		client.touchGuiSync=client.services.GuiService:GetPropertyChangedSignal("TouchControlsEnabled"):Connect(function()
