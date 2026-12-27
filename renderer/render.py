@@ -39,6 +39,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import numpy as np
 
+import lighting_fx
+
 NEAR = 0.1
 SMALL_TRIANGLE = 200
 TILE_WIDTH, TILE_HEIGHT = 256, 64
@@ -340,7 +342,7 @@ def sky_palette(t):
     return z, hz
 
 
-def build_sky(t, h, w):
+def build_sky(t, h, w, stars=1.0):
     z, hor = sky_palette(t)
     yy = np.linspace(0.0, 1.0, h, dtype=np.float32)
     f = (yy ** 1.6).reshape(h, 1)
@@ -351,7 +353,7 @@ def build_sky(t, h, w):
     nightw = clamp((-elev - 0.05) / 0.4, 0.0, 1.0)
     if nightw > 0.01:
         rng = random.Random(1234)
-        ns = int(h * w * 0.004)
+        ns = int(h * w * 0.004 * stars)
         for _ in range(ns):
             x = rng.randint(0, w - 1)
             y = rng.randint(0, int(h * 0.62))
@@ -484,6 +486,8 @@ DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
 
 
 class Renderer:
+    packed_shapes, mesh_shapes, shape_mesh = PACKED_SHAPES, MESH_SHAPES, staticmethod(shape_mesh)
+
     def __init__(self, snap, width=None, height=None, debug_ui=False, no_telemetry=False,
                  highlight_geom=False, geom_gap=None):
         self.snap = snap
@@ -535,6 +539,11 @@ class Renderer:
         # An exposure of 0.28 maps to about 0.24 after tone mapping a white surface.
         lift = self.night * max(0.0, 0.28 - luminance)
         self.ambient = tuple(c + lift for c in ambient)
+        self.lighting = lighting_fx.Lighting(light, self.clock, self.brightness, self.ambient, self.night, self.sun)
+        self.sun = self.lighting.sun
+        self.sun_visible = self.lighting.sun_strength
+        if self.lighting.aerial:
+            self.fog_color = self.lighting.fog_color
         fx = snap.get("fx") or {}
         self.lights = _as_list(snap.get("lights", fx.get("lights")))[:64]
         if self.lights:
@@ -551,6 +560,8 @@ class Renderer:
                 math.cos(math.radians(clamp(light.get("angle", 90), 1, 180) * 0.5))
                 if light.get("dir") else -1 for light in self.lights
             ])
+            self.light_surface = np.array([light.get("kind") == "SurfaceLight" and bool(light.get("dir"))
+                                           for light in self.lights])
 
     # -- projection --------------------------------------------------------
 
@@ -630,6 +641,8 @@ class Renderer:
         )
 
     def fog_factor(self, depth):
+        if self.lighting.aerial:
+            return self.lighting.fog_factor(depth)
         if self.fog_end >= 2000 or self.fog_end <= self.fog_start:
             return 0.0
         return clamp((depth - self.fog_start) / (self.fog_end - self.fog_start), 0.0, 1.0)
@@ -643,13 +656,16 @@ class Renderer:
 
     def lit_color(self, base01, n, material, pos=None, nearby=None):
         if material in ("Neon", "Glow"):
-            return base01
-        key = (base01, n, material) if nearby is None and material not in SHINY_MATERIALS else None
+            return self.lighting.expose(base01)
+        key = (base01, n, material, self.sun_visible) if nearby is None and material not in SHINY_MATERIALS else None
         if key in self._lit:
             return self._lit[key]
         diffuse = max(0.0, n[0] * self.sun[0] + n[1] * self.sun[1] + n[2] * self.sun[2])
         if material in MATTE_MATERIALS:
             diffuse *= 0.88 + 0.24 * diffuse
+        diffuse *= self.sun_visible
+        ambient = self.lighting.ambient(self.ambient, n)
+        exposure = self.lighting.exposure
         sun = tuple(c * diffuse * self.brightness for c in self.sun_color)
         ambient_base = base01
         if self.night:
@@ -662,7 +678,7 @@ class Renderer:
             unit = delta / np.maximum(dist[:, None], 1e-6)
             cone = self.light_cone[nearby]
             angle = np.einsum("ij,ij->i", -unit, self.light_dir[nearby])
-            spread = np.where(cone < 0, 1.0, np.clip((angle - cone) / np.maximum(0.05, 0.25 * (1 - cone)), 0, 1))
+            spread = lighting_fx.light_spread(angle, cone, self.light_surface[nearby])
             weight = np.maximum(0, 1 - dist / self.light_range[nearby]) ** 2
             weight *= self.light_power[nearby] * spread * np.clip(unit @ n, 0.12, 1)
             strongest = np.argsort(weight)[-4:]
@@ -673,8 +689,8 @@ class Renderer:
             view_len = max(1e-6, math.hypot(*view))
             half = tuple(self.sun[i] + view[i] / view_len for i in range(3))
             spec = 0.28 * max(0.0, sum(a * b for a, b in zip(n, half)) / max(1e-6, math.hypot(*half))) ** 18
-        lit = tuple([1 - math.exp(-(ambient_base[i] * self.ambient[i]
-                                   + base01[i] * (sun[i] + local[i]) + spec)) for i in (0, 1, 2)])
+        lit = tuple([1 - math.exp(-(ambient_base[i] * ambient[i]
+                                   + base01[i] * (sun[i] + local[i]) + spec) * exposure) for i in (0, 1, 2)])
         if key:
             self._lit[key] = lit
         return lit
@@ -821,6 +837,7 @@ class Renderer:
         self._reset_buffers(rgba)
         self.draw_parts()
         self._draw_opaque_edges()
+        lighting_fx.finish_opaque(self)
         self.on_top = []
         self.draw_fx()
         self._draw_translucent()
@@ -833,6 +850,7 @@ class Renderer:
             emission = Image.fromarray(self.emissive, "RGB").resize(glow_size, Image.Resampling.BOX)
             glow = emission.filter(ImageFilter.GaussianBlur(2)).resize((self.width, self.height), Image.Resampling.BILINEAR)
             self.rgba[:, :, :3] = np.minimum(255, self.rgba[:, :, :3] + np.asarray(glow) * 0.48).astype(np.uint8)
+        lighting_fx.post_process(self)
         canvas = self.draw_sorted(Image.fromarray(self.rgba, "RGBA"), self.billboards)
         canvas = self.draw_gui(canvas)
         if not self.no_telemetry:
@@ -848,12 +866,13 @@ class Renderer:
     # -- sky / ground ------------------------------------------------------
 
     def draw_sky(self, canvas):
-        sky = build_sky(self.clock, self.height, self.width)
-        img = Image.fromarray((sky * 255.0).astype(np.uint8), "RGB").convert("RGBA")
+        sky = build_sky(self.clock, self.height, self.width, self.lighting.stars)
+        img = lighting_fx.paint_sky(self, sky).convert("RGBA")
         canvas.paste(img, (0, 0))
         hor = self.horizon_row()
         if hor < self.height:
             self.fill_ground(canvas, hor)
+        lighting_fx.expose_backdrop(self, canvas)
 
     def fill_ground(self, canvas, horizon_row):
         top = int(max(0, horizon_row))
@@ -912,11 +931,11 @@ class Renderer:
     def _face_color(self, face):
         if face not in self.face_colors:
             color, n, material, world, nearby, depth = self.faces[face]
-            self.face_colors[face] = self._shade(color, n, material, self._face_center(world), nearby, depth)
+            self.face_colors[face] = self._opaque_shade(color, n, material, self._face_center(world), nearby, depth)
         return self.face_colors[face]
 
     def _color_faces(self):
-        used = np.flatnonzero(np.bincount(self.owner.ravel())).tolist()
+        self.used_faces = used = np.flatnonzero(np.bincount(self.owner.ravel())).tolist()
         colors = np.zeros((used[-1] + 1, 4), dtype=np.uint8)
         glows = np.zeros(len(colors), dtype=bool)
         for face in used:
@@ -1096,6 +1115,11 @@ class Renderer:
 
     def _shade(self, color, n, material, center, nearby, depth):
         return c255(mix3(self.lit_color(color, n, material, center, nearby), self.fog_color, self.fog_factor(depth)))
+
+    def _opaque_shade(self, color, n, material, center, nearby, depth):
+        if self.lighting.aerial:
+            return c255(self.lit_color(color, n, material, center, nearby))
+        return self._shade(color, n, material, center, nearby, depth)
 
     @staticmethod
     def _face_slope(verts):
@@ -1555,9 +1579,11 @@ class Renderer:
         if nl > 0:
             n_cam = (n_cam[0] / nl, n_cam[1] / nl, n_cam[2] / nl)
         lit = self.lit_color(color, n_cam, material, pos, nearby)
-        fogf = self.fog_factor(depth)
+        fogf = 0.0 if alpha >= 255 and self.lighting.aerial else self.fog_factor(depth)
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
+        if alpha >= 255:
+            self.lighting.balls[self._face_id(0)] = (color, n_cam, material, pos, nearby, depth), radius, col
         outline = darker(col)
         # spec highlight offset toward sun (screen-space)
         sx = self.sun[0] * self.right[0] + self.sun[1] * self.right[1] + self.sun[2] * self.right[2]

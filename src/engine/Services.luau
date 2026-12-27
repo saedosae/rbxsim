@@ -697,15 +697,47 @@ function Services.build(ctx)
 	light.ColorShift_Top,light.ColorShift_Bottom=r.Color3.new(0,0,0),r.Color3.new(0,0,0)
 	light.ShadowSoftness,light.GlobalShadows=0.2,true
 	function light:GetSunDirection()
-		local t=(self.ClockTime or 14)%24
-		local elev=math.sin((t-6)/12*math.pi)*(math.pi/2)
-		local az=-0.6
-		local ce=math.cos(elev)
-		return V.new(math.cos(az)*ce,math.sin(elev),math.sin(az)*ce).Unit
+		local hour=(self.ClockTime or 14)%24/12*math.pi
+		local tilt=math.rad((self.GeographicLatitude or 41.73)-23.5)
+		return V.new(math.sin(hour)*math.cos(tilt),-math.cos(hour)*math.cos(tilt),math.sin(tilt)).Unit
 	end
 	function light:GetMoonDirection() return -self:GetSunDirection() end
 	function light:GetMinutesAfterMidnight() return ((self.ClockTime or 14)%24)*60 end
 	function light:SetMinutesAfterMidnight(mins) self.ClockTime=((tonumber(mins) or 0)/60)%24 end
+	events(light,"LightingChanged")
+	local function tap(name,before)
+		local tapped=Signal.new(name,ctx.scheduler,ctx.signalBehavior=="Deferred")
+		function tapped:Fire(...)
+			before(...)
+			Signal.Fire(self,...)
+		end
+		light.__signals[name]=tapped
+	end
+	local function timeText(clock)
+		local seconds=math.floor(clock%24*3600+0.5)%86400
+		return string.format("%02d:%02d:%02d",seconds//3600,seconds//60%60,seconds%60)
+	end
+	local function clockOf(text)
+		local h,m,sec=string.match(text,"^%s*(%d+):(%d+):(%d+)%s*$")
+		if not h then h,m=string.match(text,"^%s*(%d+):(%d+)%s*$") end
+		return if h then (tonumber(h)+tonumber(m)/60+(tonumber(sec) or 0)/3600)%24 else nil
+	end
+	local syncing=false
+	tap("Changed",function(key)
+		if syncing or key=="Name" or key=="Archivable" then return end
+		if key=="ClockTime" or key=="TimeOfDay" then
+			syncing=true
+			if key=="TimeOfDay" then light.ClockTime=clockOf(light.TimeOfDay) or light.ClockTime end
+			light.TimeOfDay=timeText(light.ClockTime)
+			syncing=false
+		end
+		light.__signals.LightingChanged:Fire(false)
+	end)
+	for _,name in {"ChildAdded","ChildRemoved"} do
+		tap(name,function(child)
+			if child.ClassName=="Sky" then light.__signals.LightingChanged:Fire(true) end
+		end)
+	end
 	s.SoundService.RespectFilteringEnabled=true
 	function s.SoundService:PlayLocalSound(sound) sound:Play() end
 	local run=s.RunService

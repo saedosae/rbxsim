@@ -1882,6 +1882,152 @@ for i = 1, 5 do new("Frame", {Name = "W" .. i, LayoutOrder = i, Size = UDim2.fro
 		t.ok(result.ok, "render_zbuffer.py exit " .. tostring(result.code) .. ":\n" .. result.stdout .. result.stderr)
 	end)
 
+	t.slow("renderer lighting, shadow and post effect checks pass (tests/test_lighting_fx.py)", function()
+		local python
+		for _, exe in { "python", "py", "python3" } do
+			local launched, res = pcall(process.exec, exe, { "--version" })
+			if launched and res.ok then
+				python = exe
+				break
+			end
+		end
+		t.ok(python ~= nil, "python not found on PATH")
+		local result = process.exec(python, { ROOT .. "/tests/test_lighting_fx.py" })
+		t.ok(result.ok, "test_lighting_fx.py exit " .. tostring(result.code) .. ":\n" .. result.stdout .. result.stderr)
+	end)
+
+	t.test("Lighting keeps TimeOfDay and ClockTime together, on clients and with deferred signals too", function()
+		for _, behavior in { "Immediate", "Deferred" } do
+			local sim, cleanup = boot(nil, { signalBehavior = behavior })
+			guard(cleanup, function()
+				local light = sim.server.services.Lighting
+				t.eq(light.TimeOfDay, "14:00:00")
+				light.ClockTime = 6.5
+				t.eq(light.TimeOfDay, "06:30:00")
+				light.TimeOfDay = "18:15:30"
+				t.near(light.ClockTime, 18 + 15 / 60 + 30 / 3600)
+				light.TimeOfDay = "7:45"
+				t.near(light.ClockTime, 7.75)
+				t.eq(light.TimeOfDay, "07:45:00")
+				light.TimeOfDay = "later"
+				t.near(light.ClockTime, 7.75)
+				t.eq(light.TimeOfDay, "07:45:00")
+				light.ClockTime = 1 / 3
+				t.near(light.ClockTime, 1 / 3, 1e-9, "TimeOfDay must not round ClockTime")
+				t.eq(light.TimeOfDay, "00:20:00")
+
+				local seen, changes = {}, {}
+				light:GetPropertyChangedSignal("TimeOfDay"):Connect(function() table.insert(seen, light.TimeOfDay) end)
+				light:GetPropertyChangedSignal("ClockTime"):Connect(function() table.insert(seen, light.ClockTime) end)
+				light.LightingChanged:Connect(function(sky) table.insert(changes, sky) end)
+				light:SetMinutesAfterMidnight(600)
+				sim:advance(0.2, 30)
+				t.eq(#seen, 2)
+				t.ok(table.find(seen, "10:00:00") and table.find(seen, 10), "both signals saw the new time")
+				t.eq(changes, { false })
+				light.Brightness = 3
+				local sky = sim.server:eval([[local s = Instance.new("Sky") s.Parent = game.Lighting return s]])
+				sim:advance(0.2, 30)
+				t.eq(changes, { false, false, true })
+				local copy = sim.clients[1].services.Lighting
+				t.eq(copy.TimeOfDay, "10:00:00")
+				t.eq(copy.ClockTime, 10)
+				t.eq(copy.Brightness, 3)
+			end)
+		end
+	end)
+
+	t.test("GeographicLatitude shapes the sun's arc", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local light = sim.server.services.Lighting
+			light.ClockTime = 12
+			local noon = light:GetSunDirection()
+			t.ok(noon.Y > 0.9 and noon.Y < 0.98, "noon is high: " .. noon.Y)
+			light.GeographicLatitude = 75
+			t.ok(light:GetSunDirection().Y < noon.Y - 0.2, "a northern sun is lower")
+			for _, clock in { 6, 18 } do
+				light.ClockTime = clock
+				t.near(light:GetSunDirection().Y, 0)
+			end
+			light.ClockTime = 0
+			t.ok(light:GetSunDirection().Y < 0 and light:GetMoonDirection().Y > 0, "midnight belongs to the moon")
+		end)
+	end)
+
+	t.test("Snapshot exports Lighting, its effects, lamps and CastShadow", function()
+		local sim, cleanup = boot()
+		guard(cleanup, function()
+			local bare = Snapshot.capture(sim, "server").lighting
+			t.eq(bare.globalShadows, true)
+			t.eq(bare.timeOfDay, "14:00:00")
+			t.near(bare.geographicLatitude, 41.73)
+			for _, key in { "atmosphere", "bloom", "colorCorrection", "sunRays", "sky" } do
+				t.eq(bare[key], nil, key)
+			end
+			sim.server:eval([[
+				local L = game:GetService("Lighting")
+				L.ClockTime, L.ExposureCompensation, L.GlobalShadows, L.ShadowSoftness = 17.5, 0.5, false, 0.75
+				L.ColorShift_Top = Color3.new(1, 0, 0)
+				local function new(class, props, parent)
+					local o = Instance.new(class)
+					for k, v in props do o[k] = v end
+					o.Parent = parent
+					return o
+				end
+				new("Atmosphere", { Density = 0.5, Haze = 2, Glare = 1, Color = Color3.new(1, 0, 0) }, L)
+				new("Atmosphere", { Density = 0.9 }, L)
+				new("BloomEffect", { Enabled = false, Size = 5 }, L)
+				new("BloomEffect", { Size = 30 }, L)
+				new("ColorCorrectionEffect", { Saturation = -1, TintColor = Color3.new(1, 1, 0) }, L)
+				new("SunRaysEffect", { Spread = 0.5 }, L)
+				new("Sky", { StarCount = 100, CelestialBodiesShown = false }, L)
+				local post = new("Part", { Anchored = true, Size = Vector3.new(2, 4, 6), Position = Vector3.new(0, 10, 0), CastShadow = false }, workspace)
+				new("SurfaceLight", { Face = Enum.NormalId.Bottom, Angle = 120, Range = 20, Shadows = true }, post)
+				local spot = new("Attachment", { Position = Vector3.new(0, 5, 0) }, post)
+				new("SpotLight", { Face = Enum.NormalId.Top, Angle = 45, Brightness = 3, Color = Color3.new(0, 1, 0) }, spot)
+				new("PointLight", { Range = 12 }, spot)
+				new("PointLight", { Enabled = false }, post)
+			]])
+			local snap = Snapshot.capture(sim, "server")
+			local light = snap.lighting
+			t.eq(light.timeOfDay, "17:30:00")
+			t.eq(light.globalShadows, false)
+			t.eq(light.colorShiftTop, { 1, 0, 0 })
+			t.near(light.exposureCompensation, 0.5)
+			t.near(light.shadowSoftness, 0.75)
+			t.near(light.atmosphere.density, 0.5)
+			t.eq({ light.atmosphere.haze, light.atmosphere.glare, light.atmosphere.offset }, { 2, 1, 0 })
+			t.eq(light.atmosphere.color, { 1, 0, 0 })
+			t.eq(light.bloom.size, 30)
+			t.near(light.bloom.intensity, 0.4)
+			t.near(light.bloom.threshold, 0.95)
+			t.eq(light.colorCorrection, { brightness = 0, contrast = 0, saturation = -1, tintColor = { 1, 1, 0 } })
+			t.eq(light.sunRays, { intensity = 0.25, spread = 0.5 })
+			t.eq(light.sky, { celestialBodiesShown = false, sunAngularSize = 21, moonAngularSize = 11, starCount = 100 })
+
+			local lamps = {}
+			for _, lamp in snap.lights do lamps[lamp.kind] = lamp end
+			t.eq(#snap.lights, 3)
+			t.eq(lamps.SurfaceLight.pos, { 0, 8, 0 })
+			t.eq(lamps.SurfaceLight.dir, { 0, -1, 0 })
+			t.eq({ lamps.SurfaceLight.angle, lamps.SurfaceLight.range, lamps.SurfaceLight.shadows }, { 120, 20, true })
+			t.eq(lamps.SpotLight.pos, { 0, 15, 0 })
+			t.eq(lamps.SpotLight.dir, { 0, 1, 0 })
+			t.eq({ lamps.SpotLight.angle, lamps.SpotLight.brightness }, { 45, 3 })
+			t.eq(lamps.SpotLight.color, { 0, 1, 0 })
+			t.eq({ lamps.PointLight.range, lamps.PointLight.shadows }, { 12, false })
+			t.eq(lamps.PointLight.dir, nil)
+
+			local flagged = 0
+			for _, part in snap.parts do
+				if part.castShadow == false then flagged += 1 end
+			end
+			t.eq(flagged, 1)
+			t.contains(Snapshot.capturePacked(sim, "server"), '"castShadow":false')
+		end)
+	end)
+
 	-----------------------------------------------------------------------
 	-- Audit T2: CLI argument-parsing contract
 	-----------------------------------------------------------------------
