@@ -45,6 +45,7 @@ import mesh_loader
 
 NEAR = 0.1
 SMALL_TRIANGLE = 200
+EDGE_EPSILON = 1e-9
 TILE_WIDTH, TILE_HEIGHT = 256, 64
 PACKED = b"rbxsim packed snapshots\n"
 PART_COLUMNS = 22
@@ -344,24 +345,27 @@ def sky_palette(t):
     return z, hz
 
 
+@functools.lru_cache(maxsize=8)
+def _stars(h, w, count):
+    rng = random.Random(1234)
+    last = int(h * 0.62)
+    stars = np.array([(rng.randrange(w), rng.randint(0, last), rng.random()) for _ in range(count)])
+    return stars[:, 0].astype(np.intp), stars[:, 1].astype(np.intp), stars[:, 2]
+
+
 def build_sky(t, h, w, stars=1.0):
     z, hor = sky_palette(t)
-    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)
-    f = (yy ** 1.6).reshape(h, 1)
-    img = np.zeros((h, w, 3), dtype=np.float32)
-    for i in range(3):
-        img[:, :, i] = z[i] * (1.0 - f) + hor[i] * f
+    f = (np.linspace(0.0, 1.0, h, dtype=np.float32) ** 1.6)[:, None]
+    rows = np.asarray(z, np.float32) * (1.0 - f) + np.asarray(hor, np.float32) * f
+    img = np.repeat(rows, w, axis=0).reshape(h, w, 3)
     elev = math.sin((t % 24.0 - 6.0) / 12.0 * math.pi)
     nightw = clamp((-elev - 0.05) / 0.4, 0.0, 1.0)
-    if nightw > 0.01:
-        rng = random.Random(1234)
-        ns = int(h * w * 0.004 * stars)
-        for _ in range(ns):
-            x = rng.randint(0, w - 1)
-            y = rng.randint(0, int(h * 0.62))
-            b = rng.random() * nightw
-            img[y, x, :] += b
-    return np.clip(img, 0.0, 1.0)
+    count = int(h * w * 0.004 * stars)
+    if nightw > 0.01 and count > 0:
+        x, y, brightness = _stars(h, w, count)
+        np.add.at(img, (y, x), (brightness * nightw).astype(np.float32)[:, None])
+        img[y, x] = np.minimum(img[y, x], 1)
+    return img
 
 
 # --------------------------------------------------------------------------
@@ -566,6 +570,9 @@ class Renderer:
             ])
             self.light_surface = np.array([light.get("kind") == "SurfaceLight" and bool(light.get("dir"))
                                            for light in self.lights])
+            self._lamps = list(zip(self.light_pos.tolist(), self.light_range.tolist(), self.light_power.tolist(),
+                                   self.light_rgb.tolist(), self.light_dir.tolist(), self.light_cone.tolist(),
+                                   self.light_surface.tolist()))
 
     # -- projection --------------------------------------------------------
 
@@ -658,6 +665,46 @@ class Renderer:
         ids = np.flatnonzero(np.sum(delta * delta, axis=1) < (self.light_range + radius) ** 2)
         return ids if ids.size else None
 
+    def _few_lights(self, pos, n, nearby):
+        red = green = blue = 0.0
+        for i in nearby:
+            p, reach, power, rgb, direction, cone, surface = self._lamps[i]
+            x, y, z = p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]
+            distance = math.sqrt(x * x + y * y + z * z)
+            if distance >= reach:
+                continue
+            length = max(distance, 1e-6)
+            x, y, z = x / length, y / length, z / length
+            spread = 1.0
+            if cone >= 0:
+                angle = -(x * direction[0] + y * direction[1] + z * direction[2])
+                if surface:
+                    width = math.degrees(math.acos(cone)) / 90.0
+                    spread = clamp(angle) ** (0.3 / max(width, 0.05))
+                else:
+                    spread = clamp((angle - cone) / max(0.05, 0.25 * (1 - cone)))
+            incidence = clamp(x * n[0] + y * n[1] + z * n[2], 0.12, 1)
+            weight = (1 - distance / reach) ** 2 * (power * spread * incidence)
+            red += weight * rgb[0]
+            green += weight * rgb[1]
+            blue += weight * rgb[2]
+        return red, green, blue
+
+    def _local_lights(self, positions, normals, nearby):
+        delta = self.light_pos[nearby] - positions[:, None, :]
+        dist = np.linalg.norm(delta, axis=2)
+        unit = delta / np.maximum(dist[:, :, None], 1e-6)
+        angle = -np.einsum("ijk,jk->ij", unit, self.light_dir[nearby])
+        spread = lighting_fx.light_spread(angle, self.light_cone[nearby], self.light_surface[nearby])
+        weight = np.maximum(0, 1 - dist / self.light_range[nearby]) ** 2
+        incidence = np.einsum("ijk,ik->ij", unit, normals)
+        weight *= self.light_power[nearby] * spread * np.clip(incidence, 0.12, 1)
+        rgb = self.light_rgb[nearby]
+        if len(nearby) <= 4:
+            return weight @ rgb
+        strongest = np.argsort(weight, axis=1)[:, -4:]
+        return np.einsum("ij,ijk->ik", np.take_along_axis(weight, strongest, axis=1), rgb[strongest])
+
     def lit_color(self, base01, n, material, pos=None, nearby=None):
         if material in ("Neon", "Glow"):
             return self.lighting.expose(base01)
@@ -677,16 +724,10 @@ class Renderer:
             ambient_base = tuple(lerp(c, math.sqrt(clamp(c)), self.night) for c in base01)
         local = (0, 0, 0)
         if nearby is not None:
-            delta = self.light_pos[nearby] - pos
-            dist = np.linalg.norm(delta, axis=1)
-            unit = delta / np.maximum(dist[:, None], 1e-6)
-            cone = self.light_cone[nearby]
-            angle = np.einsum("ij,ij->i", -unit, self.light_dir[nearby])
-            spread = lighting_fx.light_spread(angle, cone, self.light_surface[nearby])
-            weight = np.maximum(0, 1 - dist / self.light_range[nearby]) ** 2
-            weight *= self.light_power[nearby] * spread * np.clip(unit @ n, 0.12, 1)
-            strongest = np.argsort(weight)[-4:]
-            local = weight[strongest] @ self.light_rgb[nearby[strongest]]
+            if len(nearby) <= 4:
+                local = self._few_lights(pos, n, nearby)
+            else:
+                local = self._local_lights(np.asarray([pos]), np.asarray([n]), nearby)[0]
         spec = 0.0
         if material in SHINY_MATERIALS and diffuse > 0 and pos is not None:
             view = tuple(a - b for a, b in zip(self.cpos, pos))
@@ -698,6 +739,41 @@ class Renderer:
         if key:
             self._lit[key] = lit
         return lit
+
+    def lit_color_batch(self, base01, normals, material, positions=None, nearby=None):
+        fx = self.lighting
+        if material in ("Neon", "Glow"):
+            return base01 if fx.exposure == 1 else 1 - (1 - np.clip(base01, 0, 1)) ** fx.exposure
+        diffuse = np.maximum(0, normals @ self.sun)
+        if material in MATTE_MATERIALS:
+            diffuse *= 0.88 + 0.24 * diffuse
+        diffuse *= self.sun_visible
+        ambient = self.ambient
+        if fx.sky_ambient is not None:
+            ambient = lerp(np.asarray(fx.ground_ambient), np.asarray(fx.sky_ambient), 0.5 + 0.5 * normals[:, 1:2])
+        fill = lerp(base01, np.sqrt(np.clip(base01, 0, 1)), self.night) if self.night else base01
+        direct = diffuse[:, None] * self.sun_color * self.brightness
+        if nearby is not None:
+            chunk = max(1, 262144 // max(1, len(nearby)))
+            for start in range(0, len(normals), chunk):
+                group = slice(start, start + chunk)
+                direct[group] += self._local_lights(positions[group], normals[group], nearby)
+        spec = 0.0
+        if material in SHINY_MATERIALS and positions is not None and diffuse.any():
+            view = self.cpos - positions
+            half = self.sun + view / np.maximum(1e-6, np.linalg.norm(view, axis=1, keepdims=True))
+            cosine = np.einsum("ij,ij->i", normals, half) / np.maximum(1e-6, np.linalg.norm(half, axis=1))
+            spec = (0.28 * np.where(diffuse > 0, np.maximum(0, cosine), 0) ** 18)[:, None]
+        return 1 - np.exp(-(fill * ambient + base01 * direct + spec) * fx.exposure)
+
+    def _opaque_shade_batch(self, base01, normals, material, positions, nearby, depths):
+        lit = self.lit_color_batch(base01, normals, material, positions, nearby)
+        if not self.lighting.aerial and self.fog_start < self.fog_end < 2000:
+            fog = np.clip((depths - self.fog_start) / (self.fog_end - self.fog_start), 0, 1)
+            lit = lerp(lit, self.fog_color, fog[:, None])
+        if np.isnan(lit).any():
+            raise ValueError("cannot convert float NaN to integer")
+        return np.rint(np.clip(lit, 0, 1) * 255).astype(np.uint8)
 
     def horizon_row(self):
         hx, hz = self.look[0], self.look[2]
@@ -800,6 +876,7 @@ class Renderer:
         self.part_index = 0
         self.faces, self.face_colors, self.glowing = {}, {}, set()
         self.gradients, self._meshes = {}, {}
+        self._mesh_batches = []
         self._face_extra = 0
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
         self._ys = np.arange(self.height, dtype=np.float64) + 0.5
@@ -836,11 +913,7 @@ class Renderer:
                 self._raster_surface(*payload)
 
     def render(self):
-        canvas = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
-        self.draw_sky(canvas)
-        rgba = np.array(canvas, dtype=np.uint8)
-        rgba[:, :, 3] = 255
-        self._reset_buffers(rgba)
+        self._reset_buffers(self.draw_sky())
         self.draw_parts()
         self._draw_opaque_edges()
         lighting_fx.finish_opaque(self)
@@ -871,53 +944,64 @@ class Renderer:
 
     # -- sky / ground ------------------------------------------------------
 
-    def draw_sky(self, canvas):
+    def draw_sky(self):
         sky = build_sky(self.clock, self.height, self.width, self.lighting.stars)
-        img = lighting_fx.paint_sky(self, sky).convert("RGBA")
-        canvas.paste(img, (0, 0))
+        image = lighting_fx.paint_sky(self, sky)
+        rgba = np.array(image.convert("RGBA"))
         hor = self.horizon_row()
         if hor < self.height:
-            self.fill_ground(canvas, hor)
-        lighting_fx.expose_backdrop(self, canvas)
+            self.fill_ground(rgba, hor)
+        if self.lighting.exposure != 1:
+            canvas = Image.fromarray(rgba)
+            lighting_fx.expose_backdrop(self, canvas)
+            rgba = np.array(canvas)
+        return rgba
 
-    def fill_ground(self, canvas, horizon_row):
+    def fill_ground(self, rgba, horizon_row):
         top = int(max(0, horizon_row))
         h = self.height
         if top >= h:
             return
         _, hor_col = sky_palette(self.clock)
-        ground = mix3((0.32, 0.34, 0.37), hor_col, 0.75 * self.night)
-        d = ImageDraw.Draw(canvas)
-        d.rectangle([0, top, self.width, h], fill=c255(ground))
-        band = 26
-        for i in range(band):
-            y = top + i
-            if y >= h:
-                break
-            f = 1.0 - i / band
-            d.line([(0, y), (self.width, y)], fill=c255(mix3(ground, hor_col, f)), width=1)
-        # ground grid on y=0 plane
-        extent = 60
-        step = 2
-        for x in range(-extent, extent + 1, step):
-            self._grid_line(d, (x, 0.0, -extent), (x, 0.0, extent))
-        for z in range(-extent, extent + 1, step):
-            self._grid_line(d, (-extent, 0.0, z), (extent, 0.0, z))
+        ground = np.array(mix3((0.32, 0.34, 0.37), hor_col, 0.75 * self.night))
+        band = min(h - top, 26)
+        colors = lerp(ground, hor_col, 1 - np.arange(band)[:, None] / 26)
+        rgba[top:top + band, :, :3] = np.rint(colors * 255).astype(np.uint8)[:, None]
+        rgba[top + band:].view(np.uint32).fill(np.array((*c255(ground), 255), np.uint8).view(np.uint32)[0])
+        self._draw_grid(rgba)
 
-    def _grid_line(self, d, a, b):
-        seg = self.clip_segment(a, b)
-        if seg is None:
-            return
-        ca, cb = seg
-        pa = self._project_cs(ca)
-        pb = self._project_cs(cb)
-        depth = (ca[2] + cb[2]) / 2.0
-        fogf = self.fog_factor(depth)
-        alpha = int((1.0 - fogf) * 140.0)
-        if alpha <= 2:
-            return
-        col = (102, 108, 112, alpha)
-        d.line([(pa[0], pa[1]), (pb[0], pb[1])], fill=col, width=1)
+    def _draw_grid(self, rgba):
+        x = np.arange(-60, 61, 2)
+        lines = np.zeros((len(x), 2, 3))
+        lines[:, :, 0] = x[:, None]
+        lines[:, :, 2] = (-60, 60)
+        points = np.concatenate((lines, lines[:, :, ::-1])) - self.cpos
+        axes = np.array([self.right, self.up, self.look])
+        cam = (points[:, :, 0:1] * axes[:, 0] + points[:, :, 1:2] * axes[:, 1] + points[:, :, 2:3] * axes[:, 2])
+        cam = cam[(cam[:, :, 2] >= NEAR).any(axis=1)]
+        rows, ends = np.nonzero(cam[:, :, 2] < NEAR)
+        a, b = cam[rows, 0], cam[rows, 1]
+        t = (NEAR - a[:, 2]) / (b[:, 2] - a[:, 2])
+        cam[rows, ends, :2] = lerp(a[:, :2], b[:, :2], t[:, None])
+        cam[rows, ends, 2] = NEAR
+        scale = cam[:, :, 2] * self.tanHalfV
+        px = (cam[:, :, 0] / (scale * self.aspect) * 0.5 + 0.5) * self.width
+        py = (0.5 - cam[:, :, 1] / scale * 0.5) * self.height
+        xy = np.clip(np.stack([px, py], axis=2), -1e6, 1e6).astype(np.int64)
+        keep = ((xy.max(axis=1) >= 0) & (xy.min(axis=1) < (self.width, self.height))).all(axis=1)
+        for ((x0, y0), (x1, y1)), depth in zip(xy[keep].tolist(), cam[keep, :, 2].mean(axis=1)):
+            if int((1 - self.fog_factor(depth)) * 140) <= 2:
+                continue
+            steep = abs(y1 - y0) > abs(x1 - x0)
+            if steep:
+                x0, y0, x1, y1 = y0, x0, y1, x1
+            target = rgba.swapaxes(0, 1) if steep else rgba
+            xs = np.arange(max(0, min(x0, x1)), min(target.shape[1], max(x0, x1) + 1))
+            length = max(1, abs(x1 - x0))
+            rise = (abs(xs - x0) * abs(y1 - y0) + length // 2) // length
+            ys = y0 + rise if y1 >= y0 else y0 - rise
+            valid = (ys >= 0) & (ys < target.shape[0])
+            target[ys[valid], xs[valid], :3] = (102, 108, 112)
 
     # -- parts -------------------------------------------------------------
 
@@ -986,7 +1070,11 @@ class Renderer:
         return self.face_colors[face]
 
     def _color_faces(self):
-        self.used_faces = used = np.flatnonzero(np.bincount(self.owner.ravel())).tolist()
+        counts = np.bincount(self.owner.ravel())
+        self.used_faces = used = np.flatnonzero(counts).tolist()
+        for batch in self._mesh_batches:
+            self._color_mesh(counts, *batch)
+        self._mesh_batches.clear()
         colors = np.zeros((used[-1] + 1, 4), dtype=np.uint8)
         glows = np.zeros(len(colors), dtype=bool)
         for face in used:
@@ -1200,114 +1288,131 @@ class Renderer:
                                  0.38 * clamp(decal.get("alpha", 1)) * alpha / 255,
                                  bias=0.0002, sort_depth=depth - 1e-4)
 
-    def add_mesh(self, loaded, mesh, pos, size, basis, color, alpha, material, nearby, silhouettes):
-        local, corner_normals = loaded.normalized()
-        signs = np.sign(np.array(mesh.get("scale") or (1, 1, 1), dtype=np.float64))
-        signs[signs == 0] = 1
-        extent = np.array(size) * signs
-        part_right, part_up, part_look = (np.array(v) for v in basis)
-        axes = np.array([part_right, part_up, -part_look])
-        world = np.array(pos) + (local * extent) @ axes
-        if corner_normals is not None:
-            safe = np.where(np.abs(extent) < 1e-6, 1e-6, extent)
-            corner_normals = (corner_normals / safe) @ axes
-        order = [0, 2, 1] if signs.prod() < 0 else [0, 1, 2]
-        world = world[:, order]
-        if corner_normals is not None:
-            corner_normals = corner_normals[:, order]
+    def _mesh_geometry(self, local, pos, extent, axes, mirrored):
+        world = pos + (local * extent) @ axes
+        if mirrored:
+            world = world[:, [0, 2, 1]]
         normal = np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0])
         length = np.linalg.norm(normal, axis=1)
         normal /= np.maximum(length, 1e-12)[:, None]
-        facing = np.einsum("ij,ij->i", normal, world[:, 0] - self.cpos) < 0
-        if loaded.double_sided or mesh.get("doubleSided"):
-            normal[~facing] *= -1
-            if corner_normals is not None:
-                corner_normals[~facing] *= -1
-            facing[:] = True
-        camera = np.array([self.right, self.up, self.look]).T
-        seen = (world - self.cpos) @ camera
-        depth = seen[:, :, 2]
-        keep = facing & (length > 1e-12) & (depth.max(axis=1) >= NEAR)
-        scale = np.maximum(depth, NEAR)
+        back = np.einsum("ij,ij->i", normal, world[:, 0] - self.cpos) >= 0
+        normal[back] *= -1
+        seen = (world - self.cpos) @ np.array([self.right, self.up, self.look]).T
+        return world, normal, length, back, seen
+
+    def _mesh_screen(self, seen):
+        scale = np.maximum(seen[:, :, 2], NEAR)
         x = np.clip((seen[:, :, 0] / (scale * self.tanHalfH) * 0.5 + 0.5) * self.width, -1e6, 1e6)
         y = np.clip((0.5 - seen[:, :, 1] / (scale * self.tanHalfV) * 0.5) * self.height, -1e6, 1e6)
+        return np.stack([x, y, 1.0 / scale], axis=2)
+
+    def add_mesh(self, loaded, mesh, pos, size, basis, color, alpha, material, nearby, silhouettes):
+        local, _ = loaded.normalized()
+        signs = np.sign(np.array(mesh.get("scale") or (1, 1, 1), dtype=np.float64))
+        signs[signs == 0] = 1
+        extent = np.array(size) * signs
+        axes = np.array(basis)
+        axes[2] *= -1
+        transform = (np.array(pos), extent, axes, signs.prod() < 0)
+        world, normal, length, back, seen = self._mesh_geometry(local, *transform)
+        depth = seen[:, :, 2]
+        keep = (length > 1e-12) & (depth.max(axis=1) >= NEAR)
+        if not (loaded.double_sided or mesh.get("doubleSided")):
+            keep &= ~back
+        if not keep.any():
+            return
+        screen = self._mesh_screen(seen)
+        x, y = screen[:, :, 0], screen[:, :, 1]
         whole = depth.min(axis=1) >= NEAR
         keep &= ~(whole & ((x.max(axis=1) < 0) | (x.min(axis=1) >= self.width)
                            | (y.max(axis=1) < 0) | (y.min(axis=1) >= self.height)))
-        screen = np.stack([x, y, 1.0 / scale], axis=2)
-
-        if corner_normals is not None:
-            lengths = np.linalg.norm(corner_normals, axis=2, keepdims=True)
-            corner_normals = np.where(lengths > 1e-9, corner_normals / np.maximum(lengths, 1e-9), normal[:, None, :])
-            flat = np.abs(corner_normals - normal[:, None, :]).max(axis=(1, 2)) < 2e-3
-        else:
-            flat = np.ones(len(world), dtype=bool)
-        shades = loaded.colors.tolist() if loaded.varied else None
-        centers = world.mean(axis=1).tolist()
-        depths = depth.mean(axis=1).tolist()
+        indices = np.flatnonzero(keep)
+        if not len(indices):
+            return
+        triangles = screen[indices]
+        if not whole[indices].all():
+            crossing = np.flatnonzero(~whole[indices])
+            polygons = [self.clip_near(seen[i].tolist()) for i in indices[crossing]]
+            repeats = np.ones(len(indices), dtype=np.int64)
+            repeats[crossing] = [len(poly) - 2 for poly in polygons]
+            indices = np.repeat(indices, repeats)
+            triangles = screen[indices]
+            starts = np.cumsum(repeats) - repeats
+            for start, poly in zip(starts[crossing], polygons):
+                verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in poly]
+                for i in range(len(verts) - 2):
+                    triangles[start + i] = verts[0], verts[i + 1], verts[i + 2]
+        for shapes in silhouettes or ():
+            shapes.extend([tuple(v) for v in triangle] for triangle in triangles.tolist())
+        if alpha >= 255:
+            first = self._face_id(0)
+            self._raster_batch(triangles, first + indices, normal[indices] if self.highlight_geom else None)
+            self._mesh_batches.append((first, loaded, color, material, nearby, transform))
+            return
         emissive = material in ("Neon", "Glow")
-        batch, batch_faces, batch_normals = [], [], []
-        for number in np.flatnonzero(keep).tolist():
+        for number, triangle in zip(indices, triangles.tolist()):
             n = tuple(normal[number].tolist())
-            base = tuple(shades[number]) if shades else color
-            smooth = not (flat[number] or emissive)
-            if whole[number]:
-                triangles = [screen[number]]
-            else:
-                polygon = self.clip_near(seen[number].tolist())
-                if len(polygon) < 3:
-                    continue
-                verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in polygon]
-                triangles = [np.array([verts[0], verts[i], verts[i + 1]]) for i in range(1, len(verts) - 1)]
-                smooth = False
-            for shapes in silhouettes or ():
-                shapes.extend([tuple(v) for v in triangle.tolist()] for triangle in triangles)
-            average = max(NEAR, depths[number])
-            if alpha >= 255:
-                face = self._face_id(number)
-                self.faces[face] = base, n, material, world[number].tolist(), nearby, average
-                if smooth:
-                    corners = [self._opaque_shade(base, tuple(corner_normals[number, i].tolist()), material,
-                                                  tuple(world[number, i].tolist()), nearby, max(NEAR, float(depth[number, i])))
-                               for i in range(3)]
-                    plane = self._color_plane(screen[number], corners)
-                    if plane is None:
-                        smooth = False
-                    else:
-                        self.gradients[face] = plane
-                        self.face_colors[face] = corners[0]
-                if not smooth:
-                    self.face_colors[face] = self._opaque_shade(base, n, material, tuple(centers[number]), nearby, average)
-                if emissive:
-                    self.glowing.add(face)
-                for triangle in triangles:
-                    batch.append(triangle)
-                    batch_faces.append(face)
-                    batch_normals.append(n)
-            else:
-                col = self._shade(base, n, material, tuple(centers[number]), nearby, average)
-                for triangle in triangles:
-                    verts = [tuple(v) for v in triangle.tolist()]
-                    self.trans_faces.append((average, "poly", (verts, col, alpha, None, None, emissive, self.part_index, n)))
-        if batch:
-            self._raster_batch(np.array(batch), np.array(batch_faces, dtype=np.int64), batch_normals)
+            base = tuple(loaded.colors[number].tolist()) if loaded.varied else color
+            average = max(NEAR, float(depth[number].mean()))
+            center = tuple(world[number].mean(axis=0).tolist())
+            col = self._shade(base, n, material, center, nearby, average)
+            verts = [tuple(v) for v in triangle]
+            self.trans_faces.append((average, "poly", (verts, col, alpha, None, None, emissive, self.part_index, n)))
 
-    @staticmethod
-    def _color_plane(verts, colors):
-        (x0, y0), (x1, y1), (x2, y2) = verts[:, :2].tolist()
-        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
-        if abs(area) < 1.0:
-            return None
-        plane = []
-        for c0, c1, c2 in zip(*colors):
-            a = ((c1 - c0) * (y2 - y0) - (c2 - c0) * (y1 - y0)) / area
-            b = ((c2 - c0) * (x1 - x0) - (c1 - c0) * (x2 - x0)) / area
-            plane.append((a, b, c0 - a * x0 - b * y0, min(c0, c1, c2), max(c0, c1, c2)))
-        return plane
+    def _color_mesh(self, counts, first, loaded, color, material, nearby, transform):
+        visible = np.flatnonzero(counts[first:first + len(loaded.triangles)])
+        if not len(visible):
+            return
+        faces = (first + visible).tolist()
+        base = loaded.colors[visible] if loaded.varied else np.broadcast_to(color, (len(faces), 3))
+        local, corner_normals = loaded.normalized()
+        points, normals, _, back, seen = self._mesh_geometry(local[visible], *transform)
+        depths = seen[:, :, 2]
+        averages = np.maximum(NEAR, depths.mean(axis=1))
+        for face, rgb, n, tri, avg in zip(faces, base.tolist(), normals.tolist(), points.tolist(), averages.tolist()):
+            self.faces[face] = tuple(rgb), tuple(n), material, tri, nearby, avg
+
+        smooth = np.zeros(len(faces), dtype=bool)
+        if material in ("Neon", "Glow"):
+            self.glowing.update(faces)
+        elif corner_normals is not None:
+            _, extent, axes, mirrored = transform
+            safe = np.where(np.abs(extent) < 1e-6, 1e-6, extent)
+            corners = (corner_normals[visible] / safe) @ axes
+            if mirrored:
+                corners = corners[:, [0, 2, 1]]
+            corners[back] *= -1
+            lengths = np.linalg.norm(corners, axis=2, keepdims=True)
+            corners = np.where(lengths > 1e-9, corners / np.maximum(lengths, 1e-9), normals[:, None, :])
+            verts = self._mesh_screen(seen)[:, :, :2]
+            u, v = verts[:, 1] - verts[:, 0], verts[:, 2] - verts[:, 0]
+            area = u[:, 0] * v[:, 1] - v[:, 0] * u[:, 1]
+            flat = np.abs(corners - normals[:, None]).max(axis=(1, 2)) < 2e-3
+            smooth = (depths.min(axis=1) >= NEAR) & (np.abs(area) >= 1) & ~flat
+
+        flat = ~smooth
+        colors = np.empty((len(faces), 3), dtype=np.uint8)
+        if flat.any():
+            colors[flat] = self._opaque_shade_batch(base[flat], normals[flat], material, points[flat].mean(axis=1),
+                                                    nearby, averages[flat])
+        if smooth.any():
+            rgb = self._opaque_shade_batch(np.repeat(base[smooth], 3, axis=0), corners[smooth].reshape(-1, 3),
+                                           material, points[smooth].reshape(-1, 3), nearby, depths[smooth].ravel())
+            rgb = rgb.reshape(-1, 3, 3).astype(np.float64)
+            colors[smooth] = rgb[:, 0]
+            delta1, delta2 = rgb[:, 1] - rgb[:, 0], rgb[:, 2] - rgb[:, 0]
+            u, v, area = u[smooth], v[smooth], area[smooth, None]
+            a = (delta1 * v[:, 1:2] - delta2 * u[:, 1:2]) / area
+            b = (delta2 * u[:, 0:1] - delta1 * v[:, 0:1]) / area
+            c = rgb[:, 0] - a * verts[smooth, 0, 0:1] - b * verts[smooth, 0, 1:2]
+            planes = np.stack((a, b, c, rgb.min(axis=1), rgb.max(axis=1)), axis=2)
+            self.gradients.update(zip((first + visible[smooth]).tolist(), planes))
+        self.face_colors.update(zip(faces, map(tuple, colors.tolist())))
 
     def _raster_batch(self, triangles, faces, normals=None):
         if self.highlight_geom:
-            for (v0, v1, v2), face, normal in zip(triangles.tolist(), faces.tolist(), normals or [None] * len(faces)):
+            normals = normals if normals is not None else [None] * len(faces)
+            for (v0, v1, v2), face, normal in zip(triangles.tolist(), faces.tolist(), normals):
                 self._raster_tri_opaque(v0, v1, v2, face, normal)
             return
         x, y, w = triangles[:, :, 0], triangles[:, :, 1], triangles[:, :, 2]
@@ -1315,37 +1420,37 @@ class Renderer:
         triangles = np.where((area < 0)[:, None, None], triangles[:, [0, 2, 1]], triangles)
         area = np.abs(area)
         x, y, w = triangles[:, :, 0], triangles[:, :, 1], triangles[:, :, 2]
-        minx = np.maximum(0, np.floor(x.min(axis=1))).astype(np.int64)
-        maxx = np.minimum(self.width - 1, np.ceil(x.max(axis=1))).astype(np.int64)
-        miny = np.maximum(0, np.floor(y.min(axis=1))).astype(np.int64)
-        maxy = np.minimum(self.height - 1, np.ceil(y.max(axis=1))).astype(np.int64)
+        minx = np.maximum(0, np.ceil(x.min(axis=1) - 0.5 - EDGE_EPSILON)).astype(np.int64)
+        maxx = np.minimum(self.width - 1, np.floor(x.max(axis=1) - 0.5 + EDGE_EPSILON)).astype(np.int64)
+        miny = np.maximum(0, np.ceil(y.min(axis=1) - 0.5 - EDGE_EPSILON)).astype(np.int64)
+        maxy = np.minimum(self.height - 1, np.floor(y.max(axis=1) - 0.5 + EDGE_EPSILON)).astype(np.int64)
         shown = (area >= 1e-4) & (minx <= maxx) & (miny <= maxy)
         boxes = np.where(shown, (maxx - minx + 1) * (maxy - miny + 1), 0)
         for i in np.flatnonzero(boxes > SMALL_TRIANGLE).tolist():
             self._raster_tri_opaque(*triangles[i].tolist(), int(faces[i]))
         small = np.flatnonzero((boxes > 0) & (boxes <= SMALL_TRIANGLE))
-        for start in range(0, len(small), 20000):
-            group = small[start:start + 20000]
+        for start in range(0, len(small), 2048):
+            group = small[start:start + 2048]
             counts = boxes[group]
             which = np.repeat(group, counts)
             step = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
             width = (maxx - minx + 1)[which]
             col, row = minx[which] + step % width, miny[which] + step // width
             px, py = col + 0.5, row + 0.5
-            (x0, x1, x2), (y0, y1, y2), (w0, w1, w2) = x[which].T, y[which].T, w[which].T
+            (x0, x1, x2), (y0, y1, y2) = x[which].T, y[which].T
             e0 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
             e1 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
             e2 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
-            inside = (e0 >= 0) & (e1 >= 0) & (e2 >= 0)
-            invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area[which])).astype(np.float32)[inside]
-            pixel, face = (row * self.width + col)[inside], faces[which][inside]
-            best = np.lexsort((face, -invz, pixel))
-            best = best[np.r_[True, pixel[best][1:] != pixel[best][:-1]]] if best.size else best
-            pixel, invz, face = pixel[best], invz[best], face[best]
+            inside = np.flatnonzero((e0 >= -EDGE_EPSILON) & (e1 >= -EDGE_EPSILON) & (e2 >= -EDGE_EPSILON))
+            which = which[inside]
+            w0, w1, w2 = w[which].T
+            invz = ((e0[inside] * w0 + e1[inside] * w1 + e2[inside] * w2) * (1.0 / area[which])).astype(np.float32)
+            pixel = row[inside] * self.width + col[inside]
             zbuf, owner = self.zbuf.reshape(-1), self.owner.reshape(-1)
-            wins = (invz > zbuf[pixel]) | ((invz == zbuf[pixel]) & (owner[pixel] > face))
-            zbuf[pixel[wins]] = invz[wins]
-            owner[pixel[wins]] = face[wins]
+            owner[pixel[invz > zbuf[pixel]]] = np.iinfo(owner.dtype).max
+            np.maximum.at(zbuf, pixel, invz)
+            wins = invz == zbuf[pixel]
+            np.minimum.at(owner, pixel[wins], faces[which[wins]])
 
     @staticmethod
     def _face_center(world):
@@ -1444,10 +1549,10 @@ class Renderer:
             area = -area
         if area < 1e-4:
             return
-        minx = max(0, int(math.floor(min(x0, x1, x2))))
-        maxx = min(self.width - 1, int(math.ceil(max(x0, x1, x2))))
-        miny = max(0, int(math.floor(min(y0, y1, y2))))
-        maxy = min(self.height - 1, int(math.ceil(max(y0, y1, y2))))
+        minx = max(0, math.ceil(min(x0, x1, x2) - 0.5 - EDGE_EPSILON))
+        maxx = min(self.width - 1, math.floor(max(x0, x1, x2) - 0.5 + EDGE_EPSILON))
+        miny = max(0, math.ceil(min(y0, y1, y2) - 0.5 - EDGE_EPSILON))
+        maxy = min(self.height - 1, math.floor(max(y0, y1, y2) - 0.5 + EDGE_EPSILON))
         if minx > maxx or miny > maxy:
             return
         if not self.highlight_geom and (maxx - minx + 1) * (maxy - miny + 1) <= SMALL_TRIANGLE:
@@ -1471,7 +1576,7 @@ class Renderer:
                 right = min(maxx, left + TILE_WIDTH - 1)
                 for dx, dy, ex, ey in edges:
                     if (max(dx * (top + 0.5 - ey), dx * (bottom + 0.5 - ey))
-                            < min(dy * (left + 0.5 - ex), dy * (right + 0.5 - ex))):
+                            < min(dy * (left + 0.5 - ex), dy * (right + 0.5 - ex)) - EDGE_EPSILON):
                         break
                 else:
                     yield left, right, top, bottom
@@ -1488,7 +1593,7 @@ class Renderer:
             inside = False
             for c0, c1, c2 in columns:
                 i += 1
-                if r0 >= c0 and r1 >= c1 and r2 >= c2:
+                if r0 >= c0 - EDGE_EPSILON and r1 >= c1 - EDGE_EPSILON and r2 >= c2 - EDGE_EPSILON:
                     inside = True
                     invz = ((r0 - c0) * w0 + (r1 - c1) * w1 + (r2 - c2) * w2) * scale
                     before = zbuf[i]
@@ -1508,10 +1613,16 @@ class Renderer:
         e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
         e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
         e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
-        mask = (e0 >= 0.0) & (e1 >= 0.0) & (e2 >= 0.0)
+        mask = (e0 >= -EDGE_EPSILON) & (e1 >= -EDGE_EPSILON) & (e2 >= -EDGE_EPSILON)
         if not mask.any():
             return
-        invz = ((e0 * w0 + e1 * w1 + e2 * w2) * (1.0 / area)).astype(np.float32)
+        e0 *= w0
+        e1 *= w1
+        e2 *= w2
+        e0 += e1
+        e0 += e2
+        e0 *= 1.0 / area
+        invz = e0.astype(np.float32)
         subz = self.zbuf[miny:maxy + 1, minx:maxx + 1]
         owner = self.owner[miny:maxy + 1, minx:maxx + 1]
         vis = self._nearer(mask, invz, subz, owner, face)
@@ -1605,34 +1716,34 @@ class Renderer:
         keep &= t0 <= t1
         xa, ya, wa = x0 + t0 * dx, y0 + t0 * dy, w0 + t0 * (w1 - w0)
         xb, yb, wb = x0 + t1 * dx, y0 + t1 * dy, w0 + t1 * (w1 - w0)
-        segments = np.stack([xa, ya, wa, xb - xa, yb - ya, wb - wa], axis=1)[keep]
-        slopes = table[keep, 6:10]
+        sx, sy, sw, ddx, ddy, ddw = (v[keep] for v in (xa, ya, wa, xb - xa, yb - ya, wb - wa))
+        dw_dx, dw_dy, min_w, max_w = table[keep, 6:10].T.copy()
         faces = table[keep, 10].astype(np.int64)
         colors = np.zeros((int(table[:, 10].max()) + 1, 4), dtype=np.uint8)
-        steps = np.maximum(1, np.ceil(np.maximum(np.abs(segments[:, 3]), np.abs(segments[:, 4])) * 1.5)).astype(np.int64)
+        steps = np.maximum(1, np.ceil(np.maximum(np.abs(ddx), np.abs(ddy)) * 1.5)).astype(np.int64)
+        delta = 1.0 / steps
         ends = np.cumsum(steps + 1)
         first = 0
-        while first < len(segments):
+        while first < len(steps):
             done = ends[first - 1] if first else 0
             last = max(first + 1, int(np.searchsorted(ends, done + 500_000, side="right")))
             n = steps[first:last]
             edge = np.repeat(np.arange(first, last), n + 1)
             k = np.arange(len(edge)) - np.repeat(ends[first:last] - (n + 1) - done, n + 1)
-            t = k * (1.0 / steps[edge])
+            t = k * delta[edge]
             t[ends[first:last] - done - 1] = 1.0
-            sx, sy, sw, ddx, ddy, ddw = segments[edge].T
-            dw_dx, dw_dy, min_w, max_w = slopes[edge].T
-            ex, ey, ew = sx + ddx * t, sy + ddy * t, sw + ddw * t
+            ex, ey, ew = sx[edge] + ddx[edge] * t, sy[edge] + ddy[edge] * t, sw[edge] + ddw[edge] * t
             px = np.clip(ex.astype(np.int32), 0, self.width - 1)
             py = np.clip(ey.astype(np.int32), 0, self.height - 1)
-            iw_c = np.minimum(max_w, np.maximum(
-                min_w, ew + dw_dx * (px + 0.5 - ex) + dw_dy * (py + 0.5 - ey))).astype(np.float32)
-            vis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf[py, px]
+            iw_c = np.minimum(max_w[edge], np.maximum(
+                min_w[edge], ew + dw_dx[edge] * (px + 0.5 - ex) + dw_dy[edge] * (py + 0.5 - ey))).astype(np.float32)
+            pixel = py * self.width + px
+            vis = (iw_c * np.float32(1.00005) + np.float32(1e-9)) >= self.zbuf.ravel()[pixel]
             shown = faces[edge[vis]]
             for face in np.flatnonzero(np.bincount(shown)).tolist():
                 colors[face] = (*darker(self._face_color(face)), 255)
             # Where edges share a pixel the last one wins, as when they were drawn one by one.
-            self.rgba[py[vis], px[vis]] = colors[shown]
+            self.rgba.view(np.uint32).reshape(-1)[pixel[vis]] = colors.view(np.uint32).ravel()[shown]
             first = last
 
     def _raster_poly_alpha(self, verts, col, alpha, outline, slope=None, emissive=False,
@@ -2547,6 +2658,12 @@ class ViewportRenderer(Renderer):
             return base01
         diffuse = max(0.0, sum(a * b for a, b in zip(n, self.sun)))
         return tuple(clamp(base01[i] * (self.ambient[i] + self.light_color[i] * diffuse)) for i in range(3))
+
+    def lit_color_batch(self, base01, normals, material, positions=None, nearby=None):
+        if material in ("Neon", "Glow"):
+            return base01
+        diffuse = np.maximum(0, normals @ self.sun)
+        return np.clip(base01 * (self.ambient + diffuse[:, None] * self.light_color), 0, 1)
 
     def image(self):
         self._reset_buffers(np.zeros((self.height, self.width, 4), dtype=np.uint8))
