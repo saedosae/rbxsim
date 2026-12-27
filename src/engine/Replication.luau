@@ -357,6 +357,7 @@ function Replication:join(client)
 		local src=item.obj
 		client.fresh[src]=nil
 		item.props,item.tags,item.attrs,item.moves=table.clone(src.__props),src:GetTags(),src:GetAttributes(),rawget(src,"__moves")
+		item.editable,item.meshBounds=cloneEditable(src)
 	end
 	arrive(client,trees)
 	client.game.PlaceId,client.game.GameId=server.game.PlaceId,server.game.GameId

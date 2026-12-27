@@ -121,7 +121,7 @@ return function(t)
 	-----------------------------------------------------------------------
 	-- Animation: loop boundary marker double-fire (BUG, board finding 11)
 	-----------------------------------------------------------------------
-	t.test("stress/anim: marker at loop boundary (time 0) fires N+1 times for N cycles", function()
+	t.test("stress/anim: marker at loop boundary (time 0) fires once per cycle", function()
 		local ctx = makeCtx()
 		local rig, root, joints = makeRig(ctx, nil, { "Arm" })
 		local controller = Instance.new("AnimationController", ctx)
@@ -139,14 +139,11 @@ return function(t)
 		Instance.stepAnimations(ctx, 2.0)
 		t.eq(loops, 2, "exactly 2 loop cycles")
 		t.eq(#markerMid, 2, "mid-clip marker fires once per cycle")
-		t.eq(#marker0, 3, "BUG: boundary marker fires N+1=3 times for N=2 cycles (board finding 11)")
-		t.eq(#reached, 7, "BUG: 7 keyframe-reached events for 2 cycles (Start fires 3x)")
+		t.eq(#marker0, 2, "boundary marker fires once per cycle")
+		t.eq(#reached, 6, "6 keyframe-reached events for 2 cycles")
 	end)
 
-	-----------------------------------------------------------------------
-	-- Animation: negative speed looping skips all events (BUG, board finding 12)
-	-----------------------------------------------------------------------
-	t.test("stress/anim: negative Speed looping drops all keyframe/marker events", function()
+	t.test("stress/anim: negative Speed looping fires backward keyframe and marker events", function()
 		local ctx = makeCtx()
 		local rig, root, joints = makeRig(ctx, nil, { "Arm" })
 		local controller = Instance.new("AnimationController", ctx)
@@ -164,10 +161,10 @@ return function(t)
 		track:AdjustSpeed(-1)
 		track.TimePosition = 1
 		Instance.stepAnimations(ctx, 2.0)
-		t.eq(#m0, 0, "BUG: 0 backward markers fired (board finding 12)")
-		t.eq(#mMid, 0, "BUG: 0 backward mid markers fired")
-		t.eq(loops, 1, "BUG: only 1 DidLoop for 2 backward cycles")
-		t.ok(track.TimePosition >= 0 and track.TimePosition < 1e-6, "TimePosition wraps to 0")
+		t.eq(#m0, 2, "backward start markers fire once per cycle")
+		t.eq(#mMid, 2, "backward mid markers fire once per cycle")
+		t.eq(loops, 2, "DidLoop fires once per backward cycle")
+		t.ok(track.TimePosition >= 0 and track.TimePosition <= 1 + 1e-6, "TimePosition stays in clip range")
 	end)
 
 	-----------------------------------------------------------------------
@@ -452,8 +449,8 @@ return function(t)
 		t1:Play(0)
 		t2:Play(0)
 		Instance.stepAnimations(ctx, 0.5)
-		t.eq(m1.Transform.Position.Y, 0, "BUG: first same-named joint is never driven (board finding 23)")
-		t.ok(m2.Transform.Position.Y > 0, "last same-named joint is driven with the blended pose")
+		t.ok(m1.Transform.Position.Y > 0, "first same-named joint is driven with the blended pose")
+		t.near(m1.Transform.Position.Y, m2.Transform.Position.Y, 1e-4, "both same-named joints receive the blended pose")
 	end)
 
 	-----------------------------------------------------------------------

@@ -1586,7 +1586,15 @@ local function applyRig(ctx, rig)
 		if node.__className == "Motor6D" or node.__className == "AnimationConstraint" then
 			local attachment = node.__props.Attachment1
 			local part1 = if attachment then attachment.Parent else node.__props.Part1
-			if part1 then joints[part1.__props.Name] = node end
+			if part1 then
+				local name = part1.__props.Name
+				local bucket = joints[name]
+				if bucket then
+					table.insert(bucket, node)
+				else
+					joints[name] = { node }
+				end
+			end
 		end
 	end
 	local best = {}
@@ -1609,9 +1617,11 @@ local function applyRig(ctx, rig)
 	end
 	local driven = {}
 	for partName, entry in best do
-		local joint = joints[partName]
-		driven[joint] = true
-		pose(joint, CF.identity:Lerp(entry.cf, math.min(1, entry.weight)))
+		local blended = CF.identity:Lerp(entry.cf, math.min(1, entry.weight))
+		for _, joint in joints[partName] do
+			driven[joint] = true
+			pose(joint, blended)
+		end
 	end
 	for joint in previous do
 		if not driven[joint] and not joint.__destroyed then
