@@ -148,6 +148,82 @@ def test_shadow_edges_hold_still_when_the_camera_moves():
     assert len(maps) >= 3 and np.allclose(maps, np.rint(maps), atol=1e-4)
 
 
+def test_batched_shading_matches_the_face_shader():
+    rng = np.random.default_rng(5)
+    lamps = [{"kind": kind, "pos": [x, 5, -4], "dir": [0, -1, 0], "angle": 90, "color": [1, 0.5, x / 9 + 0.5],
+              "range": 14, "brightness": 2} for x in (-4, 0, 4) for kind in ("PointLight", "SpotLight", "SurfaceLight")]
+    parts = [world_floor()] + [
+        part((x, 2, z), (2, 3, 2), tuple(rng.uniform(0, 1, 3)), shape=shape, material=material)
+        for x, z, shape, material in zip(rng.uniform(-9, 9, 24), rng.uniform(-14, 2, 24),
+                                         ("Block", "Ball", "Wedge", "Cylinder") * 6, ("Metal", "Grass", "Neon") * 8)]
+    haze = {"density": 0.4, "offset": 0, "haze": 1, "glare": 0}
+    for clock, extra in ((14, {}), (6.5, {"exposureCompensation": 1}), (15, {"atmosphere": haze}),
+                         (15, {"fogEnd": 40, "fogColor": [0, 1, 0]})):
+        r, _ = draw(parts, lighting(clock, globalShadows=True, **extra), lamps)
+        entries = [entry for entry in [*r.faces.values(), *(ball[0] for ball in r.lighting.balls.values())]
+                   if entry[2] != "Neon"]
+        centers = [r._face_center(entry[3]) if isinstance(entry[3][0], (tuple, list)) else entry[3] for entry in entries]
+        base, normals, _, _, nearby, depth = zip(*entries)
+        batch = lighting_fx._sunless_colors(r, np.array(base), np.array(normals), np.array(centers), nearby, depth)
+        r.sun_visible = 0.0
+        single = [r._opaque_shade(*entry[:3], center, *entry[4:]) for entry, center in zip(entries, centers)]
+        assert len(entries) > 40 and np.abs(batch - np.array(single)).max() <= 1, clock
+
+
+def test_shadow_map_matches_a_per_texel_raster():
+    rng = np.random.default_rng(2)
+    prims = np.zeros((90, 10))
+    prims[:, :3] = rng.uniform((-5, -5, 0), (45, 35, 20), (90, 3))
+    prims[:, 3:9] = rng.uniform(-14, 14, (90, 6))
+    prims[:, 9] = np.arange(90) % 3
+    balls = prims[:, 9] == lighting_fx.BALL
+    width = rng.uniform(1, 12, balls.sum())
+    prims[balls, 3:9] = 0
+    prims[balls, 3], prims[balls, 5], prims[balls, 7] = width, width, width
+    prims[:3, 3:9] = np.array([[90, 0, 1, 0, 90, 2], [120, 0, 3, 0, 120, 1], [90, 0, 9, 0, 90, 0]])
+    prims[:3, :2] = -8
+    x, y = np.arange(40) + 0.5, np.arange(30)[:, None] + 0.5
+    expected = np.full((30, 40), -np.inf)
+    for u, v, h, au, av, ah, bu, bv, bh, kind in prims:
+        det = au * bv - av * bu
+        s, t = (bv * (x - u) - bu * (y - v)) / det, (au * (y - v) - av * (x - u)) / det
+        inside, height = (s >= 0) & (t >= 0) & (s <= 1) & (t <= 1), h + s * ah + t * bh
+        if kind == lighting_fx.TRIANGLE:
+            inside &= s + t <= 1
+        elif kind == lighting_fx.BALL:
+            bulge = 1 - (2 * s - 1) ** 2 - (2 * t - 1) ** 2
+            inside, height = bulge >= 0, h + np.sqrt(np.maximum(bulge, 0)) * ah
+        expected = np.where(inside, np.maximum(expected, height), expected)
+    for large in (lighting_fx.LARGE_PRIMITIVE, 100):
+        kept, lighting_fx.LARGE_PRIMITIVE = lighting_fx.LARGE_PRIMITIVE, large
+        try:
+            depth = lighting_fx._raster_depth(prims, 40, 30)
+        finally:
+            lighting_fx.LARGE_PRIMITIVE = kept
+        assert np.array_equal(np.isfinite(depth), np.isfinite(expected))
+        assert np.allclose(depth[np.isfinite(depth)], expected[np.isfinite(depth)], atol=1e-3)
+
+
+def test_effect_layers_stretch_like_pillow():
+    rng = np.random.default_rng(4)
+    for small, size in (((160, 90), (640, 360)), ((83, 54), (333, 217)), ((1, 1), (5, 6)), ((341, 192), (1366, 768))):
+        image = Image.fromarray(rng.integers(0, 256, (small[1], small[0], 3), dtype=np.uint8))
+        expected = np.asarray(image.resize(size, Image.Resampling.BILINEAR)).astype(int)
+        layer, buffers = lighting_fx.Stretched(image, *size), np.empty((2, lighting_fx.STRIP, size[0]), np.float32)
+        for y0, y1 in lighting_fx._strips(size[1]):
+            rows = layer.rows(y0, y1, 1, *buffers[:, :y1 - y0])
+            assert np.abs(rows - expected[y0:y1, :, 1]).max() <= 1, size
+
+
+def test_effects_reach_every_pixel_of_an_odd_viewport():
+    light = lighting(15, globalShadows=True, bloom={"intensity": 1, "size": 20, "threshold": 0.2},
+                     sunRays={"intensity": 0.5, "spread": 0.7}, colorCorrection={"brightness": -1, "contrast": -1},
+                     atmosphere={"density": 0.5, "offset": 0, "haze": 2, "glare": 2})
+    for size in ((333, 217), (130, 70), (641, 361)):
+        flat = draw(crowd(), light, size=size)[1]
+        assert flat.shape == (size[1], size[0], 3) and np.ptp(flat) == 0, size
+
+
 def packed(parts):
     rows = np.array([[*p["pos"], *p["size"], *p["right"], *p["up"], *p["look"], *p["color"], p["transparency"],
                       PACKED_SHAPES.index(p["shape"]), 0, i] for i, p in enumerate(parts)], dtype=np.float64)
