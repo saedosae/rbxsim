@@ -102,7 +102,10 @@ local function sampleParticlePeak(world)
 end
 local promptInput
 -- What moves a rig's other parts when a local script writes it.
-local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=true}
+local jointInputs={C0=true,C1=true,Transform=true,Part0=true,Part1=true,Enabled=true,Attachment0=true,Attachment1=true,IsKinematic=true}
+local function isJoint(obj)
+	return obj:IsA("JointInstance") or obj:IsA("WeldConstraint") or obj.__className=="AnimationConstraint"
+end
 local placed={CFrame=true,Position=true,Orientation=true,Rotation=true}
 -- True for a write the server sent. A listener on the same instance may write inside it: that is local.
 local function arriving(ctx,obj,key,value)
@@ -177,11 +180,14 @@ local function newVM(world,role,id)
 		end
 		if kind=="create" and obj.__className=="ProximityPrompt" then ctx.prompts[obj]=true end
 		if role=="client" then
-			if kind=="create" and (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
+			if kind=="create" and isJoint(obj) then
 				ctx.joints[obj]=true
-				if not ctx.receiving then ctx.jointsChanged=true end
+				if not ctx.receiving then ctx.jointsChanged,ctx._animDirty=true,true end
 			end
-			if kind=="prop" and obj.__className=="Camera" then
+			if kind=="parent" and ctx.workspace and not rawget(obj,"__replicated") then
+				local index=rawget(ctx.workspace,"__physicsIndex")
+				if ctx.joints[obj] or (index and index.linked[obj]) then ctx._animDirty=true end
+			elseif kind=="prop" and obj.__className=="Camera" then
 				-- A game script's CFrame lasts until the default camera next runs, as in Roblox. A scenario's
 				-- pins the camera until CameraType or CameraSubject is set.
 				if key=="CFrame" then
@@ -193,16 +199,21 @@ local function newVM(world,role,id)
 			elseif kind=="prop" and obj==vm.player and (key=="CameraMinZoomDistance" or key=="CameraMaxZoomDistance") then
 				-- The zoom stays where a limit pushed it after the limit loosens.
 				vm.cameraZoom=math.max(obj.CameraMinZoomDistance,math.min(vm.cameraZoom,obj.CameraMaxZoomDistance))
-			elseif kind=="prop" and (placed[key] or jointInputs[key]) and not arriving(ctx,obj,key,value) then
-				if placed[key] then
+			elseif kind=="prop" and (placed[key] or jointInputs[key]) then
+				if arriving(ctx,obj,key,value) then
+					if ctx.jointsChanged then
+						local index=rawget(ctx.workspace,"__physicsIndex")
+						if ctx.joints[obj] or (index and (index.jointed[obj] or index.linked[obj])) then ctx._animDirty=true end
+					end
+				elseif placed[key] then
 					-- A local move holds until a server move this client had not seen yet: see promptUsable.
 					if walked(obj,key,value,old) then rawset(obj,"__movedAfter",rawget(obj,"__moves") or 0) end
 					local index=rawget(ctx.workspace,"__physicsIndex")
 					if not index then ctx.moved[obj]=true
-					elseif index.pendingCount>0 or index.jointed[obj] then ctx._animDirty=true end
-				elseif (obj:IsA("JointInstance") or obj:IsA("WeldConstraint")) then
+					elseif index.pendingCount>0 or index.jointed[obj] or index.linked[obj] then ctx._animDirty=true end
+				elseif isJoint(obj) then
 					-- The server keeps sending its own pose for these parts, so solve from now on.
-					ctx.jointsChanged=true
+					ctx.jointsChanged,ctx._animDirty=true,true
 				end
 			end
 		end
@@ -516,7 +527,7 @@ function World:_spawn(player)
 	pack.Parent=player
 	cloneChildren(self.server.services.StarterPack,pack)
 	cloneChildren(player.StarterGear,pack)
-	local char=Services.character(self.server.ctx,player.Name)
+	local char=Services.character(self.server.ctx,player.Name,self.opts)
 	cloneChildren(self.server.services.StarterPlayer.StarterCharacterScripts,char)
 	self.replication:resetGui(player)
 	local outer=self.midway
@@ -976,8 +987,20 @@ local function movedJoint(ctx)
 		if joint.__destroyed then ctx.joints[joint]=nil continue end
 		local props=joint.__props
 		if moved[props.Part0] or moved[props.Part1] then return true end
+		if joint.__className=="AnimationConstraint" then
+			local a,b=Physics.jointEndpoints(joint)
+			if moved[a] or moved[b] or moved[props.Attachment0] or moved[props.Attachment1] then return true end
+		end
 	end
 	return false
+end
+
+local function solveClientJoints(client,advanceTracks)
+	local ctx=client.ctx
+	if not (ctx._animDirty or movedJoint(ctx) or (advanceTracks and ctx.activeAnimTracks and #ctx.activeAnimTracks>0)) then return end
+	table.clear(ctx.moved)
+	client.physics:_solveJoints(client.physics:_jointIndex(client.workspace))
+	ctx._animDirty=false
 end
 
 -- ProximityPrompt: which prompts a player sees, and holding their key or button.
@@ -1209,15 +1232,7 @@ function World:step(dt)
 	self.midway=false
 	finish("schedulerMs")
 	self.replication:flush()
-	-- Solve joints after server CFrames arrive: while something animates, after a local change, and
-	-- always for joints this client made or changed. Replicated rigs at rest are already in place.
-	for _,client in self.clients do
-		local ctx=client.ctx
-		if ctx._animDirty or ctx.jointsChanged or movedJoint(ctx) or (ctx.activeAnimTracks and #ctx.activeAnimTracks>0) then
-			client.physics:_solveJoints(client.physics:_jointIndex(client.workspace))
-			ctx._animDirty=false
-		end
-	end
+	for _,client in self.clients do solveClientJoints(client,true) end
 	for _,client in self.clients do stepPrompts(client) end
 	local now=self.scheduler.now
 	self.server.particles:step(self.server.workspace,dt,now)
@@ -1246,6 +1261,7 @@ function World:step(dt)
 	self.scheduler:flushDeferred()
 	for _,client in self:getClients() do Instance.stepDeaths(client.ctx) end
 	self.scheduler:flushDeferred()
+	for _,client in self.clients do solveClientJoints(client,false) end
 	finish("schedulerMs")
 	p.maxFrameGetDescendants=math.max(p.maxFrameGetDescendants,p.getDescendants-calls)
 	if not self.booted then self.bootCalls=p.getDescendants end

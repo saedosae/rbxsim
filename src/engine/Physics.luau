@@ -668,6 +668,124 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 	}
 end
 
+local function support(cf,half,shape,axis)
+	local d = cf:VectorToObjectSpace(axis)
+	local x,y,z = math.sign(d.X)*half.X,math.sign(d.Y)*half.Y,math.sign(d.Z)*half.Z
+	if shape == "Cylinder" then
+		local length = math.sqrt(d.Y*d.Y+d.Z*d.Z)
+		local scale = if length > EPS then math.min(half.Y,half.Z)/length else 0
+		y,z = d.Y*scale,d.Z*scale
+	elseif shape == "Wedge" and y*half.Z > z*half.Y then
+		local sign = math.sign(d.Y*half.Y+d.Z*half.Z)
+		y,z = sign*half.Y,sign*half.Z
+	end
+	return cf:VectorToWorldSpace(Vector3.new(x,y,z))
+end
+
+local function closestSimplex(points)
+	local dist, closest, contact, keep = INF
+	local function consider(p,q,a,b,c)
+		local d = p:Dot(p)
+		if d < dist then
+			dist,closest,contact,keep = d,p,q,{a,b,c}
+		end
+	end
+	local enclosed = #points == 4
+	for i,a in points do
+		consider(a.p,a.q,a)
+		for j = i+1,#points do
+			local b = points[j]
+			local edge = b.p-a.p
+			local length2 = edge:Dot(edge)
+			if length2 < EPS*EPS then enclosed = false continue end
+			local t = -edge:Dot(a.p)/length2
+			if t > 0 and t < 1 then consider(a.p+edge*t,a.q:Lerp(b.q,t),a,b) end
+			for k = j+1,#points do
+				local c = points[k]
+				local side = c.p-a.p
+				local n = edge:Cross(side)
+				local area = n:Dot(n)
+				if area < EPS*EPS then enclosed = false continue end
+				if enclosed and n:Dot(a.p)*n:Dot(points[10-i-j-k].p-a.p) > 0 then enclosed = false end
+				local u = side:Cross(a.p):Dot(n)/area
+				local v = a.p:Cross(edge):Dot(n)/area
+				if u >= 0 and v >= 0 and u+v <= 1 then
+					consider(n*(n:Dot(a.p)/area),a.q+(b.q-a.q)*u+(c.q-a.q)*v,a,b,c)
+				end
+			end
+		end
+	end
+	return if enclosed then Vector3.zero else closest,contact,keep
+end
+
+local function sweepLocal(cf,half,radius,dir,part)
+	local size = get(part,"Size")/2
+	local shape = if isA(part,"WedgePart") then "Wedge" elseif isA(part,"Part") then enumName(get(part,"Shape")) else "Block"
+	local ball = if shape == "Ball" then math.min(size.X,size.Y,size.Z) else 0
+	local margin = radius + ball
+	local delta = cf.Position
+	local v,t,normal,points = delta,0,nil,{}
+	for _ = 1,48 do
+		if v.Magnitude < 1e-7 then return nil end
+		local axis = v.Unit
+		local q = if ball > 0 then Vector3.zero else support(CFrame.identity,size,shape,axis)
+		local p = delta + dir*t - q
+		if half then p += support(cf,half,"Block",-axis) end
+		local gap = p:Dot(axis)-margin
+		if gap > 1e-6 then
+			local closing = -dir:Dot(axis)
+			if closing <= EPS then return nil end
+			local step = gap/closing
+			t += step
+			if t > 1+1e-6 then return nil end
+			normal = axis
+			local shift = dir*step
+			p += shift
+			for _,point in points do point.p += shift end
+		end
+		table.insert(points,{p=p,q=q})
+		local contact
+		v,contact,points = closestSimplex(points)
+		if v.Magnitude <= margin+1e-5 then
+			if not normal then return nil end
+			if margin > 0 and v.Magnitude > EPS then normal = v.Unit end
+			return math.min(t,1),normal,contact+normal*ball
+		end
+	end
+	return nil
+end
+
+function Physics:_shapeCast(ws,cf,half,radius,dir,params)
+	if dir.Magnitude < EPS then return nil end
+	local extent = if half then cf.RightVector:Abs()*half.X + cf.UpVector:Abs()*half.Y + cf.LookVector:Abs()*half.Z
+		else Vector3.one*radius
+	local a,b = cf.Position,cf.Position+dir
+	local lo,hi = a:Min(b)-extent,a:Max(b)+extent
+	local best,hit = INF,nil
+	for _,part in candidates(self:_index(ws),lo,hi) do
+		if not self:_near(part,lo,hi) or not self:_passesFilter(part,params,true) then continue end
+		local target = get(part,"CFrame")
+		local t,normal,position = sweepLocal(target:ToObjectSpace(cf),half,radius,target:VectorToObjectSpace(dir),part)
+		if t and t < best then
+			best = t
+			hit = {Instance=part,Distance=t*dir.Magnitude,Normal=target:VectorToWorldSpace(normal),Position=target*position,
+				Material=get(part,"Material",Enum.Material.Plastic)}
+		end
+	end
+	return hit
+end
+
+function Physics:spherecast(ws,origin,radius,direction,params)
+	assert(radius > 0, "Spherecast requires a positive radius")
+	return self:_shapeCast(ws,CFrame.new(D.fromRoblox(origin)),nil,radius,D.fromRoblox(direction),params)
+end
+
+function Physics:blockcast(ws,cf,size,direction,params)
+	size = D.fromRoblox(size)
+	assert(math.min(size.X,size.Y,size.Z) > 0, "Blockcast requires positive dimensions")
+	return self:_shapeCast(ws,D.fromRoblox(cf),size/2,0,D.fromRoblox(direction),params)
+end
+
 function Physics:getPartBoundsInBox(workspace: any, cframe: any, size: any, overlapParams: any?): { any }
 	cframe, size = D.fromRoblox(cframe), D.fromRoblox(size)
 	local out, limit = {}, maxParts(overlapParams)
@@ -756,6 +874,22 @@ end
 
 local RIGID_JOINTS = { "Motor6D", "Weld", "ManualWeld", "Snap", "Glue" }
 
+function Physics.jointEndpoints(joint)
+	if joint.ClassName == "AnimationConstraint" then
+		local a,b = joint.Attachment0,joint.Attachment1
+		return a and a.Parent, b and b.Parent
+	end
+	return get(joint,"Part0"), get(joint,"Part1")
+end
+
+function Physics.jointFrames(joint)
+	if joint.ClassName == "AnimationConstraint" then
+		local a,b = joint.Attachment0,joint.Attachment1
+		return a and a.CFrame, b and b.CFrame
+	end
+	return get(joint,"C0",CFrame.identity), get(joint,"C1",CFrame.identity)
+end
+
 local function isRigidJoint(inst: any): boolean
 	for _, c in RIGID_JOINTS do
 		if isA(inst, c) then
@@ -801,7 +935,7 @@ local function kindOf(d)
 			elseif movers[class] then "Mover"
 			elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
 			elseif class == "WeldConstraint" then class
-			elseif isRigidJoint(d) then "Rigid" else false
+			elseif class == "AnimationConstraint" or isRigidJoint(d) then "Rigid" else false
 		kinds[class] = kind
 	end
 	return kind
@@ -901,6 +1035,7 @@ end
 -- Mark on enqueue so a cycle or redundant weld cannot drive a part twice.
 function Physics:_jointOrder(index)
 	local adj = self:_jointGraph(index.joints, index.vm and index.vm.clientToServer)
+	index.adjacency = adj
 	local visited, order = {}, {}
 	index.rigs = {}
 	for part in index.jointed do
@@ -929,7 +1064,7 @@ function Physics:_jointOrder(index)
 				table.insert(queue, child)
 				local childProps = propsOf(child)
 				table.insert(order, {joint=joint, parent=part, child=child, reverse=reverse, weld=if joint.kind == "WeldConstraint" then joint.inst else nil,
-					source=propsOf(joint.inst), parentProps=propsOf(part), childProps=childProps, write=if childProps then child._rawSet else nil})
+					animation=joint.inst.ClassName == "AnimationConstraint", source=propsOf(joint.inst), parentProps=propsOf(part), childProps=childProps, write=if childProps then child._rawSet else nil})
 			end
 		end
 	end
@@ -942,16 +1077,19 @@ function Physics:_solveJoints(index)
 		-- CFrames are immutable, so the same objects as last time mean nothing moved.
 		local source, childProps, parentProps = edge.source, edge.childProps, edge.parentProps
 		local parentCF, out = parentProps and parentProps.CFrame, edge.out
+		local c0, c1
+		if edge.animation then c0, c1 = Physics.jointFrames(edge.joint.inst)
+		elseif source then c0, c1 = source.C0, source.C1 end
 		if out and source and rawequal(parentCF, edge.input) and rawequal(childProps.CFrame, out) then
 			if edge.weld then
 				if offsets[edge.weld] == edge.rec then continue end
-			elseif rawequal(source.Transform, edge.transform) and rawequal(source.C0, edge.c0) and rawequal(source.C1, edge.c1) then continue end
+			elseif rawequal(source.Transform, edge.transform) and rawequal(c0, edge.c0) and rawequal(c1, edge.c1) then continue end
 		end
 		local rec = if edge.weld then offsets[edge.weld] else nil
 		if parentCF == nil then parentCF = get(edge.parent, "CFrame") end
 		local rel, inverse
 		if source and childProps then
-			local c0, c1, transform = source.C0, source.C1, source.Transform
+			local transform = source.Transform
 			local sameC1 = rawequal(c1, edge.c1)
 			if rec == edge.rec and sameC1 and rawequal(c0, edge.c0) and rawequal(transform, edge.transform) then
 				rel = edge.rel
@@ -964,12 +1102,12 @@ function Physics:_solveJoints(index)
 				if not rec then continue end
 				rel = rec.offset
 			elseif source then
-				inverse = inverse or (source.C1 or CFrame.identity):Inverse()
-				rel = (source.C0 or CFrame.identity) * (source.Transform or CFrame.identity) * inverse
+				inverse = inverse or (c1 or CFrame.identity):Inverse()
+				rel = (c0 or CFrame.identity) * (source.Transform or CFrame.identity) * inverse
 			else
 				local joint = edge.joint.inst
-				rel = get(joint,"C0",CFrame.identity) * get(joint,"Transform",CFrame.identity)
-					* get(joint,"C1",CFrame.identity):Inverse()
+				c0, c1 = Physics.jointFrames(joint)
+				rel = c0 * get(joint,"Transform",CFrame.identity) * c1:Inverse()
 			end
 			if edge.reverse then rel = rel:Inverse() end
 			edge.rel, edge.inverse = rel, inverse
@@ -1127,7 +1265,7 @@ local function observe(ws)
 		ctx.__physicsObserver = true
 		local previous = ctx.onMutate
 		ctx.onMutate = function(kind,obj,key,value,old)
-			if kind == "prop" and (spatialKeys[key] or key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity" or key=="Anchored" or key=="Enabled" or key=="Part0" or key=="Part1") then
+			if kind == "prop" and (spatialKeys[key] or key=="AssemblyLinearVelocity" or key=="AssemblyAngularVelocity" or key=="Anchored" or key=="Enabled" or key=="Attachment0" or key=="Attachment1" or key=="IsKinematic" or key=="Part0" or key=="Part1") then
 				local root = ctx.workspace or ws
 				local index = rawget(root,"__physicsIndex")
 				-- A weld takes a new offset when it is tied again, even to the same part.
@@ -1275,7 +1413,18 @@ function Physics:_rejoin(index)
 	index.aligns, index.forces = ranked(index,index.kinds.Align), ranked(index,index.kinds.Mover)
 	local joints, linked, jointed = {}, {}, {}
 	for _, inst in ranked(index,index.constraints) do
-		local p0, p1 = get(inst,"Part0"), get(inst,"Part1")
+		if inst.ClassName == "AnimationConstraint" then
+			if inst.Attachment0 then linked[inst.Attachment0] = true end
+			if inst.Attachment1 then linked[inst.Attachment1] = true end
+			if not inst.IsKinematic then
+				if not rawget(inst,"__kinematicGap") then
+					Instance.recordGap(inst, "IsKinematic", "Property")
+					rawset(inst,"__kinematicGap",true)
+				end
+				continue
+			end
+		end
+		local p0, p1 = Physics.jointEndpoints(inst)
 		if p0 then linked[p0] = true end
 		if p1 then linked[p1] = true end
 		-- Ignore dangling endpoints, including parts stored outside this workspace.
@@ -1357,7 +1506,7 @@ function Physics:_update(index,ws)
 		for _, node in nodes do
 			local kind = kindOf(node)
 			-- A Humanoid decides whether joints may move anchored parts.
-			if isHumanoid(node) then index.rejoin = true end
+			if isHumanoid(node) or index.linked[node] then index.rejoin = true end
 			if not kind or seen[node] or node == ws then continue end
 			seen[node] = true
 			if index.order[node] then
@@ -1407,6 +1556,36 @@ function Physics:_jointIndex(ws)
 	end
 	index.checked = #index.pending
 	return index
+end
+
+function Physics:getJoints(workspace, part)
+	local result = {}
+	for _, edge in self:_jointIndex(workspace).adjacency[part] or {} do
+		table.insert(result, edge.inst)
+	end
+	return result
+end
+
+function Physics:getConnectedParts(workspace, part, recursive)
+	local index = self:_jointIndex(workspace)
+	local result, seen = {}, {[part]=true}
+	if recursive then
+		local assembly = index.partToAsm[part]
+		if assembly then
+			for _, other in assembly.parts do
+				if other ~= part then table.insert(result, other) end
+			end
+		end
+	else
+		for _, edge in index.adjacency[part] or {} do
+			local other = if edge.p0 == part then edge.p1 else edge.p0
+			if not seen[other] then
+				seen[other] = true
+				table.insert(result, other)
+			end
+		end
+	end
+	return result
 end
 
 function Physics:getAssembly(workspace: any, part: any)

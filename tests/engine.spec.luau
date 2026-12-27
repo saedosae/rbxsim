@@ -1558,6 +1558,319 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		return out
 	end
 
+	t.test("Procedural: sphere and oriented block sweeps return the first surface and skip overlaps", function()
+		local ctx, ws = makeEnv()
+		local floor = part(ctx,ws,"Ground",Vector3.new(0,-1,0),Vector3.new(20,2,20))
+		local origin, down = Vector3.new(2,5,1), Vector3.new(0,-9,0)
+		local initial = part(ctx,ws,"Inside",origin)
+		local sphere = ws:Spherecast(origin,1,down)
+		t.eq(sphere.Instance,floor)
+		t.near(sphere.Distance,4,1e-4)
+		t.vec(sphere.Normal,0,1,0,1e-4)
+		t.vec(sphere.Position,2,0,1,1e-4)
+		local box = ws:Blockcast(CFrame.new(origin)*CFrame.Angles(0,0,math.pi/4),Vector3.one*2,down)
+		t.eq(box.Instance,floor)
+		t.near(box.Distance,5-math.sqrt(2),1e-4)
+		t.near(box.Position.Y,0,1e-4)
+		t.eq(ws:Spherecast(origin,1,down,{FilterDescendantsInstances={floor}}),nil)
+		t.eq(ws:Blockcast(CFrame.new(origin),Vector3.one,Vector3.zero),nil)
+		initial:Destroy()
+		local edge = ws:Spherecast(Vector3.new(10.6,5,0),1,down)
+		t.near(edge.Distance,4.2,1e-4)
+		t.vec(edge.Normal,.6,.8,0,1e-4)
+		t.eq(ws:Spherecast(Vector3.new(10.8,5,10.8),1,down),nil)
+		floor.Size = Vector3.new(2000,2,2000)
+		floor.CFrame = CFrame.Angles(0,0,.4)
+		local from = floor.CFrame*CFrame.new(147.454,6,-115.944)
+		local cast = -20*floor.CFrame.UpVector
+		t.near(ws:Spherecast(from.Position,1,cast).Distance,4,1e-4)
+		t.near(ws:Blockcast(from,Vector3.one*2,cast).Distance,4,1e-4)
+		floor.CanQuery = false
+		t.eq(ws:Blockcast(CFrame.new(origin),Vector3.one,down),nil)
+		local ball = part(ctx,ws,"Ball",Vector3.new(2,0,1))
+		ball.Shape = Enum.PartType.Ball
+		t.near(ws:Spherecast(origin,.5,down).Distance,3.5,1e-4)
+		t.near(ws:Blockcast(CFrame.new(origin),Vector3.one,down).Distance,3.5,1e-4)
+		ball.Shape = Enum.PartType.Cylinder
+		t.near(ws:Spherecast(origin,.5,down).Distance,3.5,1e-4)
+		ball.Shape,ball.CFrame = Enum.PartType.Block,CFrame.new(2,0,1)*CFrame.Angles(0,0,math.pi/4)
+		t.near(ws:Blockcast(CFrame.new(origin),Vector3.one,down).Distance,4.5-math.sqrt(2),1e-4)
+	end)
+
+	t.test("Procedural: assembly queries and ownership follow active joint topology", function()
+		local ctx, ws = makeEnv()
+		local a,b,c = part(ctx,ws,"A"),part(ctx,ws,"B"),part(ctx,ws,"C")
+		b.Anchored,c.Anchored = false,false
+		local m,w = Instance.new("Motor6D",ctx),Instance.new("WeldConstraint",ctx)
+		m.Part0,m.Part1,m.Parent = a,b,a
+		w.Part0,w.Part1,w.Parent = b,c,c
+		t.eq(names(b:GetJoints()),{"Motor6D","WeldConstraint"})
+		t.eq(names(a:GetConnectedParts()),{"B"})
+		t.eq(names(a:GetConnectedParts(true)),{"B","C"})
+		t.eq({c:CanSetNetworkOwnership()},{false,"Anchored"})
+		m.Enabled = false
+		t.eq({c:CanSetNetworkOwnership()},{true,""})
+		t.eq(a:GetConnectedParts(true),{})
+		m.Enabled,a.Anchored = true,false
+		t.eq({a:CanSetNetworkOwnership()},{true,""})
+		t.eq(names(c:GetConnectedParts(true)),{"A","B"})
+	end)
+
+	t.test("Procedural: disabled states suppress ChangeState except Dead", function()
+		local ctx = makeEnv()
+		local h = Instance.new("Humanoid",ctx)
+		local states, events = Enum.HumanoidStateType, {}
+		h.StateEnabledChanged:Connect(function(state,on) table.insert(events,{state,on}) end)
+		t.eq(h:GetStateEnabled(states.Jumping),true)
+		h:SetStateEnabled(states.Jumping,false)
+		h:SetStateEnabled(states.Jumping,false)
+		h:ChangeState(states.Jumping)
+		t.eq(h:GetState(),states.Running)
+		h:SetStateEnabled(states.Jumping,true)
+		h:ChangeState(states.Jumping)
+		t.eq(h:GetState(),states.Jumping)
+		t.eq(events,{{states.Jumping,false},{states.Jumping,true}})
+		h:SetStateEnabled(states.Dead,false)
+		h:ChangeState(states.Dead)
+		t.eq(h:GetState(),states.Dead)
+	end)
+
+	t.test("Procedural: kinematic AnimationConstraint solves, rebinds, reports dynamics once and disables on death", function()
+		local ctx,ws,physics = makeEnv()
+		local model = Instance.new("Model",ctx)
+		model.Parent = ws
+		local a,b,c = part(ctx,model,"A"),part(ctx,model,"B",nil,nil,false),part(ctx,model,"C",nil,nil,false)
+		local h = Instance.new("Humanoid",ctx)
+		h.Parent = model
+		local x,y = Instance.new("Attachment",ctx),Instance.new("Attachment",ctx)
+		x.Parent,y.Parent,x.Position,y.Position = a,b,Vector3.yAxis,-Vector3.yAxis
+		local j = Instance.new("AnimationConstraint",ctx)
+		t.ok(j.IsKinematic and j.Enabled and j.MaxForce > 0 and j.MaxTorque > 0)
+		t.eq(j.Transform,CFrame.identity)
+		t.ok(j.Attachment0 == nil and j.Attachment1 == nil)
+		j.Parent,j.Attachment0,j.Attachment1 = model,x,y
+		physics:step(ws,1/60)
+		t.vec(b.Position,0,2,0)
+		j.Transform = CFrame.Angles(0,0,math.pi/2)
+		physics:step(ws,1/60)
+		t.vec(b.Position,-1,1,0)
+		x.Position = Vector3.yAxis*3
+		physics:step(ws,1/60)
+		t.vec(b.Position,-1,3,0)
+		t.eq(names(a:GetJoints()),{"AnimationConstraint"})
+		y.Parent = c
+		physics:step(ws,1/60)
+		t.vec(c.Position,-1,3,0)
+		t.eq(names(a:GetConnectedParts()),{"C"})
+		local report = SceneAudits.auditAnimation(model,nil,{samples={{[j]=CFrame.identity},{[j]=j.Transform}}})
+		t.eq(report.jointsTracked,1)
+		t.eq(kindSet(report).joint_snap,1)
+		j.IsKinematic = false
+		physics:step(ws,1/60)
+		t.eq(a:GetJoints(),{})
+		j.Enabled = false
+		physics:step(ws,1/60)
+		t.eq(ctx.simGaps["AnimationConstraint:IsKinematic"].count,1)
+		j.IsKinematic,j.Enabled = true,true
+		h.Health = 0
+		t.eq(j.Enabled,false)
+	end)
+
+	t.test("Procedural: R15 anatomy, spawn paths and two-foot terrain audit", function()
+		local sim,clean = bootEmpty({players=1,rigType="R15"})
+		local server = sim.server
+		local rig = server.workspace.Player1
+		local hum = rig.Humanoid
+		t.eq(hum.RigType,Enum.HumanoidRigType.R15)
+		t.eq(hum.HipHeight,2)
+		t.eq(hum.RootPart,rig.PrimaryPart)
+		t.ok(hum.Animator)
+		t.near(Physics.standHeight(hum,rig.PrimaryPart),3,1e-5)
+		local motors,parts = 0,0
+		for _,node in rig:GetDescendants() do
+			if node:IsA("BasePart") then parts += 1 end
+			if not node:IsA("Motor6D") then continue end
+			motors += 1
+			t.eq(node.Part0[node.Name.."RigAttachment"].CFrame,node.C0)
+			t.eq(node.Part1[node.Name.."RigAttachment"].CFrame,node.C1)
+		end
+		t.eq({parts,motors},{16,15})
+		t.near(rig.LeftFoot.LeftAnkle.C0.Y,-.5472,1e-4)
+		part(server.ctx,server.workspace,"Ground",Vector3.new(0,-1,0),Vector3.new(50,2,50))
+		local rest = sim:auditAnimation("Workspace.Player1",{frames=2,terrain=true,preset="locomotion"})
+		t.ok(rest.ok,rest.summary)
+		t.near(rest.metrics.maxFootPenetration,0,1e-5)
+		t.near(rest.metrics.maxFootFloat,0,1e-5)
+		t.eq(rest.metrics.ikReachViolations,0)
+		for _,foot in {rig.LeftFoot,rig.RightFoot} do t.near(foot.Position.Y-foot.Size.Y/2,0,1e-5) end
+		local report = sim:auditAnimation(rig,{terrain=true,maxFootFloat=.1,maxFootPenetration=.1,
+			maxFootSkate=.1,maxPelvisDropRange=.1,maxIkReachViolations=0,samples={
+				{}, {LeftAnkle=CFrame.new(.2,0,0)},
+				{Root=CFrame.new(0,-.2,0),RightAnkle=CFrame.new(0,.6,0),LeftAnkle=CFrame.new(0,-.3,0)},
+			}})
+		local m,issues = report.metrics,kindSet(report)
+		t.near(m.maxFootFloat,.4,1e-4)
+		t.near(m.maxFootSkate,.2,1e-4)
+		t.near(m.maxFootPenetration,.5,1e-4)
+		t.near(m.pelvisDropRange,.2,1e-4)
+		t.eq(m.ikReachViolations,1)
+		t.ok(issues.foot_float and issues.foot_skate and issues.foot_penetration and issues.ik_reach and issues.pelvis_drop)
+		local players = server.services.Players
+		local desc = Instance.new("HumanoidDescription",server.ctx)
+		t.ok(players:CreateHumanoidModelFromDescription(desc,Enum.HumanoidRigType.R15).LeftFoot)
+		t.ok(players:CreateHumanoidModelFromDescriptionAsync(desc,Enum.HumanoidRigType.R6).Torso)
+		clean()
+		local other,finish = bootEmpty({players=1})
+		local starter = other.server.services.StarterPlayer
+		t.ok(other.server.workspace.Player1.Torso)
+		starter.HumanoidRigType = Enum.HumanoidRigType.R15
+		other:addPlayer("Second")
+		t.ok(other.server.workspace.Second.UpperTorso)
+		starter.HumanoidRigType = Enum.HumanoidRigType.R6
+		local template = other.server.workspace.Second:Clone()
+		template.Name,template.Parent = "StarterCharacter",starter
+		other:addPlayer("Third")
+		t.ok(other.server.workspace.Third.LowerTorso)
+		finish()
+	end)
+
+	t.test("Procedural: client animation updates in the same step across all late callbacks", function()
+		for _,behavior in {"Immediate","Deferred"} do
+			local sim,clean = bootEmpty({players=1,signalBehavior=behavior})
+			local client = sim:getClient(1)
+			local rig = client.workspace.Player1
+			local run = client.services.RunService
+			local root = rig.HumanoidRootPart.RootJoint
+			local base0,base1 = root.C0,root.C1
+			run.RenderStepped:Once(function() root.Transform = CFrame.new(1,0,0) end)
+			sim:step()
+			t.near(rig.Torso.Position.X,1,1e-4)
+			run:BindToRenderStep("test",100,function() root.C0 = base0+CFrame.identity.RightVector end)
+			sim:step()
+			t.near(rig.Torso.Position.X,2,1e-4)
+			run:UnbindFromRenderStep("test")
+			run.PostSimulation:Once(function() root.C1 = base1-Vector3.xAxis end)
+			sim:step()
+			t.near(rig.Torso.Position.X,3,1e-4)
+			run.Heartbeat:Once(function() root.Transform = CFrame.new(2,0,0) end)
+			sim:step()
+			t.near(rig.Torso.Position.X,4,1e-4)
+			local j = Instance.new("AnimationConstraint",client.ctx)
+			local x,y = Instance.new("Attachment",client.ctx),Instance.new("Attachment",client.ctx)
+			x.Parent,y.Parent = rig.Torso,rig.Head
+			rig.Torso.Neck.Enabled = false
+			j.Attachment0,j.Attachment1,j.Parent = x,y,rig
+			run.RenderStepped:Once(function() j.Transform = CFrame.new(0,4,0) end)
+			sim:step()
+			t.vec(rig.Head.Position,4,7,0)
+			run.Heartbeat:Once(function() x.Position = Vector3.yAxis end)
+			sim:step()
+			t.vec(rig.Head.Position,4,8,0)
+			t.near(sim.server.workspace.Player1.Torso.Position.X,0,1e-5)
+			local solves,solve = 0,client.physics._solveJoints
+			client.physics._solveJoints = function(self,index)
+				if index.vm == client then solves += 1 end
+				return solve(self,index)
+			end
+			sim:step()
+			t.eq(solves,0)
+			sim:assertNoErrors()
+			clean()
+		end
+	end)
+
+	t.test("Procedural: auditAnim resolves client-only rigs, measures offsets and honors presets", function()
+		local AgentTools = require("../src/engine/AgentTools")
+		local sim,clean = bootEmpty({players=1})
+		local client = sim:getClient(1)
+		local rig = client.workspace.Player1
+		rig.Name = "Pilot"
+		local motor = rig.HumanoidRootPart.RootJoint
+		local count = 0
+		local animation = client.services.RunService.Heartbeat:Connect(function()
+			count += 1
+			motor.C0 = CFrame.new(0,0,.2*count)*CFrame.Angles(math.rad(50*count),0,0)
+		end)
+		local a = AgentTools.runActions(sim,"auditAnim:game.Workspace.Pilot:3:client:1")
+		t.ok(a.ok,a.error)
+		t.eq(count,3)
+		t.near(a.log[1].result.maxJointStepDeg,50,.01)
+		t.ok(AgentTools.runActions(sim,"auditAnim:Pilot:2",{view="client:1"}).ok)
+		t.ok(AgentTools.runActions(sim,"auditAnim:Pilot:client:1").ok)
+		t.eq(AgentTools.runActions(sim,"auditAnim:Pilot:1").ok,false)
+		t.ok(AgentTools.runActions(sim,"auditAnim:Player1:1:server",{view="client:1"}).ok)
+		t.eq(AgentTools.runActions(sim,"auditAnim:Pilot:1:client:9").ok,false)
+		local combat = sim:auditAnimation("Pilot",{view="client:1",frames=2,preset="combat"})
+		t.ok(combat.ok,combat.summary)
+		t.near(combat.metrics.maxJointStepStuds,.2,1e-4)
+		local run = sim:auditAnimation(rig,{frames=2,preset="locomotion",maxJointStepStuds=.1})
+		t.ok(kindSet(run).joint_snap and kindSet(run).joint_shift)
+		local sample = sim:auditAnimation(rig,{samples={{},{RootJoint={C1=CFrame.Angles(0,1,0)}}}})
+		t.near(sample.maxJointStepDeg,math.deg(1),.01)
+		local bad = sim:auditAnimation(rig,{samples={{RootJoint={C0=CFrame.new(0/0,0,0)}}}})
+		t.ok(kindSet(bad).nan_transform)
+		animation:Disconnect()
+		motor.C0 = CFrame.identity
+		part(client.ctx,client.workspace,"Ground",Vector3.new(0,-.8,0),Vector3.new(100,2,100))
+		local r6 = sim:auditAnimation(rig,{terrain=true,frames=1,maxFootPenetration=.1})
+		t.near(r6.metrics.maxFootPenetration,.2,1e-4)
+		t.eq(kindSet(r6).foot_penetration,2)
+		sim:assertNoErrors()
+		clean()
+	end)
+
+	t.test("Procedural: unimplemented methods report sim gaps and callback errors", function()
+		local sim,clean = bootEmpty({players=1})
+		sim:getClient(1):eval([[
+			local run = game:GetService("RunService")
+			local h = workspace.Player1.Humanoid
+			run.Heartbeat:Once(function() h:GetBodyPartR15() end)
+			run.RenderStepped:Once(function() h:GetLimb() end)
+			task.delay(.01,function() h:BuildRigFromAttachments() end)
+		]])
+		sim:stepFrames(2,60)
+		t.eq(#sim.errors,3)
+		t.eq(#sim:getSimGaps(),3)
+		for _,entry in sim.errors do t.contains(entry.message,"[rbxsim-gap]") end
+		clean()
+	end)
+
+	t.slow("Procedural: capture --follow tracks a moving client rig and a server rig", function()
+		withProject({
+			["default.project.json"] = '{"name":"Camera","tree":{"$className":"DataModel"}}',
+			["move.luau"] = [[
+				local ctx = ...
+				local sim = ctx.sim
+				local client = sim:getClient(1)
+				local rig = client.workspace.Player1
+				rig.Name = "Pilot"
+				local setCamera,targets = sim.setCamera,{}
+				function sim:setCamera(eye,target,fov)
+					table.insert(targets,target.X)
+					require("@lune/fs").writeFile(ctx.projectPath.."/camera.json",require("@lune/serde").encode("json",targets))
+					setCamera(self,eye,target,fov)
+				end
+				client.services.RunService.Heartbeat:Connect(function()
+					rig:PivotTo(rig:GetPivot()+rig:GetPivot().RightVector*10)
+				end)
+			]],
+		},function(root)
+			for _,view in {"client:1","server"} do
+				local out = root.."/sheet.png"
+				local result = process.exec("lune",{"run","src/cli.luau","--","capture",root,"--script",root.."/move.luau",
+					"--view",view,"--follow",if view=="server" then "Player1" else "workspace/Pilot",
+					"--anim-sheet",out,"--frames","3","--step",".1","--resolution","320x180","--no-telemetry","--json"})
+				t.eq(result.code,0,result.stderr..result.stdout)
+				t.eq(serde.decode("json",result.stdout).errors,{})
+				t.eq(fs.readFile(out):sub(2,4),"PNG")
+				local targets = serde.decode("json",fs.readFile(root.."/camera.json"))
+				t.eq(#targets,3)
+				if view == "server" then t.eq(targets,{0,0,0})
+				else t.ok(targets[3] > targets[2] and targets[2] > targets[1]) end
+			end
+		end)
+	end)
+
 	t.test("auditAnimation passes a smooth clip and flags joint_snap and floor_clip", function()
 		local ctx, ws = makeEnv()
 		local rig = Instance.new("Model", ctx)

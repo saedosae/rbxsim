@@ -254,15 +254,15 @@ local function runAction(sim, token, opts)
 		return rep
 	elseif command == "auditAnim" then
 		local fields = string.split(arg, ":")
-		local path = trim(fields[1]):gsub("/", "."):gsub("^game%.", ""):gsub("^[Ww]orkspace%.", "")
-		local frames = if fields[2] then tonumber(fields[2]) else 30
-		assert(path ~= "" and #fields <= 2 and frames and frames > 0 and frames % 1 == 0, "Expected auditAnim:<rigPath>[:positive integer frames]")
-		local rig = sim.server.workspace
-		for _, name in string.split(path, ".") do
-			rig = assert(rig:FindFirstChild(name), "Rig not found: " .. path)
+		local path, frames, view = trim(fields[1]), 30, opts.view
+		local first = 2
+		if fields[2] and fields[2] ~= "server" and fields[2] ~= "client" then
+			if fields[2] ~= "" then frames = tonumber(fields[2]) end
+			first = 3
 		end
-		assert(rig:IsA("Model"), "Expected a rig Model: " .. path)
-		return sim:auditAnimation(rig, { frames = frames })
+		if fields[first] then view = table.concat(fields, ":", first) end
+		assert(path ~= "" and frames and frames > 0 and frames % 1 == 0, "Expected auditAnim:<rigPath>[:positive integer frames][:view]")
+		return sim:auditAnimation(path, { frames = frames, view = view })
 	elseif command == "camera" then
 		return setCamera(sim, arg, opts.view)
 	end
