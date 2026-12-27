@@ -40,6 +40,12 @@ local SPECS = {
 			return require("./agent_tools.spec")
 		end,
 	},
+	{
+		name = "stress_audit",
+		load = function()
+			return require("./stress_audit.spec")
+		end,
+	},
 }
 
 ---------------------------------------------------------------------------
