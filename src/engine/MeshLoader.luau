@@ -5,7 +5,7 @@ local r = require("@lune/roblox")
 local D = require("../core/Datatypes")
 local Instance = require("../core/Instance")
 
-local V = D.Vector3
+local V, CF = D.Vector3, D.CFrame
 local MeshLoader = {}
 
 local PRIORITY = { glb = 3, gltf = 2, obj = 1 }
@@ -352,7 +352,16 @@ end
 
 local cache = {}
 
-function MeshLoader.parse(path: string): { any }
+local parsedCache: { [string]: any } = {}
+local parseUncached
+
+function MeshLoader.parse(path: string)
+	local groups = parseUncached(path)
+	parsedCache[path] = groups
+	return groups
+end
+
+function parseUncached(path: string): { any }
 	local modified = fs.metadata(path).modifiedAt
 	local stamp = if modified then modified.unixTimestampMillis else 0
 	local hit = cache[path]
@@ -508,10 +517,30 @@ function MeshLoader.adopt(part: any, editable: any?)
 		local verts, _, c, s = editableData(editable)
 		if verts then center, size = c, s end
 	else
-		local root, overlays = projectOf(part.__ctx)
-		local path = MeshLoader.resolve(part:_rawGet("MeshId"), root, overlays)
-		if path then
-			center, size = union(MeshLoader.parse(path))
+		local ctx = rawget(part, "__ctx")
+		local inScheduler = ctx and ctx.scheduler and ctx.scheduler.running and ctx.scheduler.running > 0
+		if inScheduler then
+			local root, overlays = projectOf(ctx)
+			local ref = part:_rawGet("MeshId")
+			if type(ref) == "string" and MeshLoader.isMeshPath(ref) then
+				local p = string.gsub(ref, "\\", "/")
+				if string.sub(p, 1, 7) == "file://" then
+					p = string.gsub(string.gsub(string.sub(p, 8), "^/(%a:)", "%1"), "%%20", " ")
+				end
+				if not isAbsolute(p) and root then
+					p = root .. "/" .. p
+					local overlaid = overlays and overlays[string.lower(p)]
+					if overlaid then p = overlaid end
+				end
+				local cached = parsedCache[p]
+				if cached then center, size = union(cached) end
+			end
+		else
+			local root, overlays = projectOf(ctx)
+			local path = MeshLoader.resolve(part:_rawGet("MeshId"), root, overlays)
+			if path then
+				center, size = union(MeshLoader.parse(path))
+			end
 		end
 	end
 	if not size then return end

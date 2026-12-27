@@ -332,7 +332,7 @@ def sun_color(clock_time):
 def sky_palette(t):
     elev = math.sin((t % 24.0 - 6.0) / 12.0 * math.pi)
     dayw = clamp((elev - 0.15) / 0.25, 0.0, 1.0)
-    duskw = clamp(1.0 - abs(elev) / 0.18, 0.0, 1.0)
+    duskw = 1.0 if elev >= 0.0 else clamp(1.0 + elev / 0.18, 0.0, 1.0)
     z_night = (0.03, 0.04, 0.12)
     z_dusk = (0.16, 0.24, 0.48)
     z_day = (0.28, 0.50, 0.85)

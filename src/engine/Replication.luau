@@ -130,6 +130,8 @@ local function build(client,item)
 	end
 	if src.__className=="Motor6D" then rawset(dest,"__serverPose",item.props.Transform) end
 	if item.moves then rawset(dest,"__moves",item.moves) end
+	if item.editable then rawset(dest,"__contentObject",item.editable) end
+	if item.meshBounds then rawset(dest,"__meshBounds",item.meshBounds) end
 	dest.__attributes=item.attrs
 	for _,tag in item.tags do dest:AddTag(tag) end
 	return dest
@@ -283,6 +285,16 @@ function Replication:beginStep()
 	if self.latency>0 and #self.world.server.ctx.dying==0 then self:_send() end
 end
 
+local function cloneEditable(src)
+	local editable=rawget(src,"__contentObject")
+	if not (type(editable)=="table" and editable.ClassName=="EditableMesh") then return nil,nil end
+	local verts,faces={},{}
+	for i,v in editable.vertices or {} do verts[i]=v end
+	for i,f in editable.faces or {} do faces[i]={f[1],f[2],f[3]} end
+	local b=rawget(src,"__meshBounds")
+	return {ClassName="EditableMesh",vertices=verts,faces=faces},if b then {center=b.center,size=b.size} else nil
+end
+
 function Replication:_send()
 	local open=self.open
 	if #open==0 then return end
@@ -301,6 +313,7 @@ function Replication:_send()
 				local src=item.obj
 				change.client.fresh[src]=nil
 				item.props,item.tags,item.attrs,item.moves=table.clone(src.__props),src:GetTags(),src:GetAttributes(),rawget(src,"__moves")
+				item.editable,item.meshBounds=cloneEditable(src)
 			end
 		elseif kind=="leave" then
 			change.gone={}
