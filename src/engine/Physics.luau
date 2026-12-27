@@ -124,6 +124,61 @@ end
 
 -- Slab test in local space. Returns (t, localNormal) with t in [0, 1] of dirL, or nil.
 -- slope: outward normal of an extra face through the centre, which makes the box a wedge.
+local function rayBoxLocalFast(
+	ox: number, oy: number, oz: number,
+	dx: number, dy: number, dz: number,
+	hx: number, hy: number, hz: number,
+	sx: number?, sy: number?, sz: number?
+): (number?, number?, number?)
+	local tmin, tmax = -INF, INF
+	local enterAxis, enterSign = 0, 0
+	if math.abs(dx) < EPS then
+		if ox < -hx or ox > hx then return nil end
+	else
+		local t1, t2, sign = (-hx - ox) / dx, (hx - ox) / dx, -1
+		if t1 > t2 then t1, t2, sign = t2, t1, 1 end
+		if t1 > tmin then tmin, enterAxis, enterSign = t1, 1, sign end
+		if t2 < tmax then tmax = t2 end
+		if tmin > tmax then return nil end
+	end
+	if math.abs(dy) < EPS then
+		if oy < -hy or oy > hy then return nil end
+	else
+		local t1, t2, sign = (-hy - oy) / dy, (hy - oy) / dy, -1
+		if t1 > t2 then t1, t2, sign = t2, t1, 1 end
+		if t1 > tmin then tmin, enterAxis, enterSign = t1, 2, sign end
+		if t2 < tmax then tmax = t2 end
+		if tmin > tmax then return nil end
+	end
+	if math.abs(dz) < EPS then
+		if oz < -hz or oz > hz then return nil end
+	else
+		local t1, t2, sign = (-hz - oz) / dz, (hz - oz) / dz, -1
+		if t1 > t2 then t1, t2, sign = t2, t1, 1 end
+		if t1 > tmin then tmin, enterAxis, enterSign = t1, 3, sign end
+		if t2 < tmax then tmax = t2 end
+		if tmin > tmax then return nil end
+	end
+	if sx ~= nil then
+		local outside = sx * ox + (sy :: number) * oy + (sz :: number) * oz
+		local speed = sx * dx + (sy :: number) * dy + (sz :: number) * dz
+		if math.abs(speed) < EPS then
+			if outside > 0 then return nil end
+		elseif speed < 0 then
+			local tw = -outside / speed
+			if tw > tmin then tmin, enterAxis = tw, 4 end
+		else
+			local tw = -outside / speed
+			if tw < tmax then tmax = tw end
+		end
+		if tmin > tmax then return nil end
+	end
+	if enterAxis == 0 or tmin < 0 or tmin > 1 then
+		return nil
+	end
+	return tmin, enterAxis, enterSign
+end
+
 local function rayBoxLocal(o: any, d: any, half: any, slope: any?): (number?, any?)
 	local tmin, tmax = -INF, INF
 	local enterAxis, enterSign = 0, 0
@@ -422,6 +477,103 @@ local function isInclude(params: any): boolean
 	return n == "Include" or n == "Whitelist"
 end
 
+local function passAny()
+	return true
+end
+
+local function passCanQuery(part: any): boolean
+	local props = if type(part) == "table" then rawget(part, "__props") else nil
+	if props then
+		return props.CanQuery ~= false
+	end
+	return get(part, "CanQuery", true) ~= false
+end
+
+function Physics:_compileFilter(params: any, forQuery: boolean): (((any) -> boolean)?, boolean)
+	if params == nil then
+		return if forQuery then passCanQuery else passAny, false
+	end
+	local auditGeometry = type(params) == "table" and rawget(params, "__auditGeometry") == true
+	local checkCanQuery = forQuery and not auditGeometry
+	local list = filterList(params)
+	local include = isInclude(params)
+	local roots: { [any]: boolean }? = nil
+	for _, f in list do
+		if f ~= nil then
+			if not roots then
+				roots = {}
+			end
+			(roots :: { [any]: boolean })[f] = true
+		end
+	end
+	if include and not roots then
+		return nil, true
+	end
+	local respectCanCollide = get(params, "RespectCanCollide", false) == true
+	local group = get(params, "CollisionGroup")
+	local resolvedGroup: string? = nil
+	if type(group) == "string" and group ~= "" and next(self._nonCollidable) ~= nil then
+		resolvedGroup = if self._groups[group] ~= nil then group else DEFAULT_GROUP
+	end
+	local groups = self._groups
+	local nonCollidable = self._nonCollidable
+	return function(part: any): boolean
+		local props = if type(part) == "table" then rawget(part, "__props") else nil
+		if checkCanQuery then
+			if props then
+				if props.CanQuery == false then
+					return false
+				end
+			elseif get(part, "CanQuery", true) == false then
+				return false
+			end
+		end
+		if roots then
+			local inList = false
+			local cur = part
+			local guard = 0
+			while cur ~= nil and guard < 10000 do
+				if (roots :: { [any]: boolean })[cur] then
+					inList = true
+					break
+				end
+				if type(cur) == "table" and rawget(cur, "__rbxType") == "Instance" then
+					cur = rawget(cur, "__parent")
+				else
+					cur = get(cur, "Parent")
+				end
+				guard += 1
+			end
+			if include then
+				if not inList then
+					return false
+				end
+			elseif inList then
+				return false
+			end
+		end
+		if respectCanCollide then
+			if props then
+				if props.CanCollide == false then
+					return false
+				end
+			elseif get(part, "CanCollide", true) == false then
+				return false
+			end
+		end
+		if resolvedGroup ~= nil then
+			local pg = if props then props.CollisionGroup else get(part, "CollisionGroup", DEFAULT_GROUP)
+			if pg == nil or groups[pg] == nil then
+				pg = DEFAULT_GROUP
+			end
+			if nonCollidable[pairKey(resolvedGroup, pg)] ~= nil then
+				return false
+			end
+		end
+		return true
+	end, false
+end
+
 function Physics:_passesFilter(part: any, params: any, forQuery: boolean): boolean
 	if forQuery and get(part, "CanQuery", true) == false and not (type(params) == "table" and rawget(params, "__auditGeometry")) then
 		return false
@@ -519,10 +671,57 @@ function Physics:_partBounds(part,cf,size)
 end
 
 function Physics:_rayPart(part: any, origin: any, direction: any): (number?, any?)
-	local cf = get(part, "CFrame")
-	local size = get(part, "Size")
+	local props = if type(part) == "table" then rawget(part, "__props") else nil
+	local cf = if props then props.CFrame else get(part, "CFrame")
+	local size = if props then props.Size else get(part, "Size")
 	if cf == nil or size == nil then
 		return nil
+	end
+	if getmetatable(cf) == CFrame then
+		local px, py, pz, a, b, c, d, e, f, g, h, i = componentsOf(cf)
+		local rx, ry, rz = origin.X - px, origin.Y - py, origin.Z - pz
+		local dxW, dyW, dzW = direction.X, direction.Y, direction.Z
+		local ov: vector = nativeVector(a * rx + d * ry + g * rz, b * rx + e * ry + h * rz, c * rx + f * ry + i * rz)
+		local dv: vector = nativeVector(a * dxW + d * dyW + g * dzW, b * dxW + e * dyW + h * dzW, c * dxW + f * dyW + i * dzW)
+		local shapeRaw = if props then props.Shape else get(part, "Shape")
+		local shape: string? = nil
+		if shapeRaw ~= nil and shapeRaw ~= Enum.PartType.Block and isA(part, "Part") then
+			shape = enumName(shapeRaw)
+		end
+		if shape == "Ball" then
+			local t, nL = raySphereLocal(Vector3.new(ov.x, ov.y, ov.z), Vector3.new(dv.x, dv.y, dv.z), math.min(size.X, size.Y, size.Z) / 2)
+			if t == nil then return nil end
+			return t, cf:VectorToWorldSpace(nL).Unit
+		elseif shape == "Cylinder" then
+			local t, nL = rayCylinderLocal(Vector3.new(ov.x, ov.y, ov.z), Vector3.new(dv.x, dv.y, dv.z), math.min(size.Y, size.Z) / 2, size.X / 2)
+			if t == nil then return nil end
+			return t, cf:VectorToWorldSpace(nL).Unit
+		end
+		local wedge = (props and rawget(part, "__className") == "WedgePart") or shape == "Wedge" or (not props and isA(part, "WedgePart"))
+		local hv: vector = nativeVector(size.X / 2, size.Y / 2, size.Z / 2)
+		local sx: number?, sy: number?, sz: number? = nil, nil, nil
+		if wedge then
+			local len = math.sqrt(size.Z * size.Z + size.Y * size.Y)
+			local sv: vector = nativeVector(0, size.Z / len, -size.Y / len)
+			sx, sy, sz = sv.x, sv.y, sv.z
+		end
+		local t, enterAxis, enterSign = rayBoxLocalFast(ov.x, ov.y, ov.z, dv.x, dv.y, dv.z, hv.x, hv.y, hv.z, sx, sy, sz)
+		if t == nil then
+			return nil
+		end
+		if enterAxis == 1 then
+			local s = enterSign :: number
+			return t, Vector3.new(a * s, d * s, g * s).Unit
+		elseif enterAxis == 2 then
+			local s = enterSign :: number
+			return t, Vector3.new(b * s, e * s, h * s).Unit
+		elseif enterAxis == 3 then
+			local s = enterSign :: number
+			return t, Vector3.new(c * s, f * s, i * s).Unit
+		else
+			local s1, s2, s3 = sx :: number, sy :: number, sz :: number
+			return t, Vector3.new(a * s1 + b * s2 + c * s3, d * s1 + e * s2 + f * s3, g * s1 + h * s2 + i * s3).Unit
+		end
 	end
 	local o = cf:PointToObjectSpace(origin)
 	local d = cf:VectorToObjectSpace(direction)
@@ -533,7 +732,6 @@ function Physics:_rayPart(part: any, origin: any, direction: any): (number?, any
 	elseif isA(part, "Part") and shape == "Cylinder" then
 		t, nL = rayCylinderLocal(o, d, math.min(size.Y, size.Z) / 2, size.X / 2)
 	else
-		-- A wedge is low at the front (-Z) and full height at the back.
 		local wedge = isA(part, "WedgePart") or (isA(part, "Part") and shape == "Wedge")
 		t, nL = rayBoxLocal(o, d, size / 2, if wedge then Vector3.new(0, size.Z, -size.Y).Unit else nil)
 	end
@@ -606,6 +804,45 @@ local function candidates(index,lo,hi,anchoredOnly)
 	return ranked(index,seen)
 end
 
+local function visitCandidates(index, lo, hi, anchoredOnly, visit)
+	local pad = 1e-5 * (1 + hi.X - lo.X + hi.Y - lo.Y + hi.Z - lo.Z)
+	local x, y, z, a, b, c = cells(lo.X, lo.Y, lo.Z, hi.X, hi.Y, hi.Z, pad, 4096)
+	if not x then
+		for _, p in allParts(index) do
+			visit(p)
+		end
+		return
+	end
+	local seen = {}
+	local grid = index.grid
+	for i = x, a do
+		for j = y, b do
+			for k = z, c do
+				local list = grid[cellKey(i, j, k)]
+				if list then
+					for _, p in list do
+						if not seen[p] then
+							seen[p] = true
+							visit(p)
+						end
+					end
+				end
+			end
+		end
+	end
+	local function visitMoving(p)
+		if not seen[p] then
+			seen[p] = true
+			visit(p)
+		end
+	end
+	if anchoredOnly then
+		index.owner:_filterNear(index.anchoredMoving, index.anchoredBounds, lo, hi, visitMoving)
+	else
+		index.owner:_filterNear(index.moving, index.movingBounds, lo, hi, visitMoving)
+	end
+end
+
 local function axis(origin,dir,pos)
 	if dir == 0 then return 0,INF,INF end
 	local step = if dir > 0 then 1 else -1
@@ -619,13 +856,18 @@ function Physics:raycast(workspace: any, origin: any, direction: any, raycastPar
 	if len < EPS then
 		return nil
 	end
+	local passes, empty = self:_compileFilter(raycastParams, true)
+	if empty then
+		return nil
+	end
+	local check = passes :: (any) -> boolean
 	local bestT, bestPart, bestN = INF, nil, nil
 	local endpoint = origin + direction
 	local lo,hi = origin:Min(endpoint),origin:Max(endpoint)
 	local index = self:_index(workspace)
 	local seen = {}
 	local function exact(part)
-		if self:_passesFilter(part, raycastParams, true) then
+		if check(part) then
 			local t, n = self:_rayPart(part, origin, direction)
 			if t and (t < bestT or (t == bestT and index.order[part] < index.order[bestPart])) then
 				bestT, bestPart, bestN = t, part, n
@@ -779,23 +1021,28 @@ local function sweepLocal(cf,half: vector?,radius,direction,part)
 end
 
 function Physics:_shapeCast(ws,cf,half,radius,dir,params)
-	if dir.Magnitude < EPS then return nil end
+	local dirLen = dir.Magnitude
+	if dirLen < EPS then return nil end
+	local passes, empty = self:_compileFilter(params, true)
+	if empty then return nil end
+	local check = passes :: (any) -> boolean
 	local extent = if half then cf.RightVector:Abs()*half.X + cf.UpVector:Abs()*half.Y + cf.LookVector:Abs()*half.Z
 		else Vector3.one*radius
 	local a,b = cf.Position,cf.Position+dir
 	local lo,hi = a:Min(b)-extent,a:Max(b)+extent
-	local best,hit = INF,nil
+	local best,bestPart,hit = INF,nil,nil
 	local box = if half then nativeVector(half.X,half.Y,half.Z) else nil
-	for _,part in candidates(self:_index(ws),lo,hi) do
-		if not self:_near(part,lo,hi) or not self:_passesFilter(part,params,true) then continue end
+	local index = self:_index(ws)
+	visitCandidates(index,lo,hi,false,function(part)
+		if not self:_near(part,lo,hi) or not check(part) then return end
 		local target = get(part,"CFrame")
 		local t,normal,position = sweepLocal(target:ToObjectSpace(cf),box,radius,target:VectorToObjectSpace(dir),part)
-		if t and t < best then
-			best = t
-			hit = {Instance=part,Distance=t*dir.Magnitude,Normal=target:VectorToWorldSpace(normal),Position=target*position,
+		if t and (t < best or (t == best and index.order[part] < index.order[bestPart])) then
+			best,bestPart = t,part
+			hit = {Instance=part,Distance=t*dirLen,Normal=target:VectorToWorldSpace(normal),Position=target*position,
 				Material=get(part,"Material",Enum.Material.Plastic)}
 		end
-	end
+	end)
 	return hit
 end
 
@@ -812,13 +1059,18 @@ end
 
 function Physics:getPartBoundsInBox(workspace: any, cframe: any, size: any, overlapParams: any?): { any }
 	cframe, size = D.fromRoblox(cframe), D.fromRoblox(size)
+	local passes, empty = self:_compileFilter(overlapParams, true)
+	if empty then
+		return {}
+	end
+	local check = passes :: (any) -> boolean
 	local out, limit = {}, maxParts(overlapParams)
 	local lo,hi = obbAabb(cframe,size)
 	for _, part in candidates(self:_index(workspace),lo,hi) do
 		if #out >= limit then
 			break
 		end
-		if self:_near(part,lo,hi) and self:_passesFilter(part, overlapParams, true) then
+		if self:_near(part,lo,hi) and check(part) then
 			local pcf, psz = get(part, "CFrame"), get(part, "Size")
 			if pcf and psz and obbOverlap(cframe, size, pcf, psz) then
 				table.insert(out, part)
@@ -830,6 +1082,11 @@ end
 
 function Physics:getPartBoundsInRadius(workspace: any, position: any, radius: number, overlapParams: any?): { any }
 	position = D.fromRoblox(position)
+	local passes, empty = self:_compileFilter(overlapParams, true)
+	if empty then
+		return {}
+	end
+	local check = passes :: (any) -> boolean
 	local out, limit = {}, maxParts(overlapParams)
 	local extent = Vector3.one * radius
 	local lo,hi = position-extent,position+extent
@@ -837,7 +1094,7 @@ function Physics:getPartBoundsInRadius(workspace: any, position: any, radius: nu
 		if #out >= limit then
 			break
 		end
-		if self:_near(part,lo,hi) and self:_passesFilter(part, overlapParams, true) then
+		if self:_near(part,lo,hi) and check(part) then
 			local pcf, psz = get(part, "CFrame"), get(part, "Size")
 			if pcf and psz and obbSphereOverlap(pcf, psz, position, radius) then
 				table.insert(out, part)
@@ -848,6 +1105,11 @@ function Physics:getPartBoundsInRadius(workspace: any, position: any, radius: nu
 end
 
 function Physics:getPartsInPart(workspace: any, part: any, overlapParams: any?): { any }
+	local passes, empty = self:_compileFilter(overlapParams, true)
+	if empty then
+		return {}
+	end
+	local check = passes :: (any) -> boolean
 	local out, limit = {}, maxParts(overlapParams)
 	local cf, size = get(part, "CFrame"), get(part, "Size")
 	if cf == nil or size == nil then
@@ -858,7 +1120,7 @@ function Physics:getPartsInPart(workspace: any, part: any, overlapParams: any?):
 		if #out >= limit then
 			break
 		end
-		if other ~= part and self:_near(other,lo,hi) and self:_passesFilter(other, overlapParams, true) then
+		if other ~= part and self:_near(other,lo,hi) and check(other) then
 			local ocf, osz = get(other, "CFrame"), get(other, "Size")
 			if ocf and osz and obbOverlap(cf, size, ocf, osz) then
 				table.insert(out, other)
