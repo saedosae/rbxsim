@@ -1,0 +1,21 @@
+--!nonstrict
+return {
+	Title = "Temple Courtyard Showcase",
+	RIG_TYPE = "R6",
+	ExternalMeshPath = "",
+	ClockTime = 17.2,
+	GoldenHourClock = 17.2,
+	DuskClock = 18.1,
+	NightClock = 22.0,
+	AutoSweepLighting = false,
+	LightingSweepRate = 0.75,
+	SpawnPosition = Vector3.new(0, 0.25, 24),
+	PedestalCenter = Vector3.new(0, 3.0, -16),
+	LanternLookTarget = Vector3.new(0, 9.3, -16),
+	PatrolCenter = Vector3.new(-8, 3.0, -16),
+	PatrolRadius = 4.5,
+	PatrolSpeed = 1.35,
+	SlashDamage = 25,
+	SlashCooldown = 0.3,
+	SlashRange = 16,
+}

@@ -13,8 +13,11 @@ local process = require("@lune/process")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
 
+local Datatypes = require("../core/Datatypes")
 local Json = require("../core/Json")
 local Snapshot = require("./Snapshot")
+
+local Vector3 = Datatypes.Vector3
 
 local Server = {}
 
@@ -234,6 +237,53 @@ function Server.start(sim: any, opts: any?)
 		return nil
 	end
 
+	local function syncView(targetSim: any)
+		local idx = clientIndex(state.view)
+		if idx ~= nil and (targetSim.clients or {})[idx] == nil then
+			state.view = Snapshot.defaultView(targetSim)
+		end
+	end
+
+	local function vec3FromTable(v: any): any?
+		if type(v) ~= "table" then
+			return nil
+		end
+		local x = tonumber(v[1] or v.x or v.X)
+		local y = tonumber(v[2] or v.y or v.Y)
+		local z = tonumber(v[3] or v.z or v.Z)
+		if x and y and z and x == x and y == y and z == z and math.abs(x) < math.huge and math.abs(y) < math.huge and math.abs(z) < math.huge then
+			return Vector3.new(x, y, z)
+		end
+		return nil
+	end
+
+	local function resolveCameraSpec(targetSim: any, spec: any, view: string): (any?, any?, number?)
+		if type(spec) ~= "table" then
+			return nil, nil, nil
+		end
+		if spec.overview == true then
+			local eye, target = Snapshot.computeOverviewCamera(targetSim, view)
+			local fov = if spec.fov ~= nil then math.clamp(finite(spec.fov, 70), 5, 140) else nil
+			return eye, target, fov
+		end
+		local pos = vec3FromTable(spec.pos)
+		if not pos then
+			return nil, nil, nil
+		end
+		local lookAt = vec3FromTable(spec.lookAt)
+		if not lookAt then
+			local look = vec3FromTable(spec.look)
+			if look and look.Magnitude > 1e-6 then
+				lookAt = pos + look
+			end
+		end
+		if not lookAt or (lookAt - pos).Magnitude <= 1e-6 then
+			return nil, nil, nil
+		end
+		local fov = if spec.fov ~= nil then math.clamp(finite(spec.fov, 70), 5, 140) else nil
+		return pos, lookAt, fov
+	end
+
 	local function stepSim(dt: number)
 		local ok, err = pcall(function()
 			state.sim:step(dt)
@@ -310,18 +360,49 @@ function Server.start(sim: any, opts: any?)
 			if type(opts.onCapture) ~= "function" then
 				return json(400, {ok=false,error="capture handler unavailable"})
 			end
+			local view = if type(body.view) == "string" and body.view ~= "" then body.view else viewFromQuery(query)
+			local prevOverride = field(s, "_cameraOverride")
+			local hasTempCam = false
+			if type(body.camera) == "table" and type(field(s, "setCamera")) == "function" then
+				local pos, lookAt, fov = resolveCameraSpec(s, body.camera, view)
+				if pos and lookAt then
+					hasTempCam = true
+					s:setCamera(pos, lookAt, fov)
+				end
+			end
 			local ok, path
 			if body.highlightGeom == true or geomRequested(query) then
-				local view = state.view
-				local snapshot = Snapshot.attachGeomOverlay(Snapshot.capture(s, view), s, view)
-				ok, path = pcall(opts.onCapture, s, view, { highlightGeom = true, snapshot = snapshot })
+				local snapOk, snapshot = pcall(function()
+					return Snapshot.attachGeomOverlay(Snapshot.capture(s, view), s, view)
+				end)
+				if snapOk then
+					ok, path = pcall(opts.onCapture, s, view, { highlightGeom = true, snapshot = snapshot })
+				else
+					ok, path = false, snapshot
+				end
 			else
-				ok, path = pcall(opts.onCapture, s, state.view)
+				ok, path = pcall(opts.onCapture, s, view)
+			end
+			if hasTempCam then
+				s._cameraOverride = prevOverride
 			end
 			if not ok or type(path) ~= "string" then
 				return json(500, {ok=false,error=tostring(path)})
 			end
 			return json(200, {ok=true,path=path})
+		elseif action == "setCamera" then
+			local view = if type(body.view) == "string" and body.view ~= "" then body.view else state.view
+			local pos, lookAt, fov = resolveCameraSpec(s, body, view)
+			if not pos or not lookAt or type(field(s, "setCamera")) ~= "function" then
+				return json(400, { ok = false, error = "invalid camera specification" })
+			end
+			s:setCamera(pos, lookAt, fov)
+		elseif action == "clearCamera" then
+			if type(field(s, "clearCameraOverride")) == "function" then
+				s:clearCameraOverride()
+			else
+				s._cameraOverride = nil
+			end
 		elseif action == "play" then
 			if not state.running then
 				state.running = true
@@ -356,6 +437,7 @@ function Server.start(sim: any, opts: any?)
 				return json(400, { error = "reset unsupported: no opts.reboot and sim:reset() missing" })
 			end
 			applyViewportAndMode(state.sim)
+			syncView(state.sim)
 			if wasRunning then
 				state.running = true
 				startLoop()
@@ -366,8 +448,13 @@ function Server.start(sim: any, opts: any?)
 				applyClientDevice(client)
 			end
 		elseif action == "removePlayer" then
-			local idx = tonumber(body.index) or #(s.clients or {})
+			local clients = s.clients or {}
+			local idx = tonumber(body.index) or #clients
+			if idx < 1 or clients[idx] == nil then
+				return json(400, { ok = false, error = "no player to remove" })
+			end
 			s:removePlayer(idx)
+			syncView(s)
 		elseif action == "setView" then
 			state.view = tostring(body.view or state.view)
 		elseif action == "setViewport" then
@@ -428,8 +515,11 @@ function Server.start(sim: any, opts: any?)
 		if idx == nil then
 			return json(400, { error = "input requires a client view, got " .. view })
 		end
-		local kind = body.kind or body.type
 		local s = state.sim
+		if (s.clients or {})[idx] == nil then
+			return json(404, { error = "no such view: " .. view })
+		end
+		local kind = body.kind or body.type
 		local result
 		if kind == "click" then
 			result = clientCall(s, idx, "clickScreen", tonumber(body.x) or 0, tonumber(body.y) or 0)
@@ -486,10 +576,13 @@ function Server.start(sim: any, opts: any?)
 
 	local function routeEval(body: any)
 		local view = tostring(body.view or state.view)
+		local idx = clientIndex(view)
+		if view ~= "" and view ~= "server" and idx == nil then
+			return json(404, { ok = false, error = "no such view: " .. view, logs = {} })
+		end
 		local code = Server.prepareEval(tostring(body.code or ""))
 		local s = state.sim
 		local before, errorsBefore = #logsOf(s), #(field(s, "errors") or {})
-		local idx = clientIndex(view)
 		local packed, thrown
 		if idx == nil then
 			local ok, res = pcall(function()
@@ -646,24 +739,32 @@ function Server.start(sim: any, opts: any?)
 		local SKIP_DIR = { [".git"] = true, artifacts = true, node_modules = true, _preview = true }
 		local function trackedFile(name: string): boolean
 			if name == "sourcemap.json" then return false end
-			return name:match("%.lua[u]?$") ~= nil or name:match("%.json$") ~= nil or name:match("%.rbxmx?$") ~= nil
-		end
-		local function probe(fn, path)
-			local ok, result = pcall(fn, path)
-			if not ok then error(result) end
-			return result
+			return name:match("%.lua[u]?$") ~= nil
+				or name:match("%.json$") ~= nil
+				or name:match("%.rbxmx?$") ~= nil
+				or name:match("%.obj$") ~= nil
+				or name:match("%.mtl$") ~= nil
+				or name:match("%.gltf$") ~= nil
+				or name:match("%.glb$") ~= nil
 		end
 		local function walkFp(path: string, acc: { [string]: number })
-			if probe(fs.isFile, path) then
-				local meta = fs.metadata(path)
-				acc[path] = if meta.modifiedAt then meta.modifiedAt.unixTimestampMillis else 0
+			local okFile, isFile = pcall(fs.isFile, path)
+			if okFile and isFile then
+				local okMeta, meta = pcall(fs.metadata, path)
+				if okMeta and meta then
+					acc[path] = if meta.modifiedAt then meta.modifiedAt.unixTimestampMillis else 0
+				end
 				return
 			end
-			if not probe(fs.isDir, path) then return end
-			for _, name in fs.readDir(path) do
+			local okDir, isDir = pcall(fs.isDir, path)
+			if not okDir or not isDir then return end
+			local okList, entries = pcall(fs.readDir, path)
+			if not okList or type(entries) ~= "table" then return end
+			for _, name in entries do
 				if SKIP_DIR[name] or name:sub(1, 1) == "." then continue end
 				local child = path .. "/" .. name
-				if trackedFile(name) or probe(fs.isDir, child) then walkFp(child, acc) end
+				local okChildDir, isChildDir = pcall(fs.isDir, child)
+				if trackedFile(name) or (okChildDir and isChildDir) then walkFp(child, acc) end
 			end
 		end
 		local function scanFp()
@@ -722,8 +823,12 @@ function Server.start(sim: any, opts: any?)
 				local old = state.sim
 				local wasRunning = state.running
 				generation += 1
+				if old and field(old, "_cameraOverride") ~= nil and field(newSim, "_cameraOverride") == nil then
+					newSim._cameraOverride = old._cameraOverride
+				end
 				state.sim = newSim
 				applyViewportAndMode(newSim)
+				syncView(newSim)
 				pcall(function() old:destroy() end)
 				state.reloadCount += 1
 				state.lastReloadAt = os.time()
