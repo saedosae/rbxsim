@@ -19,6 +19,7 @@ local Json = require("../core/Json")
 local Types = require("../core/Types")
 local GuiLayout = require("../engine/GuiLayout")
 local GeomAudit = require("../engine/GeomAudit")
+local LightingSnapshot = require("./LightingSnapshot")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
@@ -451,32 +452,7 @@ local function cameraInfo(sim: any, vm: any, ws: any): (any, any)
 end
 
 local function lightingInfo(vm: any): any
-	local game = gameOf(vm)
-	local lighting = nil
-	if game then
-		local ok, found = pcall(function()
-			return game:FindFirstChildOfClass("Lighting")
-		end)
-		if ok then
-			lighting = found
-		end
-	end
-	local function lp(key: string, default: any): any
-		local v = lighting and field(lighting, key)
-		if v == nil then
-			return default
-		end
-		return v
-	end
-	return {
-		clockTime = num(lp("ClockTime", 14), 14),
-		brightness = num(lp("Brightness", 2), 2),
-		ambient = color3(lp("Ambient", nil), { 0.27, 0.27, 0.27 }),
-		outdoorAmbient = color3(lp("OutdoorAmbient", nil), { 0.5, 0.5, 0.5 }),
-		fogColor = color3(lp("FogColor", nil), { 0.75, 0.75, 0.75 }),
-		fogStart = num(lp("FogStart", 0), 0),
-		fogEnd = num(lp("FogEnd", 100000), 100000),
-	}
+	return LightingSnapshot.capture(vm)
 end
 
 local function shapeOf(inst: any): string
@@ -720,6 +696,7 @@ local function collectLights(descendants, camera)
 				kind = kind, pos = arr3(pos), dir = dir, color = color3(field(inst, "Color")),
 				range = range, brightness = brightness,
 				angle = if dir then num(field(inst, "Angle"), 90) else nil,
+				shadows = field(inst, "Shadows") == true,
 			},
 		})
 	end
@@ -870,6 +847,12 @@ local function drawnPart(inst: any): (number?, any, any, any)
 		if props and props.Size then props.Size else inst.Size
 end
 
+local function castShadow(inst: any, props: any): boolean?
+	local value
+	if props then value = props.CastShadow else value = field(inst, "CastShadow") end
+	return if value == false then false else nil
+end
+
 local function collectParts(wsDescendants: { any }): { any }
 	local pathCache: { [any]: string } = {}
 	local out = {}
@@ -902,6 +885,7 @@ local function collectParts(wsDescendants: { any }): { any }
 				mesh = mesh,
 				visualSize = visualSize,
 				decals = decals,
+				castShadow = castShadow(inst, props),
 			})
 		end
 	end
@@ -961,8 +945,9 @@ local function packParts(descendants: { any }): (any, string?)
 			buffer.writef64(rows, at + 160, code)
 			buffer.writef64(rows, at + 168, rawget(inst, "__simId") or -1)
 			sum += x + y + z + a + b + c + d + e + f + g + h + i + sx + sy + sz + red + green + blue
-			if mesh or decals then
-				details[tostring(count)] = { mesh = mesh, visualSize = visualSize, decals = decals }
+			local casts = castShadow(inst, props)
+			if mesh or decals or casts == false then
+				details[tostring(count)] = { mesh = mesh, visualSize = visualSize, decals = decals, castShadow = casts }
 			end
 			count += 1
 		end
@@ -974,7 +959,7 @@ end
 -- Each VM owns its cache. A parent or ancestor name change can affect several
 -- paths.
 local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
-	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true}
+	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true, CastShadow=true}
 local detailFields = {
 	SpecialMesh = {MeshType=true, Scale=true},
 	Decal = {Face=true, Color3=true, Transparency=true},

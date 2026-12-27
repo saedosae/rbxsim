@@ -53,7 +53,7 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 | [`renderer/render.py`](renderer/render.py) | Pillow + NumPy software renderer (PNG, contact sheet, `--viewport-sheet`, `--highlight-geom`, MP4, pixel diff, `--flicker-diff`) |
 | [`viewer/index.html`](viewer/index.html) | Zero-build browser inspector |
 | [`scenarios/`](scenarios/) | Example end-to-end scripts for specific games |
-| [`tests/`](tests/) | Spec suite and renderer z-buffer check |
+| [`tests/`](tests/) | Spec suite, renderer z-buffer check and lighting check (`test_lighting_fx.py`) |
 
 ## What it does
 
@@ -79,6 +79,7 @@ rbxsim gate MyIdea --overlay ../staged --analyze --strict --baseline boot --fuzz
 - Consoles: `client:setControllerProfile("xbox"|"ps5"|"ps4"|"switch"|"generic")` drives `GetStringForKeyCode` (PlayStation reports `ButtonCross`, `ButtonCircle`, ...) and `GetImageForKeyCode`; `setConsole(bool)` sets `IsTenFootInterface`. Gamepad1..8 are separate: `connectGamepad(n)`, `disconnectGamepad(n)`, `pressGamepad(btn, hold, n)`, `setGamepadStick("L"|"R", x, y, n)`, `setGamepadTrigger("L2"|"R2", z, n)`. Only Gamepad1 drives engine GUI navigation, which follows `NextSelection*`, `SelectionGroup` + `SelectionBehavior*=Stop`, and sinks `ButtonA` on a selected button. `HapticService` (`sim:getHapticLog()`) and `GamepadService` are stubbed.
 - Mobile: touch gestures keep one `InputObject` per finger from Begin to End (`tapScreen`, `touchDrag`, `touchPinch`, `touchHold` advance simulated time). Touch mode adds a `PlayerGui.TouchGui` (thumbstick + jump) that follows `GuiService.TouchControlsEnabled`; `setTouchMoveVector(x, z)` feeds `PlayerModule:GetControls():GetMoveVector()` and walks the default avatar. `setSafeInsets(top, bottom, left, right)` and `setDevicePreset(desktop|phone_se|phone_notch|tablet|xbox_720|ps5_720|ps5_1080|switch_720)` apply `ScreenInsets` safe areas; `sim:auditDevice(1, preset)` adds the `notch_unsafe`, `thumbstick_overlap`, `tv_overscan` and `console_small_text` rules.
 - Headless rendering supports Z-buffered PNG, contact sheets, H.264 MP4, and pixel diff. `renderer/render.py` and `viewer/index.html` render `SurfaceGui` content in perspective on 3D part faces.
+- **Lighting in pictures:** `renderer/render.py` draws sun shadows (`GlobalShadows`, `ShadowSoftness`, `CastShadow`), `GeographicLatitude`, ambient and `ColorShift`, `ExposureCompensation`, `Atmosphere`, `Sky` sun, moon and stars, `BloomEffect`, `ColorCorrectionEffect`, `SunRaysEffect`, and Point, Spot and Surface lights. It approximates Roblox's look. Each part face gets one lamp value, so a lamp does not draw a pool of light on a large floor, and lamps cast no shadows. `Lighting.TimeOfDay` and `ClockTime` follow each other.
 - **Browser viewer:** Explorer, Properties, Network, UI Audit and live `Config` Tune tabs, free camera, viewport presets, Server/Client Luau console, `Geom` (`Alt+G`) Z-fight/clip highlight mode (`?geom=1`), `Snap` button.
 
 ## CLI reference
