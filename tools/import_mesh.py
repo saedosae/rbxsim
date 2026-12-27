@@ -131,7 +131,11 @@ def model_json(parts, mesh_id, anchored):
         },
         "attributes": {"rbxsim_submesh": part["submesh"]},
     } for part in parts]
-    return json.dumps({"className": "Model", "children": children}, indent=2) + "\n"
+    return json.dumps({
+        "className": "Model",
+        "properties": {"WorldPivot": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]},
+        "children": children,
+    }, indent=2) + "\n"
 
 
 def _attributes_blob(values):

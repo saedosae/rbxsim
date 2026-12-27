@@ -56,10 +56,11 @@ class Lighting:
             top = color(light.get("colorShiftTop"), (0, 0, 0))
             bottom = color(light.get("colorShiftBottom"), (0, 0, 0))
             lift = tuple(a - b * brightness for a, b in zip(ambient, base))
-            up = [max(a, o) + 0.5 * c * self.daylight for a, o, c in zip(base, outdoor, top)]
-            down = [0.8 * a + 0.5 * c * self.daylight for a, c in zip(base, bottom)]
-            self.sky_ambient = tuple(c * brightness + extra for c, extra in zip(up, lift))
-            self.ground_ambient = tuple(c * brightness + extra for c, extra in zip(down, lift))
+            scale = min(brightness, 1.25)
+            up = [max(a, o) * scale + 0.35 * c * self.daylight for a, o, c in zip(base, outdoor, top)]
+            down = [0.8 * a * scale + 0.35 * c * self.daylight for a, c in zip(base, bottom)]
+            self.sky_ambient = tuple(c + extra for c, extra in zip(up, lift))
+            self.ground_ambient = tuple(c + extra for c, extra in zip(down, lift))
 
         self.atmosphere = None
         atmosphere = light.get("atmosphere")

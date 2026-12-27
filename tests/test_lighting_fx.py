@@ -167,6 +167,14 @@ def test_custom_mesh_without_resolver_does_not_shadow_itself():
     assert np.array_equal(on, off)
 
 
+def test_custom_triangle_mesh_casts_and_receives_sun_shadow():
+    verts = [[-1, -2, -1], [1, -2, -1], [1, -2, 1], [-1, -2, 1], [0, 2, 0]]
+    faces = [[0, 2, 1], [0, 3, 2], [0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+    pyramid = pillar(mesh={"kind": "EditableMesh", "verts": verts, "faces": faces})
+    r, on, off, spot = pair([world_floor(), pyramid])
+    assert at(r, on, spot).mean() < at(r, off, spot).mean() - 25
+
+
 def test_hemisphere_and_color_shift():
     block = [part((0, 5, -4), (6, 2, 6))]
     base = lighting(12, brightness=1, ambient=[0.1] * 3, outdoorAmbient=[0.4] * 3)

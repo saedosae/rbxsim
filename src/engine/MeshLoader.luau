@@ -421,6 +421,7 @@ function MeshLoader.build(ctx: any, parent: any, name: string, path: string)
 	end
 	local model = Instance.new("Model", ctx)
 	model.Name = name
+	model.WorldPivot = CF.identity
 	local used = {}
 	for _, group in groups do
 		used[group.object] = (used[group.object] or 0) + 1
