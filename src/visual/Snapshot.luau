@@ -19,6 +19,7 @@ local Json = require("../core/Json")
 local Types = require("../core/Types")
 local GuiLayout = require("../engine/GuiLayout")
 local GeomAudit = require("../engine/GeomAudit")
+local MeshLoader = require("../engine/MeshLoader")
 
 local Vector3, Vector2 = Datatypes.Vector3, Datatypes.Vector2
 local CFrame = Datatypes.CFrame
@@ -818,7 +819,7 @@ local notableMaterials = {
 local primitiveMeshes = { Sphere = true, Cylinder = true, SpecialCylinder = true, Wedge = true, Head = true, Brick = true }
 
 local function partDetails(inst, size)
-	local mesh, visualSize, meshOffset, decals
+	local mesh, visualSize, meshOffset, decals, fileMesh
 	for _, child in rawget(inst, "__children") or {} do
 		local class = rawget(child, "__className")
 		if (class == "SpecialMesh" or class == "CylinderMesh" or class == "BlockMesh") and not mesh then
@@ -833,6 +834,8 @@ local function partDetails(inst, size)
 				kind = enumName(field(child, "MeshType"), "Head")
 				if kind == "Cylinder" then
 					kind = "SpecialCylinder"
+				elseif kind == "FileMesh" then
+					fileMesh = child
 				end
 			end
 			mesh = { kind = kind, scale = arr3(scale) }
@@ -852,6 +855,13 @@ local function partDetails(inst, size)
 					alpha = 1 - transparency,
 				})
 			end
+		end
+	end
+	if fileMesh or not mesh then
+		local loaded, box, offset = MeshLoader.snapshotMesh(inst, size, nil, fileMesh)
+		if loaded then
+			mesh, visualSize = loaded, box and arr3(box)
+			meshOffset = if offset and (offset.X ~= 0 or offset.Y ~= 0 or offset.Z ~= 0) then offset else nil
 		end
 	end
 	return mesh, visualSize, decals, meshOffset
@@ -974,9 +984,11 @@ end
 -- Each VM owns its cache. A parent or ancestor name change can affect several
 -- paths.
 local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
-	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true}
+	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true,
+	MeshId=true, MeshSize=true, DoubleSided=true}
+local meshAttributes = {rbxsim_mesh=true, rbxsim_submesh=true}
 local detailFields = {
-	SpecialMesh = {MeshType=true, Scale=true},
+	SpecialMesh = {MeshType=true, Scale=true, Offset=true, MeshId=true},
 	Decal = {Face=true, Color3=true, Transparency=true},
 	Texture = {Face=true, Color3=true, Transparency=true},
 }
@@ -994,6 +1006,9 @@ local function partChunks(ws, descendants)
 					ctx.snapshotChunks = nil
 					ctx.snapshotMutation = nil
 				end
+			elseif kind=="attr" then
+				local chunk = meshAttributes[key] and cache.byId[obj.__simId]
+				if chunk then chunk.json=nil end
 			elseif kind=="prop" then
 				if key=="Name" and (obj==ws or obj:IsDescendantOf(ws)) then
 					for _,chunk in cache.chunks do chunk.json=nil end
@@ -1022,6 +1037,7 @@ local function partChunks(ws, descendants)
 	for _,chunk in cache.chunks do
 		-- BulkMoveTo can silently update CFrame without a mutation notification.
 		for i,part in chunk.parts do
+			if rawget(part,"__contentObject") then chunk.json = nil end
 			local cf = part.__props.CFrame
 			if not rawequal(chunk.frames[i],cf) then
 				chunk.frames[i] = cf

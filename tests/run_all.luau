@@ -40,6 +40,12 @@ local SPECS = {
 			return require("./agent_tools.spec")
 		end,
 	},
+	{
+		name = "mesh_import",
+		load = function()
+			return require("./mesh_import.spec")
+		end,
+	},
 }
 
 ---------------------------------------------------------------------------

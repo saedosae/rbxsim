@@ -2,9 +2,11 @@ local D = require("../core/Datatypes")
 local fs = require("@lune/fs")
 local process = require("@lune/process")
 local serde = require("@lune/serde")
+local stdio = require("@lune/stdio")
 local r = require("@lune/roblox")
 local Instance = require("../core/Instance")
 local Types = require("../core/Types")
+local MeshLoader = require("./MeshLoader")
 local db = r.getReflectionDatabase()
 local Loader = {}
 
@@ -366,6 +368,11 @@ function Loader.load(projectPath, game, ctx, opts)
 			end
 			for k,v in native:GetAttributes() do obj:SetAttribute(k,D.fromRoblox(v)) end
 			for _,tag in native:GetTags() do obj:AddTag(tag) end
+			if obj.ClassName=="MeshPart" then
+				local ok,uri=pcall(function() return native.MeshContent.Uri end)
+				if ok and MeshLoader.isMeshPath(uri) and not uri:find("://",1,true) then obj:_rawSet("MeshId",uri,true) end
+			end
+			MeshLoader.anchor(obj,dirname(physical))
 			if obj:IsA("LuaSourceContainer") then source(obj,logical.."#"..obj:GetFullName(),physical.."#"..obj:GetFullName()) end
 		end
 		return first
@@ -378,6 +385,7 @@ function Loader.load(projectPath, game, ctx, opts)
 		local obj=Instance.new(class,ctx)
 		obj.Name=name or node.name or node.Name or class
 		metadata(obj,{properties=node.properties or node.Properties,attributes=node.attributes or node.Attributes,tags=node.tags or node.Tags})
+		MeshLoader.anchor(obj,dirname(physical))
 		if obj:IsA("LuaSourceContainer") then source(obj,logical.."#"..obj.Name,physical) end
 		for _,child in node.children or node.Children or {} do jsonModel(obj,nil,child,logical,physical) end
 		obj.Parent=parent
@@ -412,6 +420,8 @@ function Loader.load(projectPath, game, ctx, opts)
 		elseif physical and physical:match("%.rbxmx?$") then
 			obj=hydrate(r.deserializeModel(fs.readFile(physical)),parent,logical,physical,if node["$path"] then name else nil)
 			if not obj then return end
+		elseif physical and MeshLoader.isMeshPath(physical) then
+			obj=MeshLoader.build(ctx,parent,name,physical)
 		else
 			obj=if not parent then game else parent:FindFirstChild(name)
 			if not obj and parent==game then
@@ -434,7 +444,23 @@ function Loader.load(projectPath, game, ctx, opts)
 		end
 		metadata(obj,info)
 		if children then
+			local names={}
+			for _,item in children do names[item]=true end
+			local function sibling(other)
+				local found=file(logical.."/"..other)
+				return found and fs.readFile(found)
+			end
 			for _,item in children do
+				if MeshLoader.isMeshPath(item) then
+					if MeshLoader.shadowed(item,names,sibling) then continue end
+					local found=file(logical.."/"..item)
+					local ok,problem=true,nil
+					if found then ok,problem=pcall(MeshLoader.parse,found) end
+					if not ok then
+						stdio.ewrite("[rbxsim] mesh file skipped: "..item..": "..tostring(problem):match("^[^\n]*").."\n")
+						continue
+					end
+				end
 				if item==init or item:sub(1,1)=="." or item:match("%.meta%.json$") or item:match("%.project%.json$") then continue end
 				local sub,stem,kind=logical.."/"..item,classify(item)
 				local found,contents=file(sub,kind and item:match("%.lua[u]?$"))
@@ -449,6 +475,12 @@ function Loader.load(projectPath, game, ctx, opts)
 			local sub=mappedPath(root,child["$path"],resolution.manifest~=path)
 			if type(child["$path"])=="table" and not file(sub) and not list(sub) then continue end
 			walk(obj,key,child,sub)
+		end
+	end
+	ctx.projectRoot,ctx.meshOverlays=root,{}
+	for _,entry in resolution.files do
+		if entry.inProject and MeshLoader.isMeshPath(entry.logicalPath) then
+			ctx.meshOverlays[Loader.normalize(root.."/"..entry.logicalPath):lower()]=entry.physicalPath
 		end
 	end
 	local actual=assert(file(path),"Missing project "..path)
@@ -470,7 +502,7 @@ function Loader.load(projectPath, game, ctx, opts)
 end
 
 local scriptSuffixes={[".server.luau"]="Script",[".client.luau"]="LocalScript",[".server.lua"]="Script",[".client.lua"]="LocalScript"}
-local classes={lua="ModuleScript",luau="ModuleScript",txt="StringValue",json="ModuleScript",rbxm="Model",rbxmx="Model"}
+local classes={lua="ModuleScript",luau="ModuleScript",txt="StringValue",json="ModuleScript",rbxm="Model",rbxmx="Model",obj="MeshFile",glb="MeshFile",gltf="MeshFile"}
 function classify(name)
 	for suffix,class in scriptSuffixes do
 		if name:sub(-#suffix)==suffix then return name:sub(1,-#suffix-1),class end
