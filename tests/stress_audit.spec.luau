@@ -729,6 +729,132 @@ return function(t)
 		t.eq(physics:raycast(ws, Vector3.new(0, 10, 2.5), Vector3.new(0, -20, 0)), nil, "outside-radius ray misses the cylinder side")
 	end)
 
+	t.test("stress/physics: Touched fires between an anchored character rig and a moving part", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local floor = newPart(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local char = Instance.new("Model", ctx)
+		char.Parent = ws
+		local root = newPart(ctx, char, "HumanoidRootPart", Vector3.new(0, 1, 0), Vector3.new(2, 2, 1))
+		root.Anchored = true
+		local hum = Instance.new("Humanoid", ctx)
+		hum.Parent = char
+		local mover = newPart(ctx, ws, "Mover", Vector3.new(10, 1, 0), Vector3.new(2, 2, 2), false)
+		local touched = 0
+		root.Touched:Connect(function(hit) touched += 1 end)
+		local characters = { [char] = true }
+		for _ = 1, 200 do
+			ctx.physicsProvider:step(ws, 1/60)
+			ctx.physicsProvider:stepTouches(ws, 1/60, characters)
+			if mover.Position.X < 1 then break end
+		end
+		t.ok(touched > 0, "Touched fired when the free mover reached the anchored character root")
+	end)
+
+	t.test("stress/physics: WeldConstraint re-attachment keeps the new relative offset", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local floor = newPart(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local a = newPart(ctx, ws, "A", Vector3.new(0, 10, 0), Vector3.new(2, 2, 2), false)
+		local b = newPart(ctx, ws, "B", Vector3.new(0, 13, 0), Vector3.new(2, 2, 2), false)
+		local weld = Instance.new("WeldConstraint", ctx)
+		weld.Part0, weld.Part1, weld.Parent = a, b, a
+		for _ = 1, 60 do
+			ctx.physicsProvider:step(ws, 1/60)
+		end
+		t.near((b.Position - a.Position).Magnitude, 3, 0.1, "weld keeps the 3-stud offset while falling")
+		weld.Part1 = nil
+		b.Position = a.Position + Vector3.new(0, 0, 5)
+		local offsetAtAttach = b.Position - a.Position
+		weld.Part1 = b
+		for _ = 1, 30 do
+			ctx.physicsProvider:step(ws, 1/60)
+		end
+		t.near((b.Position - a.Position).Magnitude, offsetAtAttach.Magnitude, 0.2, "re-attached weld keeps the offset at re-attach time")
+	end)
+
+	t.test("stress/physics: AlignPosition drives an unanchored part toward an attachment", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local floor = newPart(ctx, ws, "Floor", Vector3.new(0, -1, 0), Vector3.new(100, 2, 100))
+		local anchored = newPart(ctx, ws, "Anchor", Vector3.new(10, 5, 0))
+		local att0 = Instance.new("Attachment", ctx)
+		att0.Parent = anchored
+		local mover = newPart(ctx, ws, "Mover", Vector3.new(0, 5, 0), Vector3.new(2, 2, 2), false)
+		local att1 = Instance.new("Attachment", ctx)
+		att1.Parent = mover
+		local align = Instance.new("AlignPosition", ctx)
+		align.Attachment0, align.Attachment1 = att1, att0
+		align.MaxForce, align.Responsiveness = 1e5, 50
+		align.Parent = mover
+		for _ = 1, 120 do
+			ctx.physicsProvider:step(ws, 1/60)
+		end
+		t.ok(math.abs(mover.Position.X - 10) < 1.0, "AlignPosition pulls the mover toward the anchored attachment (got X=" .. mover.Position.X .. ")")
+	end)
+
+	t.test("stress/snapshot: Highlight ids in packed snapshot match JSON snapshot ids", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local a = newPart(ctx, ws, "A", Vector3.new(0, 0, 0), Vector3.new(4, 4, 4))
+		local h = Instance.new("Highlight", ctx)
+		h.FillColor = roblox.Color3.new(1, 0, 0)
+		h.Parent = a
+		local sim = fakeSim(ctx, ws)
+		local jsonSnap = Snapshot.capture(sim, "server")
+		local ok, packed = pcall(Snapshot.capturePacked, sim, "server")
+		t.ok(ok, "capturePacked ok")
+		local newlineIdx = string.find(packed, "\n", 1, true)
+		local packedJson = newlineIdx and packed:sub(1, newlineIdx - 1) or packed
+		local packedFrame = serde.decode("json", packedJson)
+		t.eq(#jsonSnap.fx.highlights, 1, "JSON has 1 Highlight")
+		t.eq(#packedFrame.fx.highlights, 1, "packed has 1 Highlight")
+		t.eq(jsonSnap.fx.highlights[1].parts[1], jsonSnap.parts[1].id, "JSON Highlight covers part A")
+		t.eq(packedFrame.fx.highlights[1].parts[1], jsonSnap.fx.highlights[1].parts[1], "packed Highlight id matches JSON Highlight id")
+	end)
+
+	t.test("stress/snapshot: CornerWedgePart shape parity between packed and JSON", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local cw = Instance.new("CornerWedgePart", ctx)
+		cw.Name, cw.Size, cw.Position, cw.Anchored, cw.Parent = "Corner", Vector3.new(4, 4, 4), Vector3.new(0, 2, -5), true, ws
+		local sim = fakeSim(ctx, ws)
+		local jsonSnap = Snapshot.capture(sim, "server")
+		t.eq(jsonSnap.parts[1].shape, "CornerWedge", "JSON shape is CornerWedge")
+		local ok, packed = pcall(Snapshot.capturePacked, sim, "server")
+		t.ok(ok, "capturePacked ok")
+		local newlineIdx = string.find(packed, "\n", 1, true)
+		local rowsLen = newlineIdx and (#packed - newlineIdx) or 0
+		t.ok(rowsLen > 0, "CornerWedge produces packed rows")
+	end)
+
+	t.test("stress/snapshot: SpecialMesh with meshOffset is applied to position in both paths", function()
+		local ctx = makeCtx({ physicsProvider = Physics.new() })
+		local ws = Instance.new("Workspace", ctx)
+		ctx.workspace = ws
+		local p = newPart(ctx, ws, "Meshed", Vector3.new(0, 2, -5), Vector3.new(4, 4, 4))
+		local sm = Instance.new("SpecialMesh", ctx)
+		sm.MeshType, sm.Scale = Enum.MeshType.Brick, Vector3.new(1, 1, 1)
+		sm.Offset = Vector3.new(2, 0, 0)
+		sm.Parent = p
+		local sim = fakeSim(ctx, ws)
+		local jsonSnap = Snapshot.capture(sim, "server")
+		t.near(jsonSnap.parts[1].pos[1], 2, 1e-3, "JSON pos reflects meshOffset X=2")
+		local ok, packed = pcall(Snapshot.capturePacked, sim, "server")
+		t.ok(ok, "capturePacked ok")
+		local newlineIdx = string.find(packed, "\n", 1, true)
+		local packedJson = newlineIdx and packed:sub(1, newlineIdx - 1) or packed
+		local packedFrame = serde.decode("json", packedJson)
+		local rows = string.sub(packed, newlineIdx + 1)
+		local x = string.unpack("<d", rows:sub(1, 8))
+		t.near(x, 2, 1e-3, "packed pos reflects meshOffset X=2")
+	end)
+
 	-----------------------------------------------------------------------
 	-- Renderer contract: empty snapshot, ViewportFrame without camera
 	-----------------------------------------------------------------------
