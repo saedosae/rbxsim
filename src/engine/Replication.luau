@@ -2,14 +2,18 @@ local D = require("../core/Datatypes")
 local Instance=require("../core/Instance")
 local Replication={}
 Replication.__index=Replication
+local CF,V=D.CFrame,D.Vector3
 local angled={Position=true,Orientation=true,Rotation=true}
 local roots={"Workspace","ReplicatedFirst","ReplicatedStorage","Lighting","Players","StarterGui","StarterPlayer","SoundService","ProximityPromptService"}
 
 -- Copy a value across the network boundary, mapping Instances to the receiving side.
 local function transfer(value,map)
 	local kind=type(value)
-	if kind~="table" and kind~="buffer" and kind~="function" and kind~="thread" then return D.fromRoblox(value) end
-	if kind=="table" and rawget(value,"__rbxType")=="Instance" then return map[value] end
+	if kind=="table" then
+		local class=getmetatable(value)
+		if (class==CF or class==V) and table.isfrozen(value) then return value end
+		if rawget(value,"__rbxType")=="Instance" then return map[value] end
+	elseif kind~="buffer" and kind~="function" and kind~="thread" then return D.fromRoblox(value) end
 	return D.wireCopy(value,function(inst) return map[inst] end)
 end
 
@@ -209,7 +213,7 @@ function Replication:mutate(kind,obj,key,value)
 				slot[obj].value=value
 				continue
 			end
-			change={kind=kind,key=key,value=value}
+			change={kind=kind,key=key,value=value,client=client,obj=obj,at=0,moves=false}
 			slot[obj]=change
 		end
 		change.client,change.obj=client,obj

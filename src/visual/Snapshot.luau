@@ -750,12 +750,12 @@ local function surfaceCanvasSize(inst: any, size: any, face: string): any
 	return field(inst, "CanvasSize") or Vector2.new(800, 600)
 end
 
-local function collectSurfaceGuis(ws: any, wsDescendants: { any }, playerGui: any): { any }
+local function collectSurfaceGuis(ws: any, wsDescendants: { any }, guiDescendants: { any }): { any }
 	local out, seen = {}, {}
 	if ws == nil then
 		return out
 	end
-	for _, list in { wsDescendants, rawDescendants(playerGui) } do
+	for _, list in { wsDescendants, guiDescendants } do
 		for _, inst in list do
 			if seen[inst] or not fastIsA(inst, surfaceGuiClassCache, "SurfaceGui") then
 				continue
@@ -1147,6 +1147,24 @@ local function attachViewports(lists: { { any } }, roots: { any })
 	end
 end
 
+local fxCache: { [string]: boolean } = {}
+local function fxInstances(descendants: { any }): { any }
+	local out = {}
+	for _, inst in descendants do
+		local cn = rawget(inst, "__className")
+		local wanted = fxCache[cn]
+		if wanted == nil then
+			wanted = Types.isA(cn, "Beam") or Types.isA(cn, "ParticleEmitter") or Types.isA(cn, "Highlight")
+				or Types.isA(cn, "BillboardGui") or Types.isA(cn, "SurfaceGui")
+			fxCache[cn] = wanted
+		end
+		if wanted then
+			table.insert(out, inst)
+		end
+	end
+	return out
+end
+
 local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any): any
 	view = view or Snapshot.defaultView(sim)
 	local vm, kind, idx = Snapshot.resolveVM(sim, view)
@@ -1184,11 +1202,12 @@ local function capture(sim: any, view: string?, partsOf: (any, { any }) -> any):
 	end
 	local simTime = scheduler and field(scheduler, "now") or 0
 	local frame = scheduler and field(scheduler, "frame") or 0
-	local fx, highlightCount = collectFx(wsDescendants)
-	local guiDescendants = rawDescendants(playerGui)
-	fx.billboards = collectBillboards(ws, wsDescendants, guiDescendants, camera, vh)
-	fx.surfaceGuis = collectSurfaceGuis(ws, wsDescendants, playerGui)
-	fx.highlights = collectHighlights(wsDescendants, guiDescendants)
+	local wsFx = fxInstances(wsDescendants)
+	local guiFx = fxInstances(rawDescendants(playerGui))
+	local fx, highlightCount = collectFx(wsFx)
+	fx.billboards = collectBillboards(ws, wsFx, guiFx, camera, vh)
+	fx.surfaceGuis = collectSurfaceGuis(ws, wsFx, guiFx)
+	fx.highlights = collectHighlights(wsFx, guiFx)
 	local itemLists = { gui }
 	for _, list in { fx.billboards, fx.surfaceGuis } do
 		for _, surface in list do
