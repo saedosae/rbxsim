@@ -127,17 +127,17 @@ function Scheduler:makeCoroutineLib()
 	co.resume = function(thread, ...)
 		return self:resumeUser(thread, ...)
 	end
-	co.wrap = function(fn)
-		local thread = coroutine.create(fn)
+	co.wrap = function(...)
+		local thread = coroutine.create(...)
 		return function(...)
 			local results = table.pack(self:resumeUser(thread, ...))
 			if not results[1] then
 				error(results[2], 2)
 			end
-			return table.unpack(results, 2, results.n)
+			return table.unpack(results, 2)
 		end
 	end
-	return co
+	return table.freeze(co)
 end
 
 -- True only inside a simulated thread. The host thread can yield too, but nothing resumes it.

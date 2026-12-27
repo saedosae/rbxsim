@@ -334,15 +334,15 @@ return function(t)
 				"v 0 0 3", "v 12 0 3", "v 12 7 3", "v 0 7 3",
 				"f 1 2 3 4", "f 5 8 7 6",
 			}, "\n") .. "\n"
-			fs.writeFile(root .. "/assets/cold_spawn.obj", objSrc)
-			fs.writeFile(root .. "/assets/cold_iso.obj", objSrc)
-			fs.writeFile(root .. "/assets/cold_co.obj", objSrc)
-			fs.writeFile(root .. "/assets/cold_wrap.obj", objSrc)
+			fs.writeDir(root .. "/uncached")
 			local sim = SimWorld.boot(root, { players = 1 })
+			fs.writeFile(root .. "/uncached/cold_spawn.obj", objSrc)
+			fs.writeFile(root .. "/uncached/cold_co.obj", objSrc)
+			fs.writeFile(root .. "/uncached/cold_wrap.obj", objSrc)
 			sim:evalServer([[
 				_G.coldDone = false
 				task.spawn(function()
-					local p = game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_spawn.obj")
+					local p = game:GetService("AssetService"):CreateMeshPartAsync("uncached/cold_spawn.obj")
 					_G.coldSize = p.Size
 					_G.coldDone = true
 				end)
@@ -352,7 +352,7 @@ return function(t)
 			t.eq(sim:evalServer("return { _G.coldSize.X, _G.coldSize.Y, _G.coldSize.Z }"), { 12, 7, 3 })
 			local coOk, coX, coStatus = sim:evalServer([[
 				local co = coroutine.create(function()
-					return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_co.obj").Size.X
+					return game:GetService("AssetService"):CreateMeshPartAsync("uncached/cold_co.obj").Size.X
 				end)
 				local ok2, x = coroutine.resume(co)
 				return ok2, x, coroutine.status(co)
@@ -362,14 +362,25 @@ return function(t)
 			t.eq(coStatus, "dead")
 			local wrapX = sim:evalServer([[
 				local f = coroutine.wrap(function()
-					return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_wrap.obj").Size.X
+					return game:GetService("AssetService"):CreateMeshPartAsync("uncached/cold_wrap.obj").Size.X
 				end)
 				return f()
 			]])
 			t.eq(wrapX, 12)
+			local frozenOk, wrapCount, missingErr = sim:evalServer([[
+				local okMut = pcall(function() coroutine.tag = 1 end)
+				local f = coroutine.wrap(function() coroutine.yield(nil, "middle", nil) end)
+				local r = table.pack(f())
+				local _, msg = pcall(function() return coroutine.wrap() end)
+				return not okMut, r.n, tostring(msg)
+			]])
+			t.eq(frozenOk, true)
+			t.eq(wrapCount, 2)
+			t.contains(missingErr, "missing argument #1")
 			local iso = SimWorld.boot(root, { players = 1, breadcrumbPath = root .. "/crumb.json" })
+			fs.writeFile(root .. "/uncached/cold_iso.obj", objSrc)
 			local isoX = iso:evalServer([[
-				return game:GetService("AssetService"):CreateMeshPartAsync("assets/cold_iso.obj").Size.X
+				return game:GetService("AssetService"):CreateMeshPartAsync("uncached/cold_iso.obj").Size.X
 			]])
 			t.eq(isoX, 12)
 		end)
