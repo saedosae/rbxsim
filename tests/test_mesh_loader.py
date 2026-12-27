@@ -259,6 +259,56 @@ def test_batch_rasterizer_matches_the_triangle_rasterizer(folder):
     assert np.array_equal(buffers[0][0], buffers[1][0]) and np.array_equal(buffers[0][1], buffers[1][1])
 
 
+def test_shared_diagonal_keeps_its_center_pixel(folder):
+    for size, x, y in ((9, 0.3, 0.8), (65, 0.4, 0.9)):
+        a, b = (x, y, 1), (size - x, size - y, 1)
+        triangles = np.array([[a, b, (x, b[1], 1)], [b, a, (b[0], y, 1)]])
+        for batched in (False, True):
+            renderer = Renderer({"camera": camera()}, size, size)
+            renderer._reset_buffers(np.zeros((size, size, 4), dtype=np.uint8))
+            if batched:
+                renderer._raster_batch(triangles, np.array([2, 1]))
+            else:
+                for triangle, face in zip(triangles.tolist(), (2, 1)):
+                    renderer._raster_tri_opaque(*triangle, face)
+            assert renderer.owner[size // 2, size // 2] == 1
+
+
+def test_only_visible_mesh_faces_are_shaded(folder):
+    hidden = part(mesh=cube_mesh(), color=(1, 0, 0))
+    front = part((0, 0, 3), mesh=cube_mesh(), color=(0, 1, 0))
+    renderer, image = shot([hidden, front], camera((0, 0, 7)))
+    assert np.array_equal(image, shot([front], camera((0, 0, 7)))[1])
+    visible = set(renderer.used_faces) - {0}
+    assert visible and visible == set(renderer.faces) == set(renderer.face_colors)
+    for face in visible:
+        base, n, material, world, nearby, depth = renderer.faces[face]
+        assert base == (0, 1, 0)
+        center = renderer._face_center(world)
+        assert renderer.face_colors[face] == renderer._opaque_shade(base, n, material, center, nearby, depth)
+
+
+def test_mesh_lighting_matches_scalar_shading(folder):
+    rng = np.random.default_rng(42)
+    lights = [{"kind": kind, "pos": rng.uniform(-2, 2, 3).tolist(), "range": 10, "color": rng.random(3).tolist(),
+               "dir": None if kind == "PointLight" else [0, 0, -1]}
+              for kind in ("PointLight", "SpotLight", "SurfaceLight") * 2]
+    base = rng.random((32, 3))
+    normals = rng.normal(size=(32, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    points = rng.uniform(-3, 3, (32, 3))
+    depths = rng.uniform(0.1, 55, 32)
+    for clock in (0, 14):
+        light = {"clockTime": clock, "colorShiftTop": [0.2, 0.4, 0.5], "exposureCompensation": 1, "fogEnd": 50}
+        renderer = Renderer({"camera": camera(), "lights": lights, "lighting": light})
+        for material in ("Wood", "Metal", "Neon"):
+            for nearby in (None, np.arange(3), np.arange(6)):
+                expected = [renderer._opaque_shade(tuple(c), tuple(n), material, tuple(p), nearby, d)
+                            for c, n, p, d in zip(base, normals, points, depths)]
+                actual = renderer._opaque_shade_batch(base, normals, material, points, nearby, depths)
+                assert np.array_equal(actual, expected), (clock, material, nearby)
+
+
 def test_packed_parts_draw_what_the_plain_list_draws(folder):
     parts = [part((-1, 0, 0), mesh=cube_mesh()), part((1, 0, 0), color=(0, 1, 0)),
              part((0, 1.2, 0), (1, 1, 1), mesh=cube_mesh(), transparency=0.5)]

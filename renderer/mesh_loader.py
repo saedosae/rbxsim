@@ -46,16 +46,22 @@ class Mesh:
         self.max = np.asarray(points.max(axis=0) if bounds_max is None else bounds_max, dtype=np.float64)
         self.size = self.max - self.min
         self.center = (self.max + self.min) * 0.5
+        self._normalized = None
 
     def normalized(self):
+        if self._normalized is not None:
+            return self._normalized
         flat = self.size <= 1e-9
         scale = np.where(flat, 1.0, self.size)
         triangles = (self.triangles - self.center) / scale
         triangles[:, :, flat] = 0.0
         normals = None
         if self.normals is not None:
-            normals = self.normals * np.where(flat, 1.0, self.size)
-        return triangles, normals
+            normals = self.normals * scale
+            normals.flags.writeable = False
+        triangles.flags.writeable = False
+        self._normalized = triangles, normals
+        return self._normalized
 
 
 def linear_to_srgb(color):
