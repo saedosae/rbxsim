@@ -1,10 +1,26 @@
+import argparse
+import json
 import os
 import sys
 
 import bpy
+from mathutils import Matrix
 
 
-def export(output):
+def rest_bones():
+    to_y_up = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
+
+    def bone_tree(bone, transform):
+        world = transform @ bone.matrix_local
+        return {"name": bone.name, "world": [list(row) for row in world],
+                "children": [bone_tree(child, transform) for child in bone.children]}
+
+    return [bone_tree(bone, to_y_up @ obj.matrix_world)
+            for obj in bpy.context.scene.objects if obj.type == "ARMATURE"
+            for bone in obj.data.bones if not bone.parent]
+
+
+def export(output, rig=True, obj_paths="COPY"):
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     if not meshes:
         raise SystemExit("blender_export: the scene has no mesh objects")
@@ -12,10 +28,14 @@ def export(output):
         bpy.ops.object.mode_set(mode="OBJECT")
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     if output.lower().endswith(".glb"):
-        bpy.ops.export_scene.gltf(filepath=output, export_format="GLB", export_yup=True, export_apply=True)
+        bpy.ops.export_scene.gltf(filepath=output, export_format="GLB", export_yup=True, export_apply=True,
+                                  export_texcoords=True, export_normals=True, export_materials="EXPORT",
+                                  export_image_format="AUTO", export_skins=rig, export_rest_position_armature=True,
+                                  export_def_bones=False, export_leaf_bone=False)
     elif output.lower().endswith(".obj"):
         bpy.ops.wm.obj_export(filepath=output, export_triangulated_mesh=True, forward_axis="NEGATIVE_Z",
-                              up_axis="Y", apply_modifiers=True, export_materials=True, export_normals=True)
+                              up_axis="Y", apply_modifiers=True, export_materials=True, export_normals=True,
+                              export_uv=True, export_pbr_extensions=True, path_mode=obj_paths)
     else:
         raise SystemExit("blender_export: the output must be .glb or .obj")
 
@@ -51,12 +71,17 @@ def load(source):
 
 def main():
     arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    if len(arguments) != 2:
-        raise SystemExit("usage: blender --background --factory-startup --python blender_export.py -- IN OUT")
-    source, output = (os.path.abspath(a) for a in arguments)
-    load(source)
-    apply_transforms()
-    export(output)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source")
+    parser.add_argument("output")
+    parser.add_argument("--rig", action="store_true")
+    args = parser.parse_args(arguments)
+    load(os.path.abspath(args.source))
+    if not any(o.type == "ARMATURE" for o in bpy.context.scene.objects):
+        apply_transforms()
+    export(os.path.abspath(args.output), rig=args.rig)
+    if args.rig:
+        print("RBXSIM_RIG " + json.dumps(rest_bones()))
 
 
 if __name__ == "__main__":

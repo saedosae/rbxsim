@@ -795,8 +795,34 @@ local notableMaterials = {
 }
 local primitiveMeshes = { Sphere = true, Cylinder = true, SpecialCylinder = true, Wedge = true, Head = true, Brick = true }
 
+local function partPbr(inst, surface, texture)
+	local attributes = rawget(inst, "__attributes")
+	local metallic = attributes and num(attributes.rbxsim_metallic, nil)
+	local roughness = attributes and num(attributes.rbxsim_roughness, nil)
+	if rawget(inst, "__className") == "MeshPart" then
+		texture = inst:_rawGet("TextureID")
+	end
+	if not surface and not metallic and not roughness and (not texture or texture == "") then return nil end
+	local pbr = {}
+	if surface then
+		local props = rawget(surface, "__props")
+		pbr.colorMap = MeshLoader.snapshotTexture(inst, props.ColorMap)
+		pbr.normalMap = MeshLoader.snapshotTexture(inst, props.NormalMap)
+		pbr.metalnessMap = MeshLoader.snapshotTexture(inst, props.MetalnessMap)
+		pbr.roughnessMap = MeshLoader.snapshotTexture(inst, props.RoughnessMap)
+		if props.Color then pbr.color = color3(props.Color) end
+		if props.AlphaMode then
+			pbr.alphaMode = if type(props.AlphaMode) == "string" then props.AlphaMode else enumName(props.AlphaMode, "Overlay")
+		end
+	end
+	if not pbr.colorMap and texture then pbr.colorMap = MeshLoader.snapshotTexture(inst, texture) end
+	if metallic then pbr.metallic = math.clamp(metallic, 0, 1) end
+	if roughness then pbr.roughness = math.clamp(roughness, 0, 1) end
+	return if next(pbr) then pbr else nil
+end
+
 local function partDetails(inst, size)
-	local mesh, visualSize, meshOffset, decals, fileMesh
+	local mesh, visualSize, meshOffset, decals, fileMesh, surface, texture
 	for _, child in rawget(inst, "__children") or {} do
 		local class = rawget(child, "__className")
 		if (class == "SpecialMesh" or class == "CylinderMesh" or class == "BlockMesh") and not mesh then
@@ -808,6 +834,7 @@ local function partDetails(inst, size)
 			elseif class == "BlockMesh" then
 				kind = "Brick"
 			else
+				texture = child:_rawGet("TextureId")
 				kind = enumName(field(child, "MeshType"), "Head")
 				if kind == "Cylinder" then
 					kind = "SpecialCylinder"
@@ -822,6 +849,8 @@ local function partDetails(inst, size)
 			if primitiveMeshes[kind] then
 				visualSize = arr3(size * scale)
 			end
+		elseif class == "SurfaceAppearance" and not surface then
+			surface = child
 		elseif (class == "Decal" or class == "Texture") and (not decals or #decals < 6) then
 			local transparency = num(field(child, "Transparency"), 0)
 			if transparency < 0.95 then
@@ -841,7 +870,7 @@ local function partDetails(inst, size)
 			meshOffset = if offset and (offset.X ~= 0 or offset.Y ~= 0 or offset.Z ~= 0) then offset else nil
 		end
 	end
-	return mesh, visualSize, decals, meshOffset
+	return mesh, visualSize, decals, meshOffset, partPbr(inst, surface, texture)
 end
 
 local function drawnPart(inst: any): (number?, any, any, any)
@@ -879,7 +908,7 @@ local function collectParts(wsDescendants: { any }): { any }
 			local uv = cf.UpVector
 			local lv = cf.LookVector
 			local material = enumName(if props then props.Material else field(inst, "Material"), "Plastic")
-			local mesh, visualSize, decals, meshOffset = partDetails(inst, size)
+			local mesh, visualSize, decals, meshOffset, pbr = partDetails(inst, size)
 			if meshOffset then
 				pos = pos + rv * meshOffset.X + uv * meshOffset.Y - lv * meshOffset.Z
 			end
@@ -898,6 +927,7 @@ local function collectParts(wsDescendants: { any }): { any }
 				material = material,
 				mat = if notableMaterials[material] then material else nil,
 				mesh = mesh,
+				pbr = pbr,
 				visualSize = visualSize,
 				decals = decals,
 				castShadow = castShadow(inst, props),
@@ -918,7 +948,7 @@ local function packParts(descendants: { any }): (any, string?)
 		local transparency, props, cf, size = drawnPart(inst)
 		if transparency then
 			local x, y, z, a, b, c, d, e, f, g, h, i = cf:GetComponents()
-			local mesh, visualSize, decals, meshOffset = partDetails(inst, size)
+			local mesh, visualSize, decals, meshOffset, pbr = partDetails(inst, size)
 			if meshOffset then
 				local pos = cf.Position + cf.RightVector * meshOffset.X + cf.UpVector * meshOffset.Y - cf.LookVector * meshOffset.Z
 				x, y, z = pos.X, pos.Y, pos.Z
@@ -961,8 +991,8 @@ local function packParts(descendants: { any }): (any, string?)
 			buffer.writef64(rows, at + 168, rawget(inst, "__simId") or -1)
 			sum += x + y + z + a + b + c + d + e + f + g + h + i + sx + sy + sz + red + green + blue
 			local casts = castShadow(inst, props)
-			if mesh or decals or casts == false then
-				details[tostring(count)] = { mesh = mesh, visualSize = visualSize, decals = decals, castShadow = casts }
+			if mesh or pbr or decals or casts == false then
+				details[tostring(count)] = { mesh = mesh, pbr = pbr, visualSize = visualSize, decals = decals, castShadow = casts }
 			end
 			count += 1
 		end
@@ -975,10 +1005,11 @@ end
 -- paths.
 local partFields = {CFrame=true, Position=true, Orientation=true, Rotation=true, Size=true,
 	Shape=true, Color=true, BrickColor=true, Transparency=true, Material=true, CastShadow=true,
-	MeshId=true, MeshSize=true, DoubleSided=true}
-local meshAttributes = {rbxsim_mesh=true, rbxsim_submesh=true}
+	MeshId=true, MeshSize=true, DoubleSided=true, TextureID=true}
+local meshAttributes = {rbxsim_mesh=true, rbxsim_submesh=true, rbxsim_metallic=true, rbxsim_roughness=true}
 local detailFields = {
-	SpecialMesh = {MeshType=true, Scale=true, Offset=true, MeshId=true},
+	SpecialMesh = {MeshType=true, Scale=true, Offset=true, MeshId=true, TextureId=true},
+	SurfaceAppearance = {ColorMap=true, NormalMap=true, MetalnessMap=true, RoughnessMap=true, Color=true, AlphaMode=true},
 	Decal = {Face=true, Color3=true, Transparency=true},
 	Texture = {Face=true, Color3=true, Transparency=true},
 }
