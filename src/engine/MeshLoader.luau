@@ -9,6 +9,12 @@ local V, CF = D.Vector3, D.CFrame
 local MeshLoader = {}
 
 local PRIORITY = { glb = 3, gltf = 2, obj = 1 }
+local TEXTURES = { png = true, jpg = true, jpeg = true, webp = true }
+local TEXTURE_FIELDS = {
+	MeshPart = { "TextureID" },
+	SpecialMesh = { "TextureId" },
+	SurfaceAppearance = { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" },
+}
 
 local function extension(path: string): string
 	return string.lower(string.match(path, "%.(%w+)$") or "")
@@ -92,6 +98,8 @@ local function readMtl(path: string, colors)
 			linear = linear or string.find(line, "Blender", 1, true) ~= nil
 		elseif tag == "newmtl" then
 			name = rest
+		elseif tag == "map_Kd" and name and not colors[name] then
+			colors[name] = { 1, 1, 1 }
 		elseif tag == "Kd" and name then
 			local r, g, b = string.match(rest, "^(%S+)%s+(%S+)%s+(%S+)")
 			if r then
@@ -445,6 +453,24 @@ end
 
 function MeshLoader.anchor(obj: any, dir: string)
 	local class = obj.ClassName
+	if class == "Model" and not rawget(obj, "__pivotSet") then
+		local pivot = obj:_rawGet("WorldPivotData")
+		if pivot then obj:_rawSet("WorldPivot", pivot, true) end
+	end
+	local fields = TEXTURE_FIELDS[class]
+	if fields then
+		for _, key in fields do
+			local ref = obj:_rawGet(key)
+			if not ref or ref == "" then
+				local content = obj:_rawGet(if key == "TextureID" then "TextureContent" else key .. "Content")
+				if content and D.typeof(content) == "Content" then ref = content.Uri end
+			end
+			if type(ref) == "string" and TEXTURES[extension(ref)] and not string.find(ref, "://", 1, true) then
+				local path = if isAbsolute(ref) then ref else beside(dir, ref)
+				if path and fs.isFile(path) then obj:_rawSet(key, path, true) end
+			end
+		end
+	end
 	if class ~= "MeshPart" and class ~= "SpecialMesh" and obj:GetAttribute("rbxsim_mesh") == nil then
 		return
 	end
@@ -469,22 +495,54 @@ local function projectOf(ctx: any): (string?, any)
 	return ctx.projectRoot or (server and server.projectRoot), ctx.meshOverlays or (server and server.meshOverlays)
 end
 
-function MeshLoader.resolve(reference: any, projectRoot: string?, overlays: any?): string?
+local function localPath(reference: any, projectRoot: string?, overlays: any?, extensions): string?
 	if type(reference) ~= "string" then return nil end
 	local path = string.gsub(reference, "\\", "/")
 	if string.sub(path, 1, 7) == "file://" then
-		path = string.gsub(string.gsub(string.sub(path, 8), "^/(%a:)", "%1"), "%%20", " ")
+		path = string.gsub(string.sub(path, 8), "^/(%a:)", "%1")
+		path = string.gsub(path, "%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
 	end
-	if not MeshLoader.isMeshPath(path) or string.find(path, "://", 1, true) then
+	if not extensions[extension(path)] or string.find(path, "://", 1, true) or string.find(path, "\0", 1, true) then
 		return nil
 	end
 	if not isAbsolute(path) then
 		if not projectRoot then return nil end
-		path = projectRoot .. "/" .. path
-		local overlaid = overlays and overlays[string.lower(path)]
-		if overlaid then return overlaid end
+		path = string.gsub(projectRoot, "\\", "/"):gsub("/$", "") .. "/" .. string.gsub(path, "^%./", "")
 	end
+	return (overlays and overlays[string.lower(path)]) or path
+end
+
+function MeshLoader.resolve(reference: any, projectRoot: string?, overlays: any?): string?
+	local path = localPath(reference, projectRoot, overlays, PRIORITY)
+	if not path then return nil end
 	return if fs.isFile(path) then path else nil
+end
+
+function MeshLoader.resolveTexture(reference: any, projectRoot: string?, overlays: any?, scheduler: any?): string?
+	local path = localPath(reference, projectRoot, overlays, TEXTURES)
+	if not path then return nil end
+	local exists = if scheduler and scheduler.running > 0 then scheduler:hostCall(fs.isFile, path) else fs.isFile(path)
+	return if exists then path else nil
+end
+
+function MeshLoader.snapshotTexture(inst: any, reference: any): string?
+	if type(reference) ~= "string" or reference == "" then return nil end
+	local ctx = rawget(inst, "__ctx")
+	local root, overlays = projectOf(ctx)
+	local project = ctx and ctx.world and ctx.world.project
+	if root and project and project.overlayResolution then
+		if not project.textureOverlays then
+			local textures = {}
+			for _, entry in project.overlayResolution.files do
+				if entry.inProject and TEXTURES[extension(entry.logicalPath)] then
+					textures[string.lower(root .. "/" .. entry.logicalPath)] = entry.physicalPath
+				end
+			end
+			project.textureOverlays = textures
+		end
+		overlays = project.textureOverlays
+	end
+	return MeshLoader.resolveTexture(reference, root, overlays, ctx and ctx.scheduler)
 end
 
 local function editableData(editable: any)
@@ -531,15 +589,7 @@ function MeshLoader.adopt(part: any, editable: any?)
 		local inScheduler = ctx and ctx.scheduler and ctx.scheduler.running and ctx.scheduler.running > 0
 		if inScheduler then
 			if type(ref) == "string" and MeshLoader.isMeshPath(ref) then
-				local p = string.gsub(ref, "\\", "/")
-				if string.sub(p, 1, 7) == "file://" then
-					p = string.gsub(string.gsub(string.sub(p, 8), "^/(%a:)", "%1"), "%%20", " ")
-				end
-				if not isAbsolute(p) and root then
-					p = root .. "/" .. p
-					local overlaid = overlays and overlays[string.lower(p)]
-					if overlaid then p = overlaid end
-				end
+				local p = localPath(ref, root, overlays, PRIORITY)
 				local cached = parsedCache[p]
 				if cached then
 					center, size = union(cached)
@@ -564,23 +614,7 @@ local function ratio(a: number, b: number): number
 	return if b > 1e-9 then a / b else 1
 end
 
-function MeshLoader.snapshotMesh(inst: any, size: any, projectRoot: string?, special: any?): (any, any, any)
-	local editable = rawget(inst, "__contentObject")
-	local attributes = rawget(inst, "__attributes")
-	local named = attributes and attributes.rbxsim_mesh
-	local class = rawget(inst, "__className")
-	if not (class == "MeshPart" or named or special) then
-		return nil
-	end
-	if not special and editable and editable.ClassName == "EditableMesh" then
-		local verts, faces, center, extent = editableData(editable)
-		if not verts then return nil end
-		local entry = { kind = "EditableMesh", verts = verts, faces = faces }
-		local created = rawget(inst, "__meshBounds")
-		if not created then return entry end
-		local scale = V.new(ratio(size.X, created.size.X), ratio(size.Y, created.size.Y), ratio(size.Z, created.size.Z))
-		return entry, extent * scale, (center - created.center) * scale
-	end
+local function fileSnapshot(inst, projectRoot, special, attributes, named)
 	local root, overlays = projectOf(rawget(inst, "__ctx"))
 	root = projectRoot or root
 	local holder = special or inst
@@ -610,6 +644,34 @@ function MeshLoader.snapshotMesh(inst: any, size: any, projectRoot: string?, spe
 	entry.scale = { scale.X, scale.Y, scale.Z }
 	return entry, V.new(math.abs(extent.X * scale.X), math.abs(extent.Y * scale.Y), math.abs(extent.Z * scale.Z)),
 		center * scale + special.Offset
+end
+
+function MeshLoader.snapshotMesh(inst: any, size: any, projectRoot: string?, special: any?): (any, any, any)
+	local attributes = rawget(inst, "__attributes")
+	local named = attributes and attributes.rbxsim_mesh
+	local class = rawget(inst, "__className")
+	if not (class == "MeshPart" or named or special) then
+		return nil
+	end
+	local editable = rawget(inst, "__contentObject")
+	if not special and editable and editable.ClassName == "EditableMesh" then
+		local verts, faces, center, extent = editableData(editable)
+		if not verts then return nil end
+		local entry = { kind = "EditableMesh", verts = verts, faces = faces }
+		local created = rawget(inst, "__meshBounds")
+		if not created then return entry end
+		local scale = V.new(ratio(size.X, created.size.X), ratio(size.Y, created.size.Y), ratio(size.Z, created.size.Z))
+		return entry, extent * scale, (center - created.center) * scale
+	end
+	local ctx = rawget(inst, "__ctx")
+	local scheduler = ctx and ctx.scheduler
+	if scheduler and scheduler.running > 0 then
+		local result = scheduler:hostCall(function()
+			return table.pack(fileSnapshot(inst, projectRoot, special, attributes, named))
+		end)
+		return table.unpack(result, 1, result.n)
+	end
+	return fileSnapshot(inst, projectRoot, special, attributes, named)
 end
 
 return MeshLoader
