@@ -45,6 +45,7 @@ import mesh_loader
 
 NEAR = 0.1
 SMALL_TRIANGLE = 200
+SPAN_LIMIT = 4096
 EDGE_EPSILON = 1e-9
 TILE_WIDTH, TILE_HEIGHT = 256, 64
 PACKED = b"rbxsim packed snapshots\n"
@@ -353,16 +354,19 @@ def _stars(h, w, count):
     return stars[:, 0].astype(np.intp), stars[:, 1].astype(np.intp), stars[:, 2]
 
 
-def build_sky(t, h, w, stars=1.0):
+def build_sky(t, h, w, stars=1.0, visible=None):
     z, hor = sky_palette(t)
-    f = (np.linspace(0.0, 1.0, h, dtype=np.float32) ** 1.6)[:, None]
+    f = (np.linspace(0.0, 1.0, h, dtype=np.float32)[:visible] ** 1.6)[:, None]
     rows = np.asarray(z, np.float32) * (1.0 - f) + np.asarray(hor, np.float32) * f
-    img = np.repeat(rows, w, axis=0).reshape(h, w, 3)
+    img = np.repeat(rows, w, axis=0).reshape(len(rows), w, 3)
     elev = math.sin((t % 24.0 - 6.0) / 12.0 * math.pi)
     nightw = clamp((-elev - 0.05) / 0.4, 0.0, 1.0)
     count = int(h * w * 0.004 * stars)
-    if nightw > 0.01 and count > 0:
+    if nightw > 0.01 and count > 0 and len(rows):
         x, y, brightness = _stars(h, w, count)
+        if len(rows) < h:
+            shown = y < len(rows)
+            x, y, brightness = x[shown], y[shown], brightness[shown]
         np.add.at(img, (y, x), (brightness * nightw).astype(np.float32)[:, None])
         img[y, x] = np.minimum(img[y, x], 1)
     return img
@@ -488,6 +492,61 @@ DECAL_NORMALS = {"Right": (1, 0, 0), "Left": (-1, 0, 0), "Top": (0, 1, 0),
                  "Bottom": (0, -1, 0), "Front": (0, 0, -1), "Back": (0, 0, 1)}
 
 
+@functools.lru_cache(maxsize=32)
+def _read_texture(path, modified, size):
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGBA"))
+
+
+def _mesh_texture(loaded, path):
+    if path:
+        try:
+            if hasattr(mesh_loader, "load_texture"):
+                image = mesh_loader.load_texture(path)
+            else:
+                stat = os.stat(path)
+                image = _read_texture(path, stat.st_mtime_ns, stat.st_size)
+            if image is not None:
+                return image
+        except (OSError, ValueError):
+            pass
+    return getattr(loaded, "texture", None)
+
+
+def _mesh_uvs(loaded, mesh, visible):
+    coords = getattr(loaded, "face_uvs", None)
+    if coords is None:
+        coords = mesh.get("face_uvs", mesh.get("faceUVs"))
+    if coords is not None:
+        coords = np.asarray(coords)
+        if coords.shape == (len(loaded.triangles), 3, 2):
+            return coords[visible]
+    coords = getattr(loaded, "uvs", None)
+    if coords is None:
+        coords = mesh.get("uvs")
+    if coords is None:
+        return None
+    coords = np.asarray(coords).reshape(-1, 2)
+    indices = getattr(loaded, "indices", None)
+    if indices is None:
+        indices = getattr(loaded, "faces", None)
+    if indices is None:
+        indices = mesh.get("faces")
+    if indices is not None:
+        index = np.asarray(indices, dtype=np.intp).reshape(-1, 3)[visible]
+        if index.min() >= 0 and index.max() < len(coords):
+            return coords[index]
+    if len(coords) == 3 * len(loaded.triangles):
+        return coords.reshape(-1, 3, 2)[visible]
+    return None
+
+
+def _perspective_planes(seen, attributes):
+    cofactors = np.cross(seen[:, [1, 2, 0]], seen[:, [2, 0, 1]])
+    determinant = np.einsum("ij,ij->i", seen[:, 0], cofactors[:, 0])
+    return (attributes.transpose(0, 2, 1) @ cofactors) / np.where(determinant != 0, determinant, 1)[:, None, None]
+
+
 # --------------------------------------------------------------------------
 # Renderer
 # --------------------------------------------------------------------------
@@ -541,6 +600,7 @@ class Renderer:
         self._layer = None
         self.sun = sun_direction(self.clock)
         self.sun_color = sun_color(self.clock)
+        self.sky_colors = sky_palette(self.clock)
         self.night = clamp(-self.sun[1] / 0.3)
         ambient = tuple(float(x) * self.brightness for x in light.get("ambient", [0.4, 0.4, 0.45]))
         luminance = sum(c * weight for c, weight in zip(ambient, (0.2126, 0.7152, 0.0722)))
@@ -554,6 +614,7 @@ class Renderer:
             self.fog_color = self.lighting.fog_color
         fx = snap.get("fx") or {}
         self.lights = _as_list(snap.get("lights", fx.get("lights")))[:64]
+        self.pixel_lights = bool(self.lights) and self.lighting.modern
         if self.lights:
             boost = np.array([
                 self.night if light.get("kind", "PointLight") in ("PointLight", "SpotLight") else 0
@@ -566,7 +627,8 @@ class Renderer:
             self.light_dir = np.array([light.get("dir") or [0, 0, 0] for light in self.lights])
             self.light_cone = np.array([
                 math.cos(math.radians(clamp(light.get("angle", 90), 1, 180) * 0.5))
-                if light.get("dir") else -1 for light in self.lights
+                if light.get("dir") and not (self.pixel_lights and light.get("kind") == "PointLight") else -1
+                for light in self.lights
             ])
             self.light_surface = np.array([light.get("kind") == "SurfaceLight" and bool(light.get("dir"))
                                            for light in self.lights])
@@ -876,6 +938,11 @@ class Renderer:
         self.part_index = 0
         self.faces, self.face_colors, self.glowing = {}, {}, set()
         self.gradients, self._meshes = {}, {}
+        self.surfaces, self.normal_planes = {}, {}
+        self.texels = None
+        self._texture_batches = []
+        self._pending_triangles = []
+        self.lighting.balls.clear()
         self._mesh_batches = []
         self._face_extra = 0
         self._xs = np.arange(self.width, dtype=np.float64) + 0.5
@@ -945,10 +1012,10 @@ class Renderer:
     # -- sky / ground ------------------------------------------------------
 
     def draw_sky(self):
-        sky = build_sky(self.clock, self.height, self.width, self.lighting.stars)
-        image = lighting_fx.paint_sky(self, sky)
-        rgba = np.array(image.convert("RGBA"))
         hor = self.horizon_row()
+        visible = int(clamp(hor, 0, self.height))
+        sky = build_sky(self.clock, self.height, self.width, self.lighting.stars, visible)
+        rgba = lighting_fx.paint_sky(self, sky)
         if hor < self.height:
             self.fill_ground(rgba, hor)
         if self.lighting.exposure != 1:
@@ -1066,10 +1133,14 @@ class Renderer:
     def _face_color(self, face):
         if face not in self.face_colors:
             color, n, material, world, nearby, depth = self.faces[face]
-            self.face_colors[face] = self._opaque_shade(color, n, material, self._face_center(world), nearby, depth)
+            if face in self.surfaces and material in SHINY_MATERIALS:
+                material = ""
+            center = self._face_center(world) if nearby is not None or material in SHINY_MATERIALS else None
+            self.face_colors[face] = self._opaque_shade(color, n, material, center, nearby, depth)
         return self.face_colors[face]
 
     def _color_faces(self):
+        self._flush_triangles()
         counts = np.bincount(self.owner.ravel())
         self.used_faces = used = np.flatnonzero(counts).tolist()
         for batch in self._mesh_batches:
@@ -1084,8 +1155,52 @@ class Renderer:
         np.copyto(self.rgba.view(np.uint32)[:, :, 0], colors.view(np.uint32)[self.owner, 0], where=self.owner > 0)
         if self.gradients:
             self._color_gradients(len(colors))
+        for batch in self._texture_batches:
+            self._color_texture(*batch)
+        self._texture_batches.clear()
         if glows.any():
             self.emissive = np.where(glows[self.owner][:, :, None], self.rgba[:, :, :3], np.uint8(0))
+
+    def _color_texture(self, first, count, visible, seen, coords, texture):
+        if seen[:, :, 2].min() >= NEAR:
+            projected = self._mesh_screen(seen)
+            x0, y0 = np.maximum(0, np.floor(projected[:, :, :2].min(axis=(0, 1))).astype(int))
+            x1, y1 = np.ceil(projected[:, :, :2].max(axis=(0, 1))).astype(int)
+        else:
+            x0, y0, x1, y1 = 0, 0, self.width, self.height
+        owners = self.owner[y0:y1, x0:x1]
+        rows, cols = np.nonzero((owners >= first) & (owners < first + count))
+        slots = np.empty(count, dtype=np.int32)
+        slots[visible] = np.arange(len(visible))
+        indices = slots[owners[rows, cols] - first]
+        rows += y0
+        cols += x0
+        pixels = rows * self.width + cols
+        attributes = np.concatenate((coords, np.ones_like(coords[:, :, :1])), axis=2)
+        planes = _perspective_planes(seen, attributes).transpose(1, 2, 0).copy()
+        tex = np.ascontiguousarray(texture, dtype=np.uint8)
+        h, w = tex.shape[:2]
+        samples = tex.view(np.uint32).ravel()
+        colors = self.rgba.view(np.uint32).ravel()
+        if self.texels is None:
+            self.texels = np.full(colors.size, 0xffffffff, np.uint32)
+        for start in range(0, len(pixels), 32768):
+            batch = slice(start, start + 32768)
+            at, ids = pixels[batch], indices[batch]
+            x = (self._xs.take(cols[batch]) - self.width * 0.5) / self.scale
+            y = (self.height * 0.5 - self._ys.take(rows[batch])) / self.scale
+            a, b, c = planes[2]
+            inverse = a.take(ids) * x + b.take(ids) * y + c.take(ids)
+            uv = []
+            for (a, b, c), size in zip(planes, (w, h)):
+                value = (a.take(ids) * x + b.take(ids) * y + c.take(ids)) * size / inverse
+                uv.append(np.floor(value + 1e-9).astype(np.intp) % size)
+            picked = samples.take(uv[1] * w + uv[0])
+            self.texels[at] = picked
+            out = colors.take(at).view(np.uint8).reshape(-1, 4)
+            tint = picked.view(np.uint8).reshape(-1, 4)
+            out[:, :3] = (out[:, :3].astype(np.uint16) * tint[:, :3] + 127) // 255
+            colors[at] = out.view(np.uint32).ravel()
 
     def _color_gradients(self, count):
         ids = [face for face in self.gradients if face < count]
@@ -1214,18 +1329,27 @@ class Renderer:
             return
         material = part.get("mat") or part.get("material") or ""
         emissive = material in ("Neon", "Glow")
-        nearby = self.nearby_lights(pos, rad)
+        pbr = part.get("pbr") or {}
+        if triangle_mesh is None and pbr.get("color") is not None:
+            color = tuple(c * t for c, t in zip(color, pbr["color"]))
+        nearby = None if alpha >= 255 and self.pixel_lights else self.nearby_lights(pos, rad)
         hl_indices = self.highlight_of.get(part.get("id"))
         silhouettes = [self.highlight_shapes[i] for i in hl_indices] if hl_indices else None
 
         if triangle_mesh is not None:
-            self.add_mesh(triangle_mesh, mesh, pos, size, (right, up, look), color, alpha, material, nearby, silhouettes)
+            self.add_mesh(triangle_mesh, mesh, pos, size, (right, up, look), color, alpha, material, nearby, silhouettes,
+                          pbr)
             return
 
+        surface = None
+        if alpha >= 255 and not self._is_viewport_renderer:
+            surface = lighting_fx.surface_properties(material, pbr, None, self.lighting.modern)
         local_faces = None
         if (shape or "").lower() not in ("ball", "sphere"):
             points, local_faces, inside = shape_mesh(shape, size)
         if not local_faces:
+            if surface:
+                self.surfaces.update(dict.fromkeys(range(self._face_id(0), self._face_id(3)), surface))
             self.add_ball(pos, size, color, alpha, material, nearby, silhouettes, part_id=self.part_index)
             return
 
@@ -1258,7 +1382,8 @@ class Renderer:
                 verts = [(*self._project_cs(c)[:2], 1.0 / c[2]) for c in clipped]
             # A pixel's screen footprint extends from its index to the next index.
             xs, ys = [v[0] for v in verts], [v[1] for v in verts]
-            if max(xs) < 0 or min(xs) >= self.width or max(ys) < 0 or min(ys) >= self.height:
+            left, rightmost, top, bottom = min(xs), max(xs), min(ys), max(ys)
+            if rightmost < 0 or left >= self.width or bottom < 0 or top >= self.height:
                 continue
             if backfacing:
                 depth = sum([c[2] for c in clipped]) / len(clipped)
@@ -1266,17 +1391,26 @@ class Renderer:
                 continue
             for shapes in silhouettes or ():
                 shapes.append(verts)
-            if self._covered(int(min(xs)) - 1, int(max(xs)) + 3, int(min(ys)) - 1, int(max(ys)) + 3, max([v[2] for v in verts])):
+            if self._covered(int(left) - 1, int(rightmost) + 3, int(top) - 1, int(bottom) + 3, max([v[2] for v in verts])):
                 continue
             depth = sum([c[2] for c in clipped]) / len(clipped)
             if alpha >= 255:
                 face = self._face_id(number)
                 self.faces[face] = color, n, material, world, nearby, depth
+                if surface:
+                    self.surfaces[face] = surface
                 if emissive:
                     self.glowing.add(face)
                 v0 = verts[0]
-                for i in range(1, len(verts) - 1):
-                    self._raster_tri_opaque(v0, verts[i], verts[i + 1], face, n)
+                if (self.lighting.modern and not self.highlight_geom
+                        and (rightmost - left + 1) * (bottom - top + 1) <= SPAN_LIMIT):
+                    for i in range(1, len(verts) - 1):
+                        self._pending_triangles.append(((v0, verts[i], verts[i + 1]), face))
+                    if len(self._pending_triangles) >= 512:
+                        self._flush_triangles()
+                else:
+                    for i in range(1, len(verts) - 1):
+                        self._raster_tri_opaque(v0, verts[i], verts[i + 1], face, n)
                 if not smooth and not emissive:
                     slope = self._face_slope(verts)
                     for k in range(len(verts)):
@@ -1317,7 +1451,7 @@ class Renderer:
         y = np.clip((0.5 - seen[:, :, 1] / (scale * self.tanHalfV) * 0.5) * self.height, -1e6, 1e6)
         return np.stack([x, y, 1.0 / scale], axis=2)
 
-    def add_mesh(self, loaded, mesh, pos, size, basis, color, alpha, material, nearby, silhouettes):
+    def add_mesh(self, loaded, mesh, pos, size, basis, color, alpha, material, nearby, silhouettes, pbr):
         local, _ = loaded.normalized()
         signs = np.sign(np.array(mesh.get("scale") or (1, 1, 1), dtype=np.float64))
         signs[signs == 0] = 1
@@ -1358,7 +1492,7 @@ class Renderer:
         if alpha >= 255:
             first = self._face_id(0)
             self._raster_batch(triangles, first + indices, normal[indices] if self.highlight_geom else None)
-            self._mesh_batches.append((first, loaded, color, material, nearby, transform))
+            self._mesh_batches.append((first, loaded, color, material, nearby, transform, mesh, pbr))
             return
         emissive = material in ("Neon", "Glow")
         for number, triangle in zip(indices, triangles.tolist()):
@@ -1370,14 +1504,37 @@ class Renderer:
             verts = [tuple(v) for v in triangle]
             self.trans_faces.append((average, "poly", (verts, col, alpha, None, None, emissive, self.part_index, n)))
 
-    def _color_mesh(self, counts, first, loaded, color, material, nearby, transform):
+    def _color_mesh(self, counts, first, loaded, color, material, nearby, transform, mesh, pbr):
         visible = np.flatnonzero(counts[first:first + len(loaded.triangles)])
         if not len(visible):
             return
         faces = (first + visible).tolist()
         base = loaded.colors[visible] if loaded.varied else np.broadcast_to(color, (len(faces), 3))
+        if pbr.get("color") is not None:
+            base = base * pbr["color"]
+        factor = getattr(loaded, "base_color_factor", None)
+        if not loaded.varied and factor is not None and not np.allclose(factor, 1):
+            baked = (np.allclose(color, loaded.colors[0], atol=1 / 255)
+                     and (np.allclose(color, factor, atol=1 / 255)
+                          or np.allclose(color, mesh_loader.linear_to_srgb(factor), atol=1 / 255)))
+            if not baked:
+                base = base * factor
+        surface = None
+        if not self._is_viewport_renderer:
+            surface = lighting_fx.surface_properties(material, pbr, loaded, self.lighting.modern)
+            if surface:
+                self.surfaces.update(dict.fromkeys(faces, surface))
         local, corner_normals = loaded.normalized()
         points, normals, _, back, seen = self._mesh_geometry(local[visible], *transform)
+        coords = _mesh_uvs(loaded, mesh, visible)
+        if coords is not None:
+            texture = _mesh_texture(loaded, pbr.get("colorMap") or mesh.get("texture"))
+            if texture is not None:
+                if loaded.varied:
+                    base = base * color
+                if transform[3]:
+                    coords = coords[:, [0, 2, 1]]
+                self._texture_batches.append((first, len(loaded.triangles), visible, seen, coords, texture))
         depths = seen[:, :, 2]
         averages = np.maximum(NEAR, depths.mean(axis=1))
         for face, rgb, n, tri, avg in zip(faces, base.tolist(), normals.tolist(), points.tolist(), averages.tolist()):
@@ -1400,7 +1557,12 @@ class Renderer:
             area = u[:, 0] * v[:, 1] - v[:, 0] * u[:, 1]
             flat = np.abs(corners - normals[:, None]).max(axis=(1, 2)) < 2e-3
             smooth = (depths.min(axis=1) >= NEAR) & (np.abs(area) >= 1) & ~flat
+            if surface and smooth.any():
+                planes = _perspective_planes(seen[smooth], corners[smooth]).astype(np.float32)
+                self.normal_planes.update(zip((first + visible[smooth]).tolist(), planes))
 
+        if surface and material in SHINY_MATERIALS:
+            material = ""
         flat = ~smooth
         colors = np.empty((len(faces), 3), dtype=np.uint8)
         if flat.any():
@@ -1420,6 +1582,47 @@ class Renderer:
             self.gradients.update(zip((first + visible[smooth]).tolist(), planes))
         self.face_colors.update(zip(faces, map(tuple, colors.tolist())))
 
+    def _flush_triangles(self):
+        if self._pending_triangles:
+            triangles, faces = zip(*self._pending_triangles)
+            self._pending_triangles.clear()
+            self._raster_batch(np.asarray(triangles), np.asarray(faces, np.int32))
+
+    def _raster_spans(self, triangles, faces, area, minx, maxx, miny, maxy):
+        x, y, w = triangles.transpose(2, 1, 0)
+        tri, rows = lighting_fx._row_spans(miny, maxy + 1)
+        low, high = minx.take(tri), maxx.take(tri)
+        value = np.zeros(len(rows))
+        slope = np.zeros(len(area))
+        for k, i, j in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            dx, dy = x[j] - x[i], y[j] - y[i]
+            e = (rows + 0.5 - y[i].take(tri)) * dx.take(tri)
+            step = dy.take(tri)
+            origin = x[i].take(tri) - 0.5
+            at = origin + (e + EDGE_EPSILON) / np.where(step == 0, 1, step)
+            low = np.where(step < 0, np.maximum(low, at), np.where((step == 0) & (e < -EDGE_EPSILON), self.width, low))
+            high = np.where(step > 0, np.minimum(high, at), high)
+            value += (e + step * origin) * w[k].take(tri)
+            slope -= dy * w[k]
+        first = np.ceil(np.minimum(low, self.width)).astype(np.intp)
+        end = np.floor(np.maximum(high, -1)).astype(np.intp) + 1
+        shown = np.flatnonzero(end > first)
+        if not shown.size:
+            return
+        first, counts, tri = first[shown], (end - first)[shown], tri[shown]
+        dz = slope[tri] / area[tri]
+        start = value[shown] / area[tri] + dz * first
+        pixel, steps = lighting_fx._span_pixels(rows[shown] * self.width + first, counts)
+        invz = (np.repeat(start, counts) + np.repeat(dz, counts) * steps).astype(np.float32)
+        self._write_samples(pixel, invz, np.repeat(faces[tri], counts))
+
+    def _write_samples(self, pixel, invz, faces):
+        zbuf, owner = self.zbuf.ravel(), self.owner.ravel()
+        owner[pixel[invz > zbuf[pixel]]] = np.iinfo(owner.dtype).max
+        np.maximum.at(zbuf, pixel, invz)
+        wins = invz == zbuf[pixel]
+        np.minimum.at(owner, pixel[wins], faces[wins])
+
     def _raster_batch(self, triangles, faces, normals=None):
         if self.highlight_geom:
             normals = normals if normals is not None else [None] * len(faces)
@@ -1437,9 +1640,16 @@ class Renderer:
         maxy = np.minimum(self.height - 1, np.floor(y.max(axis=1) - 0.5 + EDGE_EPSILON)).astype(np.int64)
         shown = (area >= 1e-4) & (minx <= maxx) & (miny <= maxy)
         boxes = np.where(shown, (maxx - minx + 1) * (maxy - miny + 1), 0)
-        for i in np.flatnonzero(boxes > SMALL_TRIANGLE).tolist():
+        limit = SPAN_LIMIT if self.lighting.modern else SMALL_TRIANGLE
+        for i in np.flatnonzero(boxes > limit).tolist():
             self._raster_tri_opaque(*triangles[i].tolist(), int(faces[i]))
-        small = np.flatnonzero((boxes > 0) & (boxes <= SMALL_TRIANGLE))
+        small = np.flatnonzero((boxes > 0) & (boxes <= limit))
+        if self.lighting.modern:
+            for start in range(0, len(small), 256):
+                group = small[start:start + 256]
+                self._raster_spans(triangles[group], faces[group], area[group], minx[group], maxx[group],
+                                   miny[group], maxy[group])
+            return
         for start in range(0, len(small), 2048):
             group = small[start:start + 2048]
             counts = boxes[group]
@@ -1457,11 +1667,7 @@ class Renderer:
             w0, w1, w2 = w[which].T
             invz = ((e0[inside] * w0 + e1[inside] * w1 + e2[inside] * w2) * (1.0 / area[which])).astype(np.float32)
             pixel = row[inside] * self.width + col[inside]
-            zbuf, owner = self.zbuf.reshape(-1), self.owner.reshape(-1)
-            owner[pixel[invz > zbuf[pixel]]] = np.iinfo(owner.dtype).max
-            np.maximum.at(zbuf, pixel, invz)
-            wins = invz == zbuf[pixel]
-            np.minimum.at(owner, pixel[wins], faces[which[wins]])
+            self._write_samples(pixel, invz, faces[which])
 
     @staticmethod
     def _face_center(world):
@@ -1938,7 +2144,8 @@ class Renderer:
         nl = math.sqrt(n_cam[0] ** 2 + n_cam[1] ** 2 + n_cam[2] ** 2)
         if nl > 0:
             n_cam = (n_cam[0] / nl, n_cam[1] / nl, n_cam[2] / nl)
-        lit = self.lit_color(color, n_cam, material, pos, nearby)
+        surface = self.surfaces.get(self._face_id(0))
+        lit = self.lit_color(color, n_cam, "" if surface and material in SHINY_MATERIALS else material, pos, nearby)
         fogf = 0.0 if alpha >= 255 and self.lighting.aerial else self.fog_factor(depth)
         lit = mix3(lit, self.fog_color, fogf)
         col = c255(lit)
@@ -1955,7 +2162,7 @@ class Renderer:
             offx = sx / sl * r * 0.35
             offy = -sy / sl * r * 0.35
         emissive = material in ("Neon", "Glow")
-        spec = col if emissive else c255(mix3(lit, (1, 1, 1), 0.55))
+        spec = col if emissive or surface else c255(mix3(lit, (1, 1, 1), 0.55))
         if emissive:
             outline = None
         if alpha >= 255:
