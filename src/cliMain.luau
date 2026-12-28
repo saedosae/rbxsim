@@ -55,6 +55,9 @@ local BOOLEAN = {
 	["strict-ui"] = true,
 	watch = true,
 	["no-watch"] = true,
+	app = true,
+	["no-app"] = true,
+	["no-open"] = true,
 	force = true,
 	["no-telemetry"] = true,
 	["no-hud"] = true,
@@ -212,6 +215,7 @@ local COMMAND_OPTIONS = {
 		"anim-sheet vfx-sheet viewport-sheet highlight-geom all-viewports frames step follow"),
 	eval = optionSet(COMMON, "dm code file"),
 	serve = optionSet(COMMON, "port watch no-watch view"),
+	studio = optionSet(COMMON, "port watch no-watch view no-open app no-app"),
 	proto = optionSet("template port force help version"),
 	selftest = optionSet("help version"),
 	["import-mesh"] = optionSet("out format scale anchored json help version"),
@@ -219,7 +223,7 @@ local COMMAND_OPTIONS = {
 -- Options that only shape how --probe-module loads the module; anything else asks for a real gate run.
 local PROBE_ONLY = optionSet("probe-module json overlay no-studio prod seed epoch signal-behavior trace-loads chunk-warn-lines",
 	"chunk-warn-kb profile isolate timeout _supervised _run _isolated-worker _diag-dir")
-local MAX_POSITIONAL = { ["import-mesh"] = 2, gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, proto = 2, selftest = 1 }
+local MAX_POSITIONAL = { ["import-mesh"] = 2, gate = 2, inspect = 2, diff = 2, fuzz = 2, boot = 2, test = 3, capture = 2, eval = 2, serve = 2, studio = 2, proto = 2, selftest = 1 }
 
 local function checkCommandArgs(name: string, parsed: any)
 	local allowed = COMMAND_OPTIONS[name]
@@ -329,6 +333,7 @@ Usage:
                            [--allow-remote PAT]... [--deny-remote PAT]... [--remote-types all|event|function]
                            [--latency MS] [--no-studio|--prod] [--json]
   rbxsim serve   <project> [--port N] [--players N] [--overlay DIR]... [--no-watch]
+  rbxsim studio  <project> [--port N] [--players N] [--watch|--no-watch] [--app|--no-app] [--no-open]
   rbxsim eval    <project> [--dm server|client] [--code "..." | -f file.luau] [--seconds S]
   rbxsim import-mesh <file.obj|glb|gltf|blend|fbx> [--out PATH] [--format model.json|rbxmx] [--scale N] [--anchored]
   rbxsim --version
@@ -1399,7 +1404,7 @@ function commands.capture(parsed): number
 	return 0
 end
 
-function commands.serve(parsed): number
+function commands.serve(parsed, studio): number
 	local projectPath = parsed.positional[2]
 	if not projectPath then
 		error("usage: rbxsim serve <projectPath> [--port N] [options]")
@@ -1427,6 +1432,12 @@ function commands.serve(parsed): number
 	local handle = Server.start(sim, {
 		port = math.floor(toNumber(parsed.opts.port, 0)),
 		fps = opts.fps,
+		mode = if studio then "studio" else "serve",
+		version = buildInfo().version,
+		view = studio and parsed.opts.view,
+		onExport = studio and studio.onExport,
+		onImportMesh = studio and studio.onImportMesh,
+		onMeshPreview = studio and studio.onMeshPreview,
 		watchPaths = watchPaths,
 		reboot = function()
 			return bootWorld(SimWorld, projectPath, bootOptions(parsed))
@@ -1464,12 +1475,160 @@ function commands.serve(parsed): number
 		end,
 	})
 	handle.play()
+	if studio and not parsed.opts["no-open"] then
+		local args = { rbxsimRoot .. "/tools/launch_studio_app.py", handle.url .. "/" }
+		if parsed.opts["no-app"] then table.insert(args, "--no-app") end
+		local ok, err = pcall(function()
+			local result = process.exec(findPython(), args)
+			if not result.ok then error(result.stderr, 0) end
+		end)
+		if not ok then warn("[rbxsim] Open " .. handle.url .. " in your browser. " .. tostring(err)) end
+	end
 	if watchEnabled then
 		print("[rbxsim] watching for file changes (hot-reload enabled; pass --no-watch to disable)")
 	end
 	print("[rbxsim] press Ctrl+C to stop")
 	-- net.serve keeps the Lune process alive until interrupted.
 	return -1
+end
+
+commands["studio"] = function(parsed): number
+	assert(parsed.positional[2], "usage: rbxsim studio <project> [--port N] [--no-open]")
+	assert(toNumber(parsed.opts.port, 0) <= 65535, "Expected port 0 to 65535")
+	local Snapshot = require("./visual/Snapshot")
+	local Instance = require("./core/Instance")
+	local MeshLoader = require("./engine/MeshLoader")
+	local roblox = require("@lune/roblox")
+	local V = Datatypes.Vector3
+	local function output(sim, prefix, extension)
+		local base = sim.project.root .. "/_preview/" .. prefix .. "_" .. os.time()
+		local path, n = base .. extension, 1
+		while fs.isFile(path) or fs.isDir(path) do
+			n += 1
+			path = base .. "_" .. n .. extension
+		end
+		ensureParent(path)
+		return path
+	end
+
+	local function onImportMesh(sim, body)
+		local folder = output(sim, "import", "")
+		local path = folder .. "/scene.model.json"
+		local args = { rbxsimRoot .. "/tools/import_mesh.py", toAbsolute(body.path), "--out", path, "--scale", tostring(body.scale) }
+		if body.anchored then table.insert(args, "--anchored") end
+		local result = process.exec(findPython(), args)
+		local decoded, info = pcall(serde.decode, "json", result.stdout)
+		if not decoded or not result.ok or not info.ok then
+			error(if decoded and info.error then info.error else (result.stderr .. result.stdout):sub(-600), 0)
+		end
+		local source = serde.decode("json", fs.readFile(path))
+		local origin = V.new(table.unpack(body.position))
+		local function build(node)
+			local obj = Instance.new(node.className, sim.server.ctx)
+			obj.Name = node.name or node.className
+			for key, value in node.properties or {} do
+				if key == "Size" or key == "MeshSize" then value = V.new(table.unpack(value))
+				elseif key == "CFrame" or key == "WorldPivot" or key == "Transform" then value = Datatypes.CFrame.new(table.unpack(value))
+				elseif key == "Color" then value = roblox.Color3.new(table.unpack(value))
+				elseif key == "Material" then value = Datatypes.Enum.Material[value]
+				elseif key == "AlphaMode" then value = Datatypes.Enum.AlphaMode[value] end
+				obj[key] = value
+			end
+			if obj:IsA("BasePart") then obj.CFrame += origin end
+			for key, value in node.attributes or {} do obj:SetAttribute(key, value) end
+			MeshLoader.anchor(obj, folder)
+			for _, child in node.children or {} do build(child).Parent = obj end
+			return obj
+		end
+		local model = build(source)
+		local name = normalize(body.path):match("([^/]+)%.%w+$") or "Imported"
+		local suffix = 1
+		model.Name = name
+		while sim.server.workspace:FindFirstChild(model.Name) do
+			suffix += 1
+			model.Name = name .. "_" .. suffix
+		end
+		model.WorldPivot = Datatypes.CFrame.new(origin)
+		model.Parent = sim.server.workspace
+		return { name = model.Name, parts = info.parts, triangles = info.triangles, path = path }
+	end
+
+	local function onExport(sim, body)
+		local kind, view = body.kind, body.view
+		local video = kind == "mp4"
+		local out = output(sim, kind, if video then ".mp4" else ".png")
+		local fps = body.fps or 15
+		local options = { noTelemetry = true }
+		local lines, frames = {}, 0
+		local packed = false
+		local function snap(camera, label)
+			if camera then
+				local frame = Snapshot.capture(sim, view, camera)
+				frame.label = label
+				table.insert(lines, serde.encode("json", frame))
+			else
+				packed = true
+				table.insert(lines, Snapshot.capturePacked(sim, view))
+			end
+			frames += 1
+		end
+		if kind == "viewport-sheet" then
+			local _, index = Snapshot.parseView(view)
+			local scenes = Snapshot.captureViewportScenes(sim, { client = index, allViewports = true })
+			if #scenes == 0 then return { ok = false, error = "No populated ViewportFrames in " .. view } end
+			for i = 1, math.min(16, #scenes) do table.insert(lines, serde.encode("json", scenes[i])) end
+			options.viewportSheet = out
+			frames = #lines * 4
+		elseif kind == "map-sheet" then
+			local vm = Snapshot.resolveVM(sim, view)
+			local cameras = Snapshot.computeMapCameras(vm.workspace)
+			for _, key in { "overview", "topdown", "north", "east", "south", "west" } do
+				local camera = cameras[key]
+				snap(camera, camera.label or camera.name)
+			end
+			options.sheet, options.cols = out, 3
+		else
+			local follow = if type(body.follow) == "string" then body.follow else body.follow ~= false and body.rigPath
+			local rig = follow and require("./engine/SceneAudits").resolveRig(sim, follow, view)
+			local count = if video then math.max(1, math.round((body.seconds or 2) * fps)) elseif kind == "png" then 1 else 6
+			local interval = if video then 1 / fps else (body.seconds or 0.5) / 5
+			for i = 1, count do
+				if i > 1 then sim:advance(interval, fps) end
+				local camera = body.camera
+				if rig then
+					local pivot = rig:GetPivot()
+					local target = pivot.Position - V.new(0, 0.35, 0)
+					local eye = target + pivot.RightVector * 9 + pivot.LookVector * 5 + V.new(0, 2, 0)
+					camera = { pos = eye, lookAt = target, fov = 40 }
+				end
+				snap(camera)
+			end
+			if video then
+				options.mp4, options.fps = out, fps
+			elseif kind == "png" then
+				options.png = out
+			else
+				options.sheet, options.cols = out, 3
+			end
+		end
+		local input = runTemp() .. "/studio.jsonl"
+		fs.writeFile(input, if packed then Snapshot.PACKED .. table.concat(lines) else table.concat(lines, "\n") .. "\n")
+		table.clear(lines)
+		local ok, result = pcall(render, input, options)
+		pcall(fs.removeFile, input)
+		if not ok then error(result, 0) end
+		if not result.ok then error((result.stdout .. result.stderr):sub(-600), 0) end
+		assert(fs.isFile(out), "Renderer produced no output")
+		return { path = out, frames = frames }
+	end
+
+	local function onMeshPreview(path)
+		local result = process.exec(findPython(), { rbxsimRoot .. "/tools/launch_studio_app.py", "--mesh-preview", path })
+		if not result.ok then error(result.stderr:sub(-400), 0) end
+		return result.stdout
+	end
+
+	return commands.serve(parsed, { onImportMesh = onImportMesh, onExport = onExport, onMeshPreview = onMeshPreview })
 end
 
 commands["import-mesh"] = function(parsed): number

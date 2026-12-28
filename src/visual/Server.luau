@@ -10,11 +10,16 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local net = require("@lune/net")
 local process = require("@lune/process")
+local roblox = require("@lune/roblox")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
 
 local Datatypes = require("../core/Datatypes")
+local Instance = require("../core/Instance")
 local Json = require("../core/Json")
+local MeshLoader = require("../engine/MeshLoader")
+local Physics = require("../engine/Physics")
+local SceneAudits = require("../engine/SceneAudits")
 local Snapshot = require("./Snapshot")
 
 local Vector3 = Datatypes.Vector3
@@ -173,10 +178,205 @@ function Server.prepareEval(code: string): string
 	end
 	return code
 end
+
+local function problem(status, message)
+	return json(status, { ok = false, error = message })
+end
+
+local function report(value)
+	return { status = 200, headers = JSON_HEADERS, body = Json.encode(value) }
+end
+
+local function between(value, low, high)
+	return type(value) == "number" and value >= low and value <= high
+end
+
+local function triple(value, low, high)
+	return type(value) == "table" and #value == 3 and between(value[1], low, high)
+		and between(value[2], low, high) and between(value[3], low, high)
+end
+
+local function nonempty(value)
+	return type(value) == "string" and string.find(value, "%S") ~= nil and not string.find(value, "%c")
+end
+
+local LIGHT = {
+	ClockTime = { 0, 24 }, Brightness = { 0, 10 }, GlobalShadows = "bool", ShadowSoftness = { 0, 1 },
+	ExposureCompensation = { -5, 5 }, GeographicLatitude = { -90, 90 }, Ambient = "rgb", OutdoorAmbient = "rgb",
+	FogStart = { 0, 1e9 }, FogEnd = { 0, 1e9 }, FogColor = "rgb",
+}
+local EFFECTS = {
+	Atmosphere = { Density = { 0, 1 }, Offset = { -1, 1 }, Haze = { 0, 10 }, Glare = { 0, 10 }, Color = "rgb", Decay = "rgb" },
+	BloomEffect = { Enabled = "bool", Intensity = { 0, 10 }, Size = { 0, 56 }, Threshold = { 0, 10 } },
+	ColorCorrectionEffect = { Enabled = "bool", Brightness = { -1, 1 }, Contrast = { -1, 1 }, Saturation = { -1, 1 }, TintColor = "rgb" },
+	SunRaysEffect = { Enabled = "bool", Intensity = { 0, 1 }, Spread = { 0, 1 } },
+	Sky = { CelestialBodiesShown = "bool", StarCount = { 0, 100000 } },
+}
+
+local function lightingValue(rule, value)
+	if rule == "bool" and type(value) == "boolean" then return value end
+	if rule == "rgb" and triple(value, 0, 1) then return roblox.Color3.new(table.unpack(value)) end
+	if type(rule) == "table" and between(value, rule[1], rule[2]) then return value end
+	return nil
+end
+
+local function routeLighting(sim, body)
+	if not next(body) then return problem(400, "Expected Lighting properties") end
+	local changes = { Lighting = {} }
+	for key, value in body do
+		local effect = EFFECTS[key]
+		if effect then
+			if type(value) ~= "table" or not next(value) then return problem(400, "Expected properties for " .. key) end
+			changes[key] = {}
+			for prop, input in value do
+				local valid = lightingValue(effect[prop], input)
+				if valid == nil or (prop == "StarCount" and valid % 1 ~= 0) then
+					return problem(400, "Invalid " .. key .. "." .. tostring(prop))
+				end
+				changes[key][prop] = valid
+			end
+		else
+			local valid = lightingValue(LIGHT[key], value)
+			if valid == nil then return problem(400, "Invalid Lighting." .. tostring(key)) end
+			changes.Lighting[key] = valid
+		end
+	end
+	local lighting = sim.server.services.Lighting
+	for class, props in changes do
+		local target = if class == "Lighting" then lighting else lighting:FindFirstChildOfClass(class)
+		if not target then target = Instance.new(class, sim.server.ctx) end
+		for prop, value in props do target[prop] = value end
+		if target ~= lighting and not target.Parent then target.Parent = lighting end
+	end
+	sim:step(0)
+	return json(200, { ok = true })
+end
+
+local function xyz(v)
+	return { v.X, v.Y, v.Z }
+end
+
+local function jointInfo(joint)
+	local a, b
+	if joint.ClassName == "Bone" then
+		a, b = joint.Parent, joint
+	else
+		a, b = Physics.jointEndpoints(joint)
+	end
+	local transform = joint:_rawGet("Transform") or Datatypes.CFrame.identity
+	local x, y, z = transform:ToEulerAnglesXYZ()
+	local _, angle = transform:ToAxisAngle()
+	return {
+		name = joint.Name, className = joint.ClassName, enabled = joint:_rawGet("Enabled") ~= false,
+		part0 = if a then a.Name else "", part1 = if b then b.Name else "",
+		angle = math.deg(angle), euler = { math.deg(x), math.deg(y), math.deg(z) }, offset = xyz(transform.Position),
+	}
+end
+
+local function routeAnimations(vm, view)
+	local rigs, byModel = Json.array(), {}
+	for _, obj in vm.workspace:_rawDescendants() do
+		local class = obj.ClassName
+		local joint = class == "Motor6D" or class == "AnimationConstraint" or class == "Bone"
+		local owner = rawget(obj, "__animTracks") ~= nil
+		if not joint and not owner and class ~= "Humanoid" and class ~= "AnimationController" then continue end
+		local model = if obj:IsA("Model") then obj else obj:FindFirstAncestorWhichIsA("Model")
+		if not model then continue end
+		local rig = byModel[model]
+		if not rig then
+			rig = {
+				name = model.Name, path = model:GetFullName(), position = xyz(model:GetPivot().Position),
+				joints = Json.array(), tracks = Json.array(),
+			}
+			byModel[model] = rig
+			table.insert(rigs, rig)
+		end
+		if joint then table.insert(rig.joints, jointInfo(obj)) end
+		if owner then
+			for _, track in obj:GetPlayingAnimationTracks() do
+				table.insert(rig.tracks, {
+					name = track.Name, priority = track.Priority.Name, weight = track.WeightCurrent,
+					speed = track.Speed, timePosition = track.TimePosition, isPlaying = track.IsPlaying,
+				})
+			end
+		end
+	end
+	return report({ view = view, rigs = rigs })
+end
+
+local function routeAnimAudit(sim, body)
+	if not nonempty(body.rigPath) then return problem(400, "Expected rigPath") end
+	if body.frames ~= nil and (not between(body.frames, 1, 600) or body.frames % 1 ~= 0) then
+		return problem(400, "Expected 1 to 600 frames")
+	end
+	if body.terrain ~= nil and type(body.terrain) ~= "boolean" then return problem(400, "Invalid terrain flag") end
+	if body.preset ~= nil and body.preset ~= "combat" and body.preset ~= "locomotion" then
+		return problem(400, "Expected combat or locomotion preset")
+	end
+	local found, rig = pcall(SceneAudits.resolveRig, sim, body.rigPath, body.view)
+	if not found then return problem(404, "Rig not found in " .. body.view .. " - " .. body.rigPath) end
+	local audit = SceneAudits.auditAnimation(rig, sim, {
+		view = body.view, frames = body.frames, terrain = body.terrain, preset = body.preset,
+	})
+	Json.array(audit.issues)
+	return report(audit)
+end
+
+local MESH_TYPES = { blend = true, fbx = true, glb = true, gltf = true, obj = true }
+local EXPORT_KINDS = { png = true, ["map-sheet"] = true, ["anim-sheet"] = true, ["vfx-sheet"] = true, ["viewport-sheet"] = true, mp4 = true }
+local JOB_FIELDS = {
+	["/api/import-mesh"] = { path = true, scale = true, position = true, anchored = true },
+	["/api/anim-audit"] = { rigPath = true, frames = true, view = true, terrain = true, preset = true },
+	["/api/export"] = { kind = true, view = true, seconds = true, fps = true, rigPath = true, follow = true, camera = true },
+}
+
+local function validateImport(body)
+	if not nonempty(body.path) or body.path:match("^[/\\][/\\]") or body.path:find("://", 1, true)
+		or not MESH_TYPES[string.lower(body.path):match("%.(%w+)$")] then
+		return problem(400, "Expected a local .blend, .fbx, .glb, .gltf or .obj file")
+	end
+	if body.anchored ~= nil and type(body.anchored) ~= "boolean" then return problem(400, "Invalid anchored flag") end
+	if body.scale ~= nil and not between(body.scale, 1e-8, 1e8) then return problem(400, "Invalid mesh scale") end
+	if body.position ~= nil and not triple(body.position, -1e9, 1e9) then return problem(400, "Expected position [x, y, z]") end
+	if not fs.isFile(body.path) then return problem(404, "Mesh file not found - " .. body.path) end
+	body.position = body.position or { 0, 0, 0 }
+	body.scale = body.scale or 1
+	body.anchored = body.anchored ~= false
+end
+
+local function previewFile(dir, name)
+	if type(name) ~= "string" or not name:lower():match("^[%w_%-][%w_%. %-]*%.png$") or name:find("..", 1, true) then
+		return problem(400, "Expected a PNG filename without directories")
+	end
+	if not dir or fs.metadata(dir).kind ~= "dir" then return problem(404, "Preview folder not found") end
+	local filename = dir .. "/" .. name
+	if fs.metadata(filename).kind ~= "file" then return problem(404, "Preview not found") end
+	return { status = 200, headers = {
+		["Content-Type"] = "image/png", ["Cache-Control"] = "no-store", ["X-Content-Type-Options"] = "nosniff",
+	}, body = fs.readFile(filename) }
+end
+
+local function previewMesh(vm, id, callback)
+	if type(callback) ~= "function" then return problem(400, "Mesh geometry requires rbxsim studio") end
+	if type(id) ~= "string" or not id:match("^%d+$") then return problem(400, "Expected a part id") end
+	for _, part in vm.workspace:_rawDescendants() do
+		if tostring(part.__simId) ~= id or not part:IsA("BasePart") then continue end
+		local mesh = MeshLoader.snapshotMesh(part, part.Size, nil, part:FindFirstChildOfClass("SpecialMesh"))
+		if not mesh or mesh.kind ~= "FileMesh" or not mesh.file then break end
+		return { status = 200, headers = JSON_HEADERS, body = callback(mesh.file) }
+	end
+	return problem(404, "File mesh not found in this view")
+end
+
 function Server.start(sim: any, opts: any?)
 	opts = opts or {}
 	local fps = opts.fps or 30
 	local viewerPath = opts.viewerPath or defaultViewerPath()
+	local projectRoot = opts.projectPath or (sim.project and sim.project.root)
+	if projectRoot and fs.isFile(projectRoot) then projectRoot = projectRoot:match("^(.*)[/\\]") or "." end
+	local previewDir = opts.previewDir or (projectRoot and projectRoot .. "/_preview")
+	local studio = opts.mode == "studio" or (opts.mode == nil and (opts.onExport or opts.onImportMesh))
+	local activeJob
 
 	local state = {
 		sim = sim,
@@ -282,6 +482,70 @@ function Server.start(sim: any, opts: any?)
 		end
 		local fov = if spec.fov ~= nil then math.clamp(finite(spec.fov, 70), 5, 140) else nil
 		return pos, lookAt, fov
+	end
+
+	local function studioView(view)
+		if view == nil then view = state.view end
+		if type(view) ~= "string" or (view ~= "server" and not view:match("^client:%d+$")) then
+			return nil, problem(400, "Expected server or client:N view")
+		end
+		local vm = Snapshot.resolveVM(state.sim, view)
+		if not vm then return nil, problem(404, "View not found - " .. view) end
+		return vm, nil, view
+	end
+
+	local function validateExport(body)
+		if not EXPORT_KINDS[body.kind] then return problem(400, "Invalid export kind") end
+		if body.seconds ~= nil and not between(body.seconds, 0.01, 60) then return problem(400, "Expected 0.01 to 60 seconds") end
+		if body.fps ~= nil and (not between(body.fps, 1, 120) or body.fps % 1 ~= 0) then
+			return problem(400, "Expected integer fps from 1 to 120")
+		end
+		if body.rigPath ~= nil and not nonempty(body.rigPath) then return problem(400, "Invalid rigPath") end
+		if body.follow ~= nil and type(body.follow) ~= "boolean" and not nonempty(body.follow) then
+			return problem(400, "Expected a follow flag or rig path")
+		end
+		if body.follow == true and not body.rigPath then return problem(400, "Follow requires rigPath") end
+		local follow = if type(body.follow) == "string" then body.follow else body.follow ~= false and body.rigPath
+		if follow and not pcall(SceneAudits.resolveRig, state.sim, follow, body.view) then
+			return problem(404, "Rig not found in " .. body.view .. " - " .. follow)
+		end
+		if body.kind == "viewport-sheet" and body.view == "server" then
+			return problem(400, "Select a client view for a viewport turntable")
+		end
+		local spec = body.camera
+		if spec ~= nil then
+			if type(spec) ~= "table" or (spec.fov ~= nil and not between(spec.fov, 5, 140)) then
+				return problem(400, "Invalid camera or field of view")
+			end
+			if spec.overview ~= true and (not triple(spec.pos, -1e9, 1e9) or not triple(spec.lookAt or spec.look, -1e9, 1e9)) then
+				return problem(400, "Expected camera pos and lookAt or look as XYZ arrays")
+			end
+			local pos, lookAt, fov = resolveCameraSpec(state.sim, spec, body.view)
+			if not pos then return problem(400, "Expected camera pos and lookAt or look") end
+			body.camera = { pos = pos, lookAt = lookAt, fov = fov }
+		end
+	end
+
+	local function runJob(name, callback, body)
+		if type(callback) ~= "function" then return problem(400, name .. " requires rbxsim studio") end
+		if activeJob then return problem(409, activeJob .. " in progress") end
+		local live = state.sim
+		activeJob = name
+		local ok, result = pcall(callback, live, body)
+		activeJob = nil
+		if not ok then return problem(500, tostring(result)) end
+		if type(result) == "string" and body.kind then result = { path = result } end
+		if type(result) ~= "table" then return problem(500, name .. " returned no result") end
+		if result.ok == false then return problem(500, result.error or name .. " failed") end
+		if body.kind then
+			if not nonempty(result.path) then return problem(500, "Export returned no path") end
+			result.kind = body.kind
+		else
+			result.path = result.path or body.path
+			live:step(0)
+		end
+		result.ok = true
+		return json(200, result)
 	end
 
 	local function stepSim(dt: number)
@@ -429,6 +693,7 @@ function Server.start(sim: any, opts: any?)
 		elseif action == "speed" then
 			state.speed = math.clamp(finite(body.speed, 1), 0.05, 20)
 		elseif action == "reset" then
+			if activeJob then return problem(409, activeJob .. " in progress") end
 			local wasRunning = state.running
 			state.running = false
 			generation += 1
@@ -665,7 +930,23 @@ function Server.start(sim: any, opts: any?)
 
 		local s = state.sim
 		if method == "GET" then
-			if path == "/api/state" then
+			if path == "/api/capabilities" then
+				return json(200, {
+					version = opts.version or "0.9.0", mode = if studio then "studio" else "serve",
+					project = s.projectName or projectRoot or "",
+					features = {
+						lighting = true, animations = true, pbr = true,
+						importMesh = type(opts.onImportMesh) == "function", export = type(opts.onExport) == "function",
+					},
+				})
+			elseif path == "/api/animations" or path == "/api/mesh-preview" then
+				local vm, err, view = studioView(query.view)
+				if err then return err end
+				if path == "/api/mesh-preview" then return previewMesh(vm, query.id, opts.onMeshPreview) end
+				return routeAnimations(vm, view)
+			elseif path == "/api/preview-file" then
+				return previewFile(previewDir, query.name)
+			elseif path == "/api/state" then
 				return routeState()
 			elseif path == "/api/snapshot" then
 				local view = viewFromQuery(query)
@@ -697,7 +978,27 @@ function Server.start(sim: any, opts: any?)
 				end
 				body = decoded
 			end
-			if path == "/api/control" then
+			local allowed = JOB_FIELDS[path]
+			if allowed then
+				for key in body do
+					if not allowed[key] then return problem(400, "Unknown property - " .. tostring(key)) end
+				end
+			end
+			if path == "/api/lighting" then
+				return routeLighting(s, body)
+			elseif path == "/api/import-mesh" then
+				local err = validateImport(body)
+				if err then return err end
+				return runJob("Mesh import", opts.onImportMesh, body)
+			elseif path == "/api/anim-audit" or path == "/api/export" then
+				local _, err, view = studioView(body.view)
+				if err then return err end
+				body.view = view
+				if path == "/api/anim-audit" then return routeAnimAudit(s, body) end
+				local invalid = validateExport(body)
+				if invalid then return invalid end
+				return runJob("Export", opts.onExport, body)
+			elseif path == "/api/control" then
 				return routeControl(body, query)
 			elseif path == "/api/input" then
 				return routeInput(body)
@@ -817,6 +1118,7 @@ function Server.start(sim: any, opts: any?)
 			return nil
 		end
 		local function poll()
+			if activeJob then return end
 			local nextFp = scanFp()
 			local changed = lastFp and changedPath(lastFp,nextFp)
 			lastFp = nextFp

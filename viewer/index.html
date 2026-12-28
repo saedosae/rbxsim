@@ -3,17 +3,19 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>rbxsim — Live Inspector &amp; Player</title>
+<title>rbxsim | Live Inspector</title>
 <style>
   :root {
-    --bg: #1b1e23;
-    --bg2: #22262c;
-    --panel: #2a2f36;
-    --panel2: #323840;
-    --border: #3a414a;
-    --text: #d7dde3;
-    --muted: #8b96a1;
-    --accent: #3b82f6;
+    color-scheme: dark;
+    --bg: #101317;
+    --bg2: #191d23;
+    --panel: #20252d;
+    --panel2: #29303a;
+    --border: #363e49;
+    --text: #e4e9f0;
+    --muted: #a4afbf;
+    --accent: #326bc4;
+    --focus: #8bbdff;
     --green: #34d399;
     --yellow: #fbbf24;
     --red: #f87171;
@@ -39,7 +41,12 @@
     padding: 4px 8px;
     cursor: pointer;
   }
-  button:hover { background: #3b434d; }
+  button:hover:enabled { background: #384453; }
+  button:disabled, input:disabled { opacity: .48; cursor: default; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  input[type=text], input[type=number] { cursor: text; min-width: 0; }
+  input[type=checkbox] { margin: 0; accent-color: var(--focus); }
+  [hidden] { display: none !important; }
   button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   select, input { background: var(--panel); }
   input[type=text] { width: 100%; }
@@ -54,7 +61,12 @@
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
-  #toolbar .brand { font-weight: 700; letter-spacing: .3px; margin-right: 4px; color: #fff; }
+  #toolbar .brand { font-size: 15px; font-weight: 700; letter-spacing: -.3px; margin-right: 9px; color: #fff; }
+  #brandMode { font-weight: 400; color: var(--focus); }
+  #toolRow { display: flex; flex: 1 0 100%; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #btnWorkbench { margin-left: auto; }
+  #btnPlay { min-width: 34px; color: var(--green); }
+  #toolbar button, #toolbar select { min-height: 28px; padding-block: 3px; }
   #toolbar .sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
   #toolbar .stat { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   #toolbar .stat b { color: var(--text); font-weight: 600; }
@@ -75,8 +87,8 @@
   }
   canvas#view { display: block; max-width: 100%; max-height: 100%; background: #0b0d10; }
   #rightDock {
-    width: 330px;
-    flex: 0 0 330px;
+    width: 352px;
+    flex: 0 0 352px;
     background: var(--bg2);
     border-left: 1px solid var(--border);
     display: flex;
@@ -95,11 +107,63 @@
   }
   #explorer { flex: 1 1 50%; overflow: auto; border-bottom: 1px solid var(--border); }
   #props { flex: 1 1 50%; overflow: auto; }
+  #workTabs { display: flex; flex: none; background: var(--panel); border-bottom: 1px solid var(--border); }
+  #workTabs button {
+    flex: auto; background: transparent; padding: 10px 6px; border: 0; border-radius: 0;
+    font-weight: 600; font-size: 12px; color: var(--muted);
+  }
+  #workTabs button:hover { background: var(--panel2); color: var(--text); }
+  #workTabs button[aria-pressed=true] { box-shadow: inset 0 -2px var(--focus); color: var(--focus); background: var(--bg2); }
+  .workPanel { min-height: 0; flex: 1; overflow: auto; padding: 14px; }
+  #work-inspect { display: flex; flex-direction: column; padding: 0; }
+  .workPanel h2 { font-size: 15px; font-weight: 600; letter-spacing: -.1px; margin: 0 0 12px; }
+  .workPanel h3 { font-size: 11px; font-weight: 600; letter-spacing: .65px; text-transform: uppercase; color: var(--muted); margin: 16px 0 8px; }
+  .workPanel p { font-size: 12px; margin: 8px 0; }
+  .workPanel select { min-width: 0; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > input, .row > select, .row > label, .row > button { flex: 1 1 0; min-width: 0; }
+  .row > button { white-space: nowrap; }
+  .workPanel .primary { color: white; background: var(--accent); border-color: #467ed5; font-weight: 600; }
+  .workPanel .primary:hover:enabled { background: #397cdb; }
+  .workPanel .status { min-height: 18px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-line; }
+  .workPanel .status.error { color: var(--red); }
+  .workPanel .status.done { color: var(--green); }
+  .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; }
+  .setting + .setting { border-top: 1px solid #2b323c; }
+  .slider { display: grid; grid-template-columns: 102px 1fr 40px; }
+  .slider output { text-align: right; color: var(--focus); font: 12px Consolas, monospace; }
+  .slider input { padding: 0; margin: 0; border: 0; width: 100%; accent-color: var(--focus); }
+  #skyPresets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 3px 0 12px; }
+  #skyPresets button { font-size: 11px; padding: 0 0 5px; overflow: hidden; }
+  #skyPresets button::before { content: ""; display: block; height: 22px; background: var(--sky); margin-bottom: 4px; }
+  #skyPresets button[aria-pressed=true] { border-color: var(--focus); color: var(--focus); }
+  #skyPresets time { display: block; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  #rigPicker { flex: 1; }
+  #refreshRigs { flex: none; }
+  #rigActions { margin: 10px 0; }
+  #rigActions button { font-size: 12px; }
+  .workPanel table { table-layout: fixed; }
+  .workPanel :is(th, td) { padding: 5px 3px; overflow-wrap: anywhere; }
+  .workPanel td:last-child { font: 12px/1.6 Consolas, monospace; font-variant-numeric: tabular-nums; }
+  #jointRows .dim { display: block; font-size: 11px; }
+  #rigAudit details { margin-top: 6px; }
+  #rigAudit summary { cursor: pointer; color: var(--focus); }
+  .workPanel form input:not([type=checkbox]) { width: 100%; margin-top: 5px; }
+  .workPanel form .row { margin: 12px 0; }
+  .workPanel fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+  .workPanel .check { display: flex; gap: 8px; align-items: center; }
+  #importSubmit, #viewPreview { width: 100%; margin: 10px 0; min-height: 33px; }
+  #exportBar { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-block: 12px; }
+  #exportBar button { min-height: 36px; font-size: 12px; }
+  #exportBar .primary { grid-column: 1 / -1; }
+  #previewDialog { padding: 0; max-width: 94vw; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+  #previewDialog::backdrop { background: #06080cdf; }
+  #previewDialog header { padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  #previewImage { display: block; max-width: 92vw; max-height: 81vh; }
 
   /* ---------- bottom dock ---------- */
   #bottomDock {
-    height: 230px;
-    flex: 0 0 230px;
+    flex: 0 0 clamp(126px, 20vh, 220px);
     background: var(--bg2);
     border-top: 1px solid var(--border);
     display: flex;
@@ -116,6 +180,17 @@
     border-right: 1px solid var(--border);
   }
   #dockTabs button.active { background: var(--bg2); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
+  #bottomDock.collapsed { flex-basis: auto; }
+  #bottomDock.collapsed .pane { display: none; }
+  #dockTabs #toggleConsole { margin-left: auto; }
+  @media (max-width: 980px) {
+    #toolbar { max-height: 25vh; overflow-y: auto; }
+    #toolbar, #toolRow { gap: 4px; }
+    #main { position: relative; }
+    #rightDock { position: absolute; inset: 0 0 0 auto; max-width: 100%; z-index: 25; box-shadow: -10px 0 30px #0005; }
+    #dockTabs { overflow-x: auto; white-space: nowrap; }
+    #dockTabs button { padding: 7px 9px; }
+  }
   .pane { display: none; flex: 1 1 auto; min-height: 0; overflow: auto; }
   .pane.active { display: flex; flex-direction: column; }
 
@@ -175,7 +250,7 @@
 </head>
 <body>
   <header id="toolbar">
-    <span class="brand">rbxsim</span>
+    <span class="brand">rbxsim <span id="brandMode"></span></span>
     <button id="btnPlay" title="Play / Pause (Alt+P)">▶</button>
     <button id="btnStep1" title="Step 1 frame (Alt+.)">⏭1</button>
     <button id="btnStep10" title="Step 10 frames">⏭10</button>
@@ -219,7 +294,8 @@
     </select>
     <button id="btnAddPlayer" title="Add player">+ Add Player</button>
     <button id="btnRemovePlayer" title="Remove player">− Player</button>
-    <span class="sep"></span>
+    <button id="btnWorkbench" aria-controls="rightDock" aria-expanded="true">Workbench</button>
+    <div id="toolRow">
     <button id="btnUiDebug" title="Toggle UI debug overlays">UI Debug</button>
     <button id="btnGeomHighlight" title="Highlight geometry issues (Alt+G)" aria-pressed="false">Geom</button>
     <button id="btnOrbit" title="FreeCam (drag look, wheel dolly, WASD/Q/E move)">FreeCam Orbit</button>
@@ -234,6 +310,7 @@
     <span class="stat">players=<b id="statPlayers">0</b></span>
     <span class="stat"><span id="errorBadge" class="zero">errs 0</span></span>
     <span class="stat"><span id="reloadBadge" style="display:none; padding:1px 7px; border-radius:10px; font-weight:600;"></span></span>
+    </div>
   </header>
 
   <div id="main">
@@ -263,13 +340,105 @@
         <button id="btnPadPlug" title="Unplug / plug Gamepad1 (GamepadDisconnected / GamepadConnected)">Unplug</button>
       </div>
     </div>
-    <aside id="rightDock">
-      <div class="dock-head">Explorer</div>
-      <div id="explorer"><div class="tree" id="tree"></div></div>
-      <div class="dock-head">Properties</div>
-      <div id="props"><div class="hint">Select a node to inspect.</div></div>
+    <aside id="rightDock" aria-label="Studio Workbench">
+      <nav id="workTabs" aria-label="Workbench tools">
+        <button data-tool="inspect" aria-pressed="true">Inspect</button>
+        <button data-tool="light">Lighting</button>
+        <button data-tool="rigs">Rigs</button>
+        <button data-tool="import">Import</button>
+        <button data-tool="export">Export</button>
+      </nav>
+      <section id="work-inspect" class="workPanel">
+        <div class="dock-head">Explorer</div>
+        <div id="explorer"><div class="tree" id="tree"></div></div>
+        <div class="dock-head">Properties</div>
+        <div id="props"><div class="hint">Select a node to inspect.</div></div>
+      </section>
+      <section id="work-light" class="workPanel" hidden>
+        <h2>Lighting &amp; Sky</h2>
+        <div id="skyPresets">
+          <button data-time="12" style="--sky:linear-gradient(#438bdd,#b0e1fc)">Noon<time>12:00</time></button>
+          <button data-time="17.2" style="--sky:linear-gradient(#bd7c73,#ffd080)">Golden Hour<time>17:12</time></button>
+          <button data-time="18.2" style="--sky:linear-gradient(#574a91,#fd927a)">Dusk<time>18:12</time></button>
+          <button data-time="22" style="--sky:linear-gradient(#10172e,#394d78)">Night<time>22:00</time></button>
+        </div>
+        <div id="dayControls"></div>
+        <label class="setting">Global shadows <input type="checkbox" id="globalShadows" /></label>
+        <h3>Atmosphere &amp; effects</h3>
+        <div id="fxControls"></div>
+        <p id="lightStatus" class="status" role="status">Live edits reset on reload.</p>
+      </section>
+      <section id="work-rigs" class="workPanel" hidden>
+        <h2>Animation &amp; Rigs</h2>
+        <div class="row">
+          <select id="rigPicker" aria-label="Rig"></select>
+          <button id="refreshRigs">Refresh</button>
+        </div>
+        <div id="rigActions" class="row">
+          <button id="followRig" disabled>Follow Rig</button>
+          <button id="auditRig" class="primary" title="Advance the simulation by 30 frames" disabled>Run Terrain Audit</button>
+        </div>
+        <p id="rigStatus" class="status" role="status"></p>
+        <div id="rigAudit" aria-live="polite"></div>
+        <h3>Playing tracks</h3>
+        <div id="trackRows"></div>
+        <h3>Joints</h3>
+        <table>
+          <thead><tr><th>Joint / type</th><th>Euler ° / offset (XYZ)</th></tr></thead>
+          <tbody id="jointRows"></tbody>
+        </table>
+      </section>
+      <section id="work-import" class="workPanel" hidden>
+        <h2>Import 3D model</h2>
+        <form id="importForm">
+          <fieldset id="importSettings">
+            <label>Local file path<input id="meshPath" type="text" required placeholder="C:\Models\lantern.blend" spellcheck="false" /></label>
+            <p class="dim">BLEND, FBX, GLB, GLTF or OBJ. Blender is required for BLEND and FBX.</p>
+            <div class="row">
+              <label>Scale <input id="meshScale" type="number" step="any" min="0.00000001" value="1" required /></label>
+              <label class="check"><input id="meshAnchored" type="checkbox" checked />Anchored</label>
+            </div>
+            <h3>Position in studs</h3>
+            <div class="row">
+              <label>X<input id="meshX" type="number" step="any" value="0" required /></label>
+              <label>Y<input id="meshY" type="number" step="any" value="0" required /></label>
+              <label>Z<input id="meshZ" type="number" step="any" value="0" required /></label>
+            </div>
+            <button type="submit" class="primary" id="importSubmit">Import &amp; Spawn</button>
+          </fieldset>
+        </form>
+        <p id="importStatus" class="status" role="status">Adds a model to the live Workspace until reload.</p>
+      </section>
+      <section id="work-export" class="workPanel" hidden>
+        <h2>Export media</h2>
+        <p class="dim">Render the live scene to the project's _preview folder.</p>
+        <form id="exportForm">
+          <fieldset id="exportSettings">
+            <div id="exportBar">
+              <button data-kind="png" class="primary">HQ PNG</button>
+              <button data-kind="map-sheet">Map Sheet</button>
+              <button data-kind="anim-sheet">Anim Sheet</button>
+              <button data-kind="viewport-sheet">Viewport Turntable</button>
+              <button data-kind="vfx-sheet">VFX Sheet</button>
+              <button data-kind="mp4" style="grid-column:1 / -1">MP4 Clip</button>
+            </div>
+            <h3>MP4 settings</h3>
+            <div class="row">
+              <label>Seconds<input id="clipSeconds" type="number" min=".01" max="60" step="any" value="2" required /></label>
+              <label>Frames per second<input id="clipFps" type="number" min="1" max="120" value="15" required /></label>
+            </div>
+            <p class="dim">Clips, animation and VFX sheets advance the simulation.</p>
+          </fieldset>
+        </form>
+        <p id="exportStatus" class="status" role="status"></p>
+        <button id="viewPreview" hidden>Preview PNG</button>
+      </section>
     </aside>
   </div>
+  <dialog id="previewDialog" aria-labelledby="previewName">
+    <header><span id="previewName"></span><button id="closePreview">Close</button></header>
+    <img id="previewImage" alt="Exported Studio render" />
+  </dialog>
 
   <div id="bottomDock">
     <div id="dockTabs">
@@ -277,6 +446,7 @@
       <button data-pane="network">Network Traffic</button>
       <button data-pane="audit">UI Audit</button>
       <button data-pane="tune">Tune</button>
+      <button id="toggleConsole" aria-expanded="true">Collapse</button>
     </div>
     <div class="pane active" id="pane-console">
       <div id="consoleLog"></div>
@@ -378,7 +548,10 @@ function formatClockTime(clock) {
 /* --------------------------- API client --------------------------- */
 async function api(path, opts) {
   const r = await fetch(API + path, opts || {});
-  if (!r.ok) throw new Error(path + " -> HTTP " + r.status);
+  if (!r.ok) {
+    const detail = await r.json().catch(() => null);
+    throw new Error(detail?.error || path + " -> HTTP " + r.status);
+  }
   return r.json();
 }
 function post(path, body) {
@@ -580,6 +753,19 @@ const DECAL_NORMALS = { Right: [1, 0, 0], Left: [-1, 0, 0], Top: [0, 1, 0], Bott
 const MATTE_MATERIALS = new Set(["Grass", "LeafyGrass", "Wood", "WoodPlanks", "Brick", "Slate", "Cobblestone"]);
 const SHINY_MATERIALS = new Set(["Metal", "DiamondPlate", "Glass", "Ice", "ForceField"]);
 function isEmissive(material) { return material === "Neon" || material === "Glow"; }
+function pbrColor(base, pbr) {
+  if (!pbr?.color) return base;
+  const tint = rgb01(pbr.color, [1, 1, 1]);
+  return base.map((channel, i) => channel * tint[i]);
+}
+function pbrSpecular(pbr, base, n, light, eye, pos) {
+  const metal = clamp(pbr.metallic ?? 0, 0, 1);
+  const rough = clamp(pbr.roughness ?? .7, .04, 1);
+  const halfway = norm3(add3(light, norm3(sub(eye, pos))));
+  const power = Math.min(256, 2 / (rough ** 4) - 2);
+  const shine = Math.max(0, dot3(n, halfway)) ** Math.max(2, power) * (1 - .85 * rough);
+  return base.map(channel => shine * lerp(.12, channel, metal));
+}
 function isEmitterProxy(p) {
   return p.count != null || (p.size == null && p.shape == null && p.alpha == null);
 }
@@ -604,6 +790,53 @@ function highlightRgb(h) {
   return [1, 0.9, 0.2];
 }
 const customMeshCache = new WeakMap();
+function loadFileMeshes(parts) {
+  if (!Studio.fileMeshes) return;
+  for (const part of arr(parts)) {
+    const file = part.mesh?.file;
+    if (!file || Studio.fileMeshes.has(file)) continue;
+    const entry = { shapes: new Map() };
+    Studio.fileMeshes.set(file, entry);
+    const query = new URLSearchParams({ view: App.activeView, id: part.id });
+    Studio.meshQueue = Studio.meshQueue.then(async () => {
+      if (Studio.fileMeshes.get(file) !== entry) return;
+      try {
+        const groups = await api("/api/mesh-preview?" + query);
+        const bytes = text => Uint8Array.from(atob(text), ch => ch.charCodeAt(0));
+        entry.groups = groups.map(group => ({
+          key: group.key, object: group.object, multiply: group.multiply,
+          vertices: new Float32Array(bytes(group.triangles).buffer),
+          colors: group.colors && bytes(group.colors)
+        }));
+        App.dirty = true;
+      } catch (e) {
+        appendLog({ severity: "warn", text: "Mesh preview unavailable for " + part.name + ": " + e.message });
+      }
+    });
+  }
+}
+function fileGeometry(mesh, color) {
+  const entry = Studio.fileMeshes?.get(mesh.file);
+  if (!entry?.groups) return null;
+  const key = mesh.submesh || "";
+  if (entry.shapes.has(key)) return entry.shapes.get(key);
+  let groups = entry.groups.filter(group => group.key === key);
+  if (!groups.length) groups = entry.groups.filter(group => group.object === key);
+  if (!groups.length) groups = entry.groups;
+  const shape = { verts: [], faces: [], faceColors: [] };
+  for (const group of groups) {
+    const vertices = group.vertices;
+    for (let i = 0; i < vertices.length; i += 9) {
+      const base = shape.verts.length / 3;
+      for (let j = i; j < i + 9; j++) shape.verts.push(vertices[j]);
+      shape.faces.push([base, base + 1, base + 2]);
+      const rgb = group.colors;
+      shape.faceColors.push(rgb ? [0, 1, 2].map(c => rgb[i / 3 + c] / 255 * (group.multiply ? color[c] : 1)) : null);
+    }
+  }
+  entry.shapes.set(key, shape);
+  return shape;
+}
 function parseCustomMeshRaw(mesh) {
   if (!mesh || typeof mesh !== "object") return null;
   let cached = customMeshCache.get(mesh);
@@ -701,7 +934,8 @@ function parseCustomMeshRaw(mesh) {
   customMeshCache.set(mesh, cached);
   return cached;
 }
-function buildCustomMeshFaces(mesh, size) {
+function buildCustomMeshFaces(mesh, size, color) {
+  if (mesh.file && !mesh.verts) mesh = fileGeometry(mesh, color || [1, 1, 1]);
   const parsed = parseCustomMeshRaw(mesh);
   if (!parsed) return null;
   const sx = size[0], sy = size[1], sz = size[2];
@@ -812,7 +1046,8 @@ function render(canvas, snap, cam, w, h) {
     const t = clamp(depth / 260, 0, 1);
     return mix3(atmoColor, atmoDecay, t * (0.45 + clamp(atmoGlare * 0.05, 0, 0.35)));
   }
-  function litColor(base, n, material, pos, nearby) {
+  function litColor(base, n, material, pos, nearby, pbr) {
+    base = pbrColor(base, pbr);
     if (isEmissive(material)) {
       if (exposureMul === 1) return base;
       return base.map((b) => clamp(b * Math.pow(exposureMul, 0.35), 0, 1));
@@ -820,7 +1055,8 @@ function render(canvas, snap, cam, w, h) {
     let diffuse = Math.max(0, dot3(n, sun));
     if (MATTE_MATERIALS.has(material)) diffuse *= 0.88 + 0.24 * diffuse;
     const specBoost = 1 + envSpecular * 0.35;
-    const spec = SHINY_MATERIALS.has(material) && diffuse > 0
+    const sheen = pbr && diffuse > 0 ? pbrSpecular(pbr, base, n, sun, cam.pos, pos) : null;
+    const spec = !pbr && SHINY_MATERIALS.has(material) && diffuse > 0
       ? 0.28 * specBoost * Math.max(0, dot3(n, norm3(add3(sun, norm3(sub(cam.pos, pos)))))) ** 18 : 0;
     const strengths = [];
     for (const source of nearby) {
@@ -846,7 +1082,8 @@ function render(canvas, snap, cam, w, h) {
     return base.map((b, i) => {
       const shift = hasColorShift ? (colorShiftTop[i] * topW + colorShiftBottom[i] * botW) * brightness : 0;
       const rad = lerp(b, Math.sqrt(clamp(b, 0, 1)), night) * amb[i]
-        + b * ((sunC[i] * diffuse * brightness) + shift + local[i]) + spec;
+        + b * ((sunC[i] * diffuse * brightness) + shift + local[i]) + spec
+        + (sheen ? sheen[i] * sunC[i] * brightness * specBoost : 0);
       return 1 - Math.exp(-Math.max(0, rad * exposureMul));
     });
   }
@@ -1351,7 +1588,6 @@ function render(canvas, snap, cam, w, h) {
     } else if (part.visualSize) {
       size = vec3(part.visualSize, size).map(Math.abs);
     }
-    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size) : null;
     const center = camspace(pos, cam);
     const [cx, cy, cz] = center;
     const boundRad = 0.5 * Math.hypot(size[0], size[1], size[2]);
@@ -1360,6 +1596,7 @@ function render(canvas, snap, cam, w, h) {
         Math.abs(cy) > cz * tanHalfV + boundRad * secV) continue;
     const right = part.right || [1, 0, 0], up = part.up || [0, 1, 0], look = part.look || [0, 0, -1];
     const color = rgb01(part.color, [0.8, 0.8, 0.8]);
+    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size, color) : null;
     const alpha = clamp(1 - (part.transparency != null ? part.transparency : 0), 0, 1);
     if (alpha <= 0.001) continue;
     const isOpaque = alpha >= 0.996;
@@ -1382,7 +1619,7 @@ function render(canvas, snap, cam, w, h) {
       const rad = worldRad * scale / pc.depth;
       if (rad < 0.6) continue;
       const nc = norm3(sub(cam.pos, pos));
-      let lit = litColor(color, nc, material, pos, nearby);
+      let lit = litColor(color, nc, material, pos, nearby, part.pbr);
       if (hl) lit = mix3(lit, hl, 0.45);
       lit = mix3(lit, fogTint(pc.depth), fogFactor(pc.depth));
       const colRgb = to255(lit);
@@ -1436,7 +1673,7 @@ function render(canvas, snap, cam, w, h) {
       if (maxx < 0 || minx >= w || maxy < 0 || miny >= h) continue;
       const faceCenter = mul3(world.reduce(add3, [0, 0, 0]), 1 / world.length);
       const faceBaseColor = (customMesh && customMesh.faceColors[fi]) || color;
-      let baseLit = litColor(faceBaseColor, n, material, faceCenter, nearby);
+      let baseLit = litColor(faceBaseColor, n, material, faceCenter, nearby, part.pbr);
       if (hl) baseLit = mix3(baseLit, hl, 0.45);
       const depth = depthSum / clipped.length;
       const tlit = mix3(baseLit, fogTint(depth), fogFactor(depth));
@@ -1782,8 +2019,8 @@ function renderViewportScene(scene, vw, vh) {
     } else if (part.visualSize) {
       size = vec3(part.visualSize, size).map(Math.abs);
     }
-    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size) : null;
     const baseCol = rgb01(part.color, [0.8, 0.8, 0.8]);
+    const customMesh = !meshShape && meshObj ? buildCustomMeshFaces(meshObj, size, baseCol) : null;
     const emissive = isEmissive(part.mat || part.material || "");
     const shape = meshShape || part.shape || "Block";
     const localFaces = customMesh ? customMesh.faces : shapeLocalFaces(shape, size);
@@ -1793,7 +2030,8 @@ function renderViewportScene(scene, vw, vh) {
       const pc = projectCS(cs, cam, w, h);
       const rad = Math.max(size[0], size[1], size[2]) * 0.5 * scale / pc.depth;
       if (rad < 0.5) continue;
-      const lit = emissive ? baseCol : baseCol.map((b, i) => clamp(b * (amb[i] + lcol[i] * 0.7), 0, 1) * tint[i]);
+      const sphereColor = pbrColor(baseCol, part.pbr);
+      const lit = emissive ? sphereColor : sphereColor.map((b, i) => clamp(b * (amb[i] + lcol[i] * 0.7), 0, 1) * tint[i]);
       tris.push({ depth: pc.depth, ball: true, x: pc.x, y: pc.y, r: rad, col: css01a(lit, alpha) });
       continue;
     }
@@ -1819,10 +2057,11 @@ function renderViewportScene(scene, vw, vh) {
       let dSum = 0;
       const pts2d = clipped.map((c) => { dSum += c[2]; return projectCS(c, cam, w, h); });
       const diff = Math.max(0, dot3(n, ldir));
-      const fCol = (customMesh && customMesh.faceColors[fi]) || baseCol;
+      const fCol = pbrColor((customMesh && customMesh.faceColors[fi]) || baseCol, part.pbr);
+      const sheen = part.pbr && diff > 0 ? pbrSpecular(part.pbr, fCol, n, ldir, cam.pos, pos) : null;
       const lit = emissive
         ? fCol.map((b, i) => clamp(b * tint[i], 0, 1))
-        : fCol.map((b, i) => clamp(b * (amb[i] + lcol[i] * diff), 0, 1) * tint[i]);
+        : fCol.map((b, i) => clamp(b * (amb[i] + lcol[i] * diff) + (sheen ? sheen[i] * lcol[i] : 0), 0, 1) * tint[i]);
       tris.push({ depth: dSum / clipped.length, pts: pts2d, col: css01a(lit, alpha), stroke: alpha > 0.9 && (!customMesh || localFaces.length <= 48) ? css01a(mul3(lit, 0.45), alpha) : null });
     }
   }
@@ -2056,6 +2295,13 @@ function computeFreeCam(fc) {
 }
 function currentCamera() {
   if (!App.snap || !App.snap.camera) return null;
+  if (Studio.follow) {
+    const target = Studio.follow.current;
+    const offset = [8, 2, 7];
+    const look = norm3(mul3(offset, -1));
+    const right = norm3(cross3(look, [0, 1, 0]));
+    return { pos: add3(target, offset), look, right, up: cross3(right, look), fov: 40 };
+  }
   if (!App.orbit) return App.snap.camera;
   ensureFreeCam();
   if (App.freeCam) return computeFreeCam(App.freeCam);
@@ -2063,6 +2309,7 @@ function currentCamera() {
 }
 function frameOverview() {
   if (!App.snap) return;
+  setFollow(null);
   const all = arr(App.snap.parts).filter((p) => p && p.pos);
   if (!all.length) return;
   const focused = all.filter((p) => {
@@ -2120,6 +2367,12 @@ function tick(now) {
   const ts = now || performance.now();
   const dt = lastTickMs ? clamp((ts - lastTickMs) / 1000, 0.001, 0.05) : 0.016;
   lastTickMs = ts;
+
+  const follow = Studio.follow;
+  if (follow && Math.hypot(...sub(follow.current, follow.target)) > .001) {
+    follow.current = mix3(follow.current, follow.target, 1 - Math.exp(-12 * dt));
+    App.dirty = true;
+  }
 
   if (App.orbit && App.keysHeld.size > 0) {
     ensureFreeCam();
@@ -2194,6 +2447,7 @@ async function refreshState() {
     App.state = await api("/api/state");
     const nextViews = arr(App.state.views);
     if (App.activeView == null) App.activeView = App.state.view || (nextViews[0] || "server");
+    if (!nextViews.includes(App.activeView)) resetRigView();
     if (App.views.length !== nextViews.length ||
         JSON.stringify(App.views) !== JSON.stringify(nextViews)) {
       App.views = nextViews;
@@ -2248,6 +2502,7 @@ async function refreshState() {
       const ms = App.state.lastReloadMs != null ? Math.round(App.state.lastReloadMs) : null;
       showReloadBadge("Reloaded #" + rc + (file ? " \u00b7 " + file : "") + (ms != null ? " \u00b7 " + ms + "ms" : ""), "#166534", false);
       flashReloaded();
+      resetRigView();
       appendLog({ severity: "info", text: "[rbxsim] hot-reloaded (#" + rc + ")" + (file ? " " + file : "") });
       loadTree();
       pollSnapshot(true);
@@ -2289,6 +2544,13 @@ async function pollSnapshot(force) {
       arr(App.snap && App.snap.gui).length !== arr(snap && snap.gui).length ||
       (geomHighlight && JSON.stringify(App.snap?.geomOverlay) !== JSON.stringify(snap.geomOverlay));
     App.snap = snap;
+    loadFileMeshes(snap.parts);
+    syncLighting(snap.lighting);
+    if (Studio.follow) {
+      const path = Studio.follow.path;
+      const root = arr(snap.parts).find(p => p.path === path + ".HumanoidRootPart" || p.path === path + ".Torso" || p.path === path + ".LowerTorso");
+      if (root) Studio.follow.target = root.pos;
+    }
     const lightEl = $("statLight");
     if (lightEl) {
       const lt = snap && snap.lighting;
@@ -2391,7 +2653,15 @@ function safeArgs(a) {
 $("btnPlay").onclick = async () => { await post("/api/control", { action: App.state && App.state.running ? "pause" : "play" }); refreshNow(); };
 $("btnStep1").onclick = async () => { await post("/api/control", { action: "step" }); refreshNow(); };
 $("btnStep10").onclick = async () => { await post("/api/control", { action: "step", frames: 10 }); refreshNow(); };
-$("btnReset").onclick = async () => { App.freeCam = null; await post("/api/control", { action: "reset" }); refreshNow(); };
+$("btnReset").onclick = async () => {
+  try {
+    await post("/api/control", { action: "reset" });
+    App.freeCam = null;
+    resetRigView();
+    refreshNow();
+    loadTree();
+  } catch (e) { appendLog({ severity: "error", text: e.message }); }
+};
 $("speedSel").onchange = (e) => post("/api/control", { action: "speed", speed: parseFloat(e.target.value) });
 $("btnAddPlayer").onclick = async () => { await post("/api/control", { action: "addPlayer" }); refreshNow(); loadTree(); };
 $("btnRemovePlayer").onclick = async () => { await post("/api/control", { action: "removePlayer" }); refreshNow(); loadTree(); };
@@ -2408,6 +2678,7 @@ $("btnGeomHighlight").onclick = () => {
   pollSnapshot(true);
 };
 $("btnOrbit").onclick = () => {
+  setFollow(null);
   App.orbit = !App.orbit;
   $("btnOrbit").classList.toggle("active", App.orbit);
   canvas.style.cursor = App.orbit ? "grab" : "default";
@@ -2416,6 +2687,7 @@ $("btnOrbit").onclick = () => {
 };
 $("btnOverview").onclick = frameOverview;
 $("btnResetCam").onclick = () => {
+  setFollow(null);
   App.yaw = 0; App.pitch = 0; App.freeCam = null; App.orbit = false;
   $("btnOrbit").classList.remove("active");
   canvas.style.cursor = "default";
@@ -2442,7 +2714,7 @@ $("btnSnap").onclick = async () => {
   }, "image/png");
   try {
     const body = { action: "capture", view: App.activeView || undefined };
-    if (App.orbit) {
+    if (App.orbit || Studio.follow) {
       const cam = currentCamera();
       if (cam && cam.pos && cam.look) body.camera = { pos: cam.pos, look: cam.look, fov: cam.fov };
     }
@@ -2492,6 +2764,7 @@ function rebuildViewSel() {
 }
 $("viewSel").onchange = async (e) => {
   App.activeView = e.target.value;
+  resetRigView();
   App.freeCam = null;
   updatePadButton();
   await post("/api/control", { action: "setView", view: App.activeView });
@@ -2832,6 +3105,7 @@ function iconFor(cn) {
 
 /* --------------------------- properties inspector --------------------------- */
 async function inspect(id) {
+  selectTool("inspect");
   try {
     const res = await api("/api/inspect?view=" + encodeURIComponent(App.activeView) + "&id=" + encodeURIComponent(id));
     renderProps(res);
@@ -2843,7 +3117,7 @@ function renderProps(res) {
   const head = el("div", "dock-head", res.name || "");
   head.style.padding = "6px 10px";
   box.appendChild(head);
-  const meta = el("div", "hint", (res.className || "") + " — " + (res.path || ""));
+  const meta = el("div", "hint", (res.className || "") + " · " + (res.path || ""));
   box.appendChild(meta);
 
   const tags = el("div"); tags.style.padding = "4px 8px";
@@ -2966,18 +3240,336 @@ $("btnTuneCopy").onclick = async () => {
 };
 
 /* --------------------------- dock tabs --------------------------- */
-for (const btn of document.querySelectorAll("#dockTabs button")) {
+function collapseConsole(collapsed) {
+  $("bottomDock").classList.toggle("collapsed", collapsed);
+  $("toggleConsole").textContent = collapsed ? "Expand" : "Collapse";
+  $("toggleConsole").setAttribute("aria-expanded", String(!collapsed));
+}
+$("toggleConsole").onclick = () => collapseConsole(!$("bottomDock").classList.contains("collapsed"));
+for (const btn of document.querySelectorAll("#dockTabs [data-pane]")) {
   btn.onclick = () => {
+    collapseConsole(false);
     for (const b of document.querySelectorAll("#dockTabs button")) b.classList.toggle("active", b === btn);
     for (const p of document.querySelectorAll(".pane")) p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane);
     if (btn.dataset.pane === "tune" && !Tune.loaded) tuneLoad();
   };
 }
 
+const Studio = {
+  tool: "inspect", rigs: [], follow: null, readingRigs: false, scene: 0,
+  sliders: [], lightPatch: {}, lightTimer: 0, applyingLight: false,
+  fileMeshes: null, meshQueue: Promise.resolve()
+};
+
+function showStatus(id, text, state = "") {
+  const node = $(id);
+  node.className = "status " + state;
+  node.textContent = text;
+}
+function setDock(open) {
+  $("rightDock").hidden = !open;
+  $("btnWorkbench").setAttribute("aria-expanded", String(open));
+  if (open && Studio.tool === "rigs") refreshRigs();
+}
+function selectTool(name) {
+  Studio.tool = name;
+  for (const btn of document.querySelectorAll("[data-tool]")) {
+    const active = name === btn.dataset.tool;
+    btn.setAttribute("aria-pressed", String(active));
+    $("work-" + btn.dataset.tool).hidden = !active;
+  }
+  setDock(true);
+  if (name === "light") syncLighting(App.snap?.lighting);
+}
+$("btnWorkbench").onclick = () => setDock($("rightDock").hidden);
+for (const btn of document.querySelectorAll("[data-tool]")) btn.onclick = () => selectTool(btn.dataset.tool);
+
+async function loadCapabilities() {
+  try {
+    const caps = await api("/api/capabilities");
+    const studio = caps.mode === "studio";
+    if (studio) {
+      Studio.fileMeshes = new Map();
+      loadFileMeshes(App.snap?.parts);
+    }
+    $("brandMode").textContent = studio ? "Studio" : "";
+    document.title = (caps.project ? caps.project + " | " : "") + (studio ? "rbxsim Studio" : "rbxsim Inspector");
+    for (const [tool, enabled] of [["import", caps.features.importMesh], ["export", caps.features.export]]) {
+      $(tool + "Settings").disabled = !enabled;
+      if (!enabled) showStatus(tool + "Status", "Start this project with rbxsim studio to enable " + tool + ".");
+    }
+    if (studio && Studio.tool === "inspect") selectTool("light");
+    if (window.innerWidth <= 980) setDock(false);
+  } catch (e) {
+    appendLog({ severity: "error", text: e.message });
+  }
+}
+
+function queueLight(key, value, effect) {
+  const props = effect ? (Studio.lightPatch[effect] ||= {}) : Studio.lightPatch;
+  props[key] = value;
+  if (key === "Intensity") props.Enabled = value > 0;
+  clearTimeout(Studio.lightTimer);
+  Studio.lightTimer = setTimeout(applyLighting, 85);
+}
+async function applyLighting() {
+  if (Studio.applyingLight || !Object.keys(Studio.lightPatch).length) return;
+  Studio.applyingLight = true;
+  const patch = Studio.lightPatch;
+  Studio.lightPatch = {};
+  try {
+    await post("/api/lighting", patch);
+    showStatus("lightStatus", "Applied live. Edits reset on reload.", "done");
+  } catch (e) {
+    showStatus("lightStatus", e.message, "error");
+  } finally {
+    Studio.applyingLight = false;
+    if (Object.keys(Studio.lightPatch).length) applyLighting();
+    else pollSnapshot(true);
+  }
+}
+function lightSlider(label, key, min, max, step, effect, source) {
+  const row = el("label", "setting slider");
+  const input = el("input");
+  input.type = "range";
+  input.id = "slider" + (effect || "") + key;
+  input.min = min;
+  input.max = max;
+  input.step = step;
+  const out = el("output");
+  out.setAttribute("for", input.id);
+  const clock = key === "ClockTime";
+  function display(value) {
+    input.value = value;
+    out.value = clock ? formatClockTime(value) : Number(value).toFixed(2);
+    if (clock) {
+      for (const button of document.querySelectorAll("[data-time]")) {
+        button.setAttribute("aria-pressed", String(Math.abs(Number(button.dataset.time) - value) < .001));
+      }
+    }
+  }
+  input.oninput = () => {
+    display(input.valueAsNumber);
+    queueLight(key, input.valueAsNumber, effect);
+  };
+  const prop = key[0].toLowerCase() + key.slice(1);
+  Studio.sliders.push(light => display((source ? light[source] : light)?.[prop] ?? 0));
+  row.append(el("span", "", label), input, out);
+  $(effect ? "fxControls" : "dayControls").append(row);
+}
+lightSlider("Clock time", "ClockTime", 0, 24, .05);
+lightSlider("Brightness", "Brightness", 0, 10, .05);
+lightSlider("Exposure", "ExposureCompensation", -5, 5, .05);
+lightSlider("Density", "Density", 0, 1, .01, "Atmosphere", "atmosphere");
+lightSlider("Haze", "Haze", 0, 10, .05, "Atmosphere", "atmosphere");
+lightSlider("Bloom", "Intensity", 0, 3, .01, "BloomEffect", "bloom");
+lightSlider("Sun rays", "Intensity", 0, 1, .01, "SunRaysEffect", "sunRays");
+function syncLighting(light) {
+  if (!light || Studio.tool !== "light" || Studio.applyingLight || Object.keys(Studio.lightPatch).length) return;
+  for (const sync of Studio.sliders) sync(light);
+  $("globalShadows").checked = light.globalShadows !== false;
+}
+$("globalShadows").onchange = e => queueLight("GlobalShadows", e.target.checked);
+for (const button of document.querySelectorAll("[data-time]")) {
+  button.onclick = () => {
+    $("sliderClockTime").value = button.dataset.time;
+    $("sliderClockTime").oninput();
+    applyLighting();
+  };
+}
+
+function chosenRig() {
+  return Studio.rigs.find(rig => rig.path === $("rigPicker").value);
+}
+function setFollow(rig) {
+  if (rig) {
+    $("btnResetCam").click();
+    Studio.follow = { path: rig.path, current: rig.position, target: rig.position };
+  } else {
+    Studio.follow = null;
+  }
+  $("followRig").textContent = rig ? "Stop Following" : "Follow Rig";
+  $("followRig").setAttribute("aria-pressed", String(!!rig));
+  App.dirty = true;
+}
+function resetRigView() {
+  Studio.scene++;
+  Studio.fileMeshes?.clear();
+  setFollow(null);
+  Studio.rigs = [];
+  $("rigPicker").replaceChildren();
+  $("rigAudit").replaceChildren();
+  drawRig();
+}
+function drawRig() {
+  const rig = chosenRig();
+  $("followRig").disabled = !rig;
+  $("auditRig").disabled = !rig || Studio.auditing;
+  const joints = arr(rig?.joints);
+  const tracks = arr(rig?.tracks);
+  const format = values => values.map(v => Number(v).toFixed(1)).join("  ");
+  const rows = document.createDocumentFragment();
+  for (const joint of joints) {
+    const row = el("tr");
+    const label = el("td", "", joint.name);
+    label.append(el("span", "dim", joint.className + (joint.enabled ? "" : " · off")));
+    label.title = [joint.part0, joint.part1].filter(Boolean).join(" to ");
+    const pose = el("td", "", format(joint.euler));
+    pose.append(el("span", "dim", format(joint.offset)));
+    row.append(label, pose);
+    rows.append(row);
+  }
+  $("jointRows").replaceChildren(rows);
+  const list = $("trackRows");
+  list.replaceChildren();
+  if (!tracks.length) list.append(el("p", "dim", "No active tracks"));
+  for (const track of tracks) {
+    list.append(el("strong", "", track.name), el("p", "mono dim",
+      track.priority + " · " + track.timePosition.toFixed(2) + "s · " + track.speed.toFixed(2) +
+      "x · " + Math.round(100 * track.weight) + "% weight"));
+  }
+  showStatus("rigStatus", rig ? joints.length + " joints · " + tracks.length + " active tracks" : "No rigs in this view.");
+}
+async function refreshRigs() {
+  if (Studio.readingRigs || !App.activeView) return;
+  Studio.readingRigs = true;
+  const scene = Studio.scene;
+  try {
+    const data = await api("/api/animations?view=" + encodeURIComponent(App.activeView));
+    if (scene !== Studio.scene || data.view !== App.activeView) return;
+    const picker = $("rigPicker");
+    const rigs = arr(data.rigs);
+    const changed = rigs.length !== Studio.rigs.length || rigs.some((rig, i) => rig.path !== Studio.rigs[i].path);
+    Studio.rigs = rigs;
+    if (changed) {
+      const selected = picker.value;
+      picker.replaceChildren(...rigs.map(rig => new Option(rig.path, rig.path)));
+      if (rigs.some(rig => rig.path === selected)) picker.value = selected;
+      else $("rigAudit").replaceChildren();
+    }
+    if (Studio.follow) {
+      const rig = rigs.find(item => item.path === Studio.follow.path);
+      if (rig) Studio.follow.target = rig.position;
+      else setFollow(null);
+    }
+    if (Studio.tool === "rigs") drawRig();
+  } catch (e) {
+    showStatus("rigStatus", e.message, "error");
+  } finally {
+    Studio.readingRigs = false;
+  }
+}
+$("rigPicker").onchange = () => {
+  setFollow(null);
+  $("rigAudit").replaceChildren();
+  drawRig();
+};
+$("refreshRigs").onclick = refreshRigs;
+$("followRig").onclick = () => setFollow(Studio.follow ? null : chosenRig());
+setInterval(() => {
+  if (!document.hidden && (Studio.follow || (!$("rightDock").hidden && Studio.tool === "rigs"))) refreshRigs();
+}, 350);
+
+$("auditRig").onclick = async () => {
+  const rigPath = chosenRig()?.path;
+  if (!rigPath) return;
+  const scene = Studio.scene;
+  const area = $("rigAudit");
+  Studio.auditing = true;
+  $("auditRig").disabled = true;
+  area.replaceChildren(el("p", "dim", "Sampling 30 frames…"));
+  try {
+    const result = await post("/api/anim-audit", { view: App.activeView, rigPath, terrain: true, frames: 30, preset: "locomotion" });
+    if (scene !== Studio.scene || rigPath !== chosenRig()?.path) return;
+    area.replaceChildren(el("p", "status " + (result.ok ? "done" : "error"), result.summary || (result.ok ? "Passed" : "Issues found")));
+    for (const issue of arr(result.issues)) {
+      const line = el("p", "status", issue.kind + " · " + issue.detail);
+      line.title = issue.path;
+      area.append(line);
+    }
+    const details = el("details");
+    details.append(el("summary", "", "Terrain metrics"));
+    const table = el("table");
+    for (const [name, value] of Object.entries(result.metrics)) {
+      const row = el("tr");
+      row.append(el("td", "dim", name), el("td", "", typeof value === "number" ? String(+value.toFixed(4)) : JSON.stringify(value)));
+      table.append(row);
+    }
+    details.append(table);
+    area.append(details);
+    refreshNow();
+  } catch (e) {
+    area.replaceChildren(el("p", "status error", e.message));
+  } finally {
+    Studio.auditing = false;
+    $("auditRig").disabled = !chosenRig();
+  }
+};
+
+$("importForm").onsubmit = async e => {
+  e.preventDefault();
+  const body = {
+    path: $("meshPath").value.trim().replace(/^"(.*)"$/, "$1"),
+    anchored: $("meshAnchored").checked, scale: $("meshScale").valueAsNumber,
+    position: ["meshX", "meshY", "meshZ"].map(id => $(id).valueAsNumber)
+  };
+  $("importSettings").disabled = true;
+  showStatus("importStatus", "Importing model…");
+  try {
+    const model = await post("/api/import-mesh", body);
+    showStatus("importStatus", model.name + " spawned · " + model.parts + " parts · " +
+      model.triangles.toLocaleString() + " triangles\n" + model.path, "done");
+    await pollSnapshot(true);
+    loadTree();
+  } catch (err) {
+    showStatus("importStatus", err.message, "error");
+  } finally {
+    $("importSettings").disabled = false;
+  }
+};
+
+$("viewPreview").onclick = () => $("previewDialog").showModal();
+$("closePreview").onclick = () => $("previewDialog").close();
+$("previewDialog").onclick = e => { if (e.target === $("previewDialog")) $("previewDialog").close(); };
+$("exportForm").onsubmit = async e => {
+  e.preventDefault();
+  const kind = e.submitter?.dataset.kind;
+  if (!kind) return;
+  const body = { kind, view: App.activeView };
+  if (kind === "mp4") {
+    body.seconds = $("clipSeconds").valueAsNumber;
+    body.fps = $("clipFps").valueAsNumber;
+  }
+  const cam = currentCamera();
+  if (kind === "anim-sheet" && chosenRig()) body.rigPath = chosenRig().path;
+  else if (Studio.follow && kind !== "png") body.follow = Studio.follow.path;
+  else if (cam && (App.orbit || Studio.follow)) body.camera = { pos: cam.pos, look: cam.look, fov: cam.fov };
+  $("exportSettings").disabled = true;
+  $("viewPreview").hidden = true;
+  showStatus("exportStatus", "Rendering " + e.submitter.textContent + "…");
+  try {
+    const result = await post("/api/export", body);
+    showStatus("exportStatus", "Saved " + result.path, "done");
+    if (result.path.toLowerCase().endsWith(".png")) {
+      const name = result.path.split(/[\\/]/).pop();
+      $("previewName").textContent = name;
+      $("previewImage").src = API + "/api/preview-file?name=" + encodeURIComponent(name);
+      $("viewPreview").hidden = false;
+      if (Studio.tool === "export" && !$("rightDock").hidden) $("viewPreview").click();
+    }
+    refreshNow();
+  } catch (err) {
+    showStatus("exportStatus", err.message, "error");
+  } finally {
+    $("exportSettings").disabled = false;
+  }
+};
+
 /* --------------------------- boot --------------------------- */
 (async function boot() {
   tick();
   await pollState();
+  loadCapabilities();
   scheduleState();
   pollSnapshot(true).then(scheduleSnapshot);
   pollLogs().then(scheduleLogs);
