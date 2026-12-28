@@ -90,7 +90,7 @@ function SceneAudits.resolveRig(sim, path, view)
 	for _, name in string.split(path, ".") do
 		rig = assert(rig:FindFirstChild(name), "Rig not found: " .. path .. " in " .. view)
 	end
-	assert(rig:IsA("Model"), "Expected a rig Model: " .. path)
+	assert(rig:IsA("Model") or rig:IsA("BasePart"), "Expected a rig Model or BasePart: " .. path)
 	return rig
 end
 
@@ -230,15 +230,18 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 	if type(rig) == "string" then rig = SceneAudits.resolveRig(sim,rig,opts.view) end
 	local ws = rig:FindFirstAncestorOfClass("Workspace") or (rig.__ctx and rig.__ctx.workspace) or (sim and sim.server.workspace)
 	local preset = if opts.preset then assert(presets[opts.preset],"Unknown animation preset") else {}
-	local joints, parts, tracked = {}, {}, {}
+	local joints, bones, parts, tracked = {}, {}, {}, {}
 	local m = {framesSampled=0, jointsTracked=0, maxJointStepDeg=0, maxJointStepStuds=0, maxJointTranslation=0,
+		bonesTracked=0, maxBoneStepDeg=0, maxBoneStepStuds=0, nonFiniteBones=0,
 		maxDetachStuds=0, maxFloorClip=0}
 	local result = report(m)
 	local function track(part)
 		if part and not tracked[part] then tracked[part] = true table.insert(parts,part) end
 	end
+	if rig:IsA("BasePart") then track(rig) end
 	for _, obj in descendants(rig) do
 		if obj:IsA("BasePart") then track(obj) end
+		if obj:IsA("Bone") then table.insert(bones,obj) end
 		if obj:IsA("Motor6D") or obj:IsA("AnimationConstraint") then
 			table.insert(joints,obj)
 			local a,b = Physics.jointEndpoints(obj)
@@ -246,9 +249,9 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			if b and b:IsA("BasePart") then track(b) end
 		end
 	end
-	m.jointsTracked = #joints
-	if #joints == 0 then issue(result,"missing_joints","error",rig,"Rig has no Motor6D or AnimationConstraint joints") end
-	local root = rig:FindFirstChild("HumanoidRootPart",true) or rig.PrimaryPart or parts[1]
+	m.bonesTracked, m.jointsTracked = #bones, #joints + #bones
+	if m.jointsTracked == 0 then issue(result,"missing_joints","error",rig,"Rig has no Motor6D, AnimationConstraint or Bone joints") end
+	local root = if rig:IsA("BasePart") then rig else rig:FindFirstChild("HumanoidRootPart",true) or rig.PrimaryPart or parts[1]
 	local terrain, terrainParts, finishTerrain
 	if opts.terrain then
 		terrain, terrainParts, finishTerrain = terrainSampler(rig,assert(ws,"Terrain audit requires Workspace"),root,joints,opts,m,preset)
@@ -258,6 +261,21 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 	local count = if history then #history else opts.frames or 30
 	local previous, reported, restFrames = {}, {}, {}
 	for _, j in joints do restFrames[j] = {Physics.jointFrames(j)} end
+	local children, incoming = {}, {}
+	if history then
+		local physics = ws and ws.__ctx and ws.__ctx.physicsProvider
+		local edges
+		for _, j in joints do
+			local a,b = Physics.jointEndpoints(j)
+			if not a or not b then continue end
+			if j.ClassName == "AnimationConstraint" and physics and not edges then edges = physics:getAnimationEdges(ws) end
+			local reverse = edges and edges[j] and edges[j].reverse
+			if reverse then a,b = b,a end
+			children[a] = children[a] or {}
+			table.insert(children[a],{joint=j,child=b,reverse=reverse})
+			incoming[b] = true
+		end
+	end
 	if count < 1 then issue(result,"missing_frames","error",rig,"No animation frames to inspect") end
 	for frame = 1, count do
 		if not history and sim and sim.step then sim:step(opts.dt or 1/60) end
@@ -270,17 +288,39 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			reported[obj] = flags
 			if flags[kind] then return end
 			flags[kind] = true
+			if kind == "nan_transform" and obj.ClassName == "Bone" then m.nonFiniteBones += 1 end
 			issue(result,kind,"error",obj,detail,frame)
+		end
+		local function measure(j, tr, c0, c1, relative, translation)
+			m.maxJointTranslation = math.max(m.maxJointTranslation,translation)
+			if opts.maxJointTranslation and translation > opts.maxJointTranslation then
+				flag("joint_translation",j,string.format("Joint translated %.3f studs from rest",translation))
+			end
+			local prior = previous[j]
+			previous[j] = {transform=tr,c0=c0,c1=c1,world=relative}
+			if not prior then return end
+			local deg = math.max(rotationStep(prior.transform,tr),rotationStep(prior.c0,c0),rotationStep(prior.c1,c1))
+			local shift = math.max((prior.transform.Position-tr.Position).Magnitude,
+				(prior.c0.Position-c0.Position).Magnitude,(prior.c1.Position-c1.Position).Magnitude)
+			if relative and prior.world then deg = math.max(deg, rotationStep(prior.world, relative)) end
+			local bone = j.ClassName == "Bone"
+			if bone then
+				m.maxBoneStepDeg = math.max(m.maxBoneStepDeg,deg)
+				m.maxBoneStepStuds = math.max(m.maxBoneStepStuds,shift)
+			end
+			m.maxJointStepStuds = math.max(m.maxJointStepStuds,shift)
+			local limit = (bone and opts.maxBoneStepStuds) or opts.maxJointStepStuds
+			if limit and shift > limit then flag("joint_shift",j,string.format("Joint moved %.3f studs in one step",shift)) end
+			if deg > m.maxJointStepDeg then m.maxJointStepDeg, m.worstJoint = deg,j.Name end
+			if deg > ((bone and opts.maxBoneStepDeg) or opts.maxJointStepDeg or preset.maxJointStepDeg or 45) then
+				flag("joint_snap",j,string.format("Joint rotated %.2f degrees in one step",deg))
+			end
 		end
 		local valid, recorded = {}, {}
 		if history then
 			-- Reconstruct unrecorded world poses from the recorded motor
 			-- hierarchy. Measured part poses always win, even when detached.
-			local incoming, queue = {}, {}
-			for _, j in joints do
-				local a,b = Physics.jointEndpoints(j)
-				if a and b then incoming[b] = j end
-			end
+			local queue = {}
 			for _, p in parts do
 				local cf = unpackPose(lookup(poses,p))
 				if cf or not incoming[p] then
@@ -292,10 +332,11 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			while head <= #queue do
 				local parent = queue[head]
 				head += 1
-				for _, j in joints do
-					local a,b = Physics.jointEndpoints(j)
-					if a ~= parent or not b or recorded[b] then continue end
-					local c0,c1,tr = jointPose(j,transforms)
+				for _, link in children[parent] or {} do
+					local b = link.child
+					if recorded[b] then continue end
+					local c0,c1,tr = jointPose(link.joint,transforms)
+					if link.reverse then c0,c1,tr = c1,c0,tr:Inverse() end
 					recorded[b] = recorded[parent] * c0 * tr * c1:Inverse()
 					table.insert(queue,b)
 				end
@@ -318,6 +359,23 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 			end
 		end
 		if terrain then terrain(valid,flag) end
+		for _, bone in bones do
+			local parent, offset = bone.Parent, bone.CFrame
+			while parent and parent.ClassName == "Attachment" do
+				offset, parent = parent.CFrame * offset, parent.Parent
+			end
+			local tr = unpackPose(lookup(sample and sample.bones,bone)) or unpackPose(lookup(transforms,bone)) or bone.Transform
+			local localPose = offset * tr
+			local world = valid[parent] and valid[parent] * localPose
+			if not finite(tr) or not finite(localPose) or (world and not finite(world)) then
+				flag("nan_transform",bone,"Non-finite bone transform or offset")
+			elseif not parent or not (parent:IsA("BasePart") or parent:IsA("Bone")) then
+				flag("detached_limb",bone,"Bone has no part or bone parent")
+			elseif world then
+				valid[bone] = world
+				measure(bone,tr,offset,CF.identity,localPose,tr.Position.Magnitude)
+			end
+		end
 		for _, j in joints do
 			local p0,p1 = Physics.jointEndpoints(j)
 			local a,b = valid[p0],valid[p1]
@@ -337,10 +395,6 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 				local restPivotInChild = c1:PointToObjectSpace(rest[2].Position)
 				translation = ((c0*tr)*restPivotInChild-rest[1].Position).Magnitude
 			end
-			m.maxJointTranslation = math.max(m.maxJointTranslation,translation)
-			if opts.maxJointTranslation and translation > opts.maxJointTranslation then
-				flag("joint_translation",j,string.format("Joint translated %.3f studs from rest",translation))
-			end
 			local base, endpoint = a*c0, b*c1
 			local hasWorldPose = not history or recorded[p1] ~= nil
 			if hasWorldPose then
@@ -350,30 +404,12 @@ function SceneAudits.auditAnimation(rig, sim, opts)
 					flag("detached_limb",j,string.format("Solved joint misses limb by %.3f studs",gap))
 				end
 			end
-			local relative = a:ToObjectSpace(b)
-			local prior = previous[j]
-			if prior then
-				local deg = math.max(rotationStep(prior.transform,tr),rotationStep(prior.c0,c0),rotationStep(prior.c1,c1))
-				local shift = math.max((prior.transform.Position-tr.Position).Magnitude,
-					(prior.c0.Position-c0.Position).Magnitude,(prior.c1.Position-c1.Position).Magnitude)
-				m.maxJointStepStuds = math.max(m.maxJointStepStuds,shift)
-				if opts.maxJointStepStuds and shift > opts.maxJointStepStuds then
-					flag("joint_shift",j,string.format("Joint moved %.3f studs in one step",shift))
-				end
-				if hasWorldPose and prior.world then
-					deg = math.max(deg, rotationStep(prior.world, relative))
-				end
-				if deg > m.maxJointStepDeg then m.maxJointStepDeg, m.worstJoint = deg,j.Name end
-				if deg > (opts.maxJointStepDeg or preset.maxJointStepDeg or 45) then
-					flag("joint_snap",j,string.format("Joint rotated %.2f degrees in one step",deg))
-				end
-			end
-			previous[j] = {transform=tr,c0=c0,c1=c1,world=hasWorldPose and relative}
+			measure(j,tr,c0,c1,hasWorldPose and a:ToObjectSpace(b),translation)
 		end
 	end
 	if finishTerrain then finishTerrain() end
-	for _, key in {"framesSampled","jointsTracked","maxJointStepDeg","worstJoint"} do result[key] = m[key] end
-	return finish(result,string.format("%d frames, %d joints, %.2f deg peak step",m.framesSampled,#joints,m.maxJointStepDeg))
+	for _, key in {"framesSampled","jointsTracked","maxJointStepDeg","worstJoint","bonesTracked","maxBoneStepDeg","maxBoneStepStuds","nonFiniteBones"} do result[key] = m[key] end
+	return finish(result,string.format("%d frames, %d joints, %.2f deg peak step",m.framesSampled,m.jointsTracked,m.maxJointStepDeg))
 end
 
 -- Clip a projected face polygon against one half-plane of the other rectangle.

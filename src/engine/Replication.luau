@@ -132,7 +132,9 @@ local function build(client,item)
 			else props[k]=property(client,dest,k,v) end
 		end
 	end
-	if src.__className=="Motor6D" or src.__className=="AnimationConstraint" then rawset(dest,"__serverPose",item.props.Transform) end
+	if src.__className=="Motor6D" or src.__className=="AnimationConstraint" or src.__className=="Bone" then
+		rawset(dest,"__serverPose",item.props.Transform)
+	end
 	if item.moves then rawset(dest,"__moves",item.moves) end
 	if item.editable then rawset(dest,"__contentObject",item.editable) end
 	if item.meshBounds then rawset(dest,"__meshBounds",item.meshBounds) end

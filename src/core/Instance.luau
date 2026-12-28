@@ -14,7 +14,7 @@ local events = {
 	GuiObject="InputBegan InputChanged InputEnded MouseEnter MouseLeave MouseMoved MouseWheelForward MouseWheelBackward SelectionGained SelectionLost TouchLongPress TouchTap TouchPan TouchPinch TouchRotate TouchSwipe",
 	GuiButton="Activated MouseButton1Click MouseButton1Down MouseButton1Up MouseButton2Click MouseButton2Down MouseButton2Up",
 	TextBox="Focused FocusLost ReturnPressedFromOnScreenKeyboard",
-	Humanoid="Died HealthChanged Running StateChanged StateEnabledChanged MoveToFinished Jumping FreeFalling Seated AnimationPlayed",
+	Humanoid="Died HealthChanged Running StateChanged StateEnabledChanged MoveToFinished Jumping FreeFalling FallingDown Ragdoll GettingUp Seated AnimationPlayed",
 	Animator="AnimationPlayed", AnimationController="AnimationPlayed",
 	BaseRemoteEvent="OnServerEvent OnClientEvent", BindableEvent="Event",
 	Sound="Ended Stopped Played Paused Resumed DidLoop Loaded", VideoFrame="Played Paused",
@@ -762,9 +762,28 @@ function Instance.recordDynamicAnimationConstraint(inst)
 	recordGap(inst, "IsKinematic", "Property")
 end
 
+function Instance.attachmentFrame(att, posed, linked)
+	if not att or not att:IsA("Attachment") then return nil, nil end
+	local cf
+	repeat
+		if linked then linked[att] = true end
+		local offset = att.CFrame
+		if posed and att.ClassName == "Bone" then offset *= att.Transform end
+		cf = if cf then offset * cf else offset
+		att = att.Parent
+	until not att or not att:IsA("Attachment")
+	return if att and att:IsA("BasePart") then att else nil, cf
+end
+
+local function attachmentWorld(att, posed)
+	local owner, offset = Instance.attachmentFrame(att, posed)
+	return if owner then owner.CFrame * offset else offset
+end
+
 local direct = {}
 local derived = {ContentText=true, WorldPivot=true, Mass=true, CenterOfMass=true, AssemblyMass=true, AssemblyRootPart=true,
-	AssemblyCenterOfMass=true, WorldCFrame=true, WorldPosition=true}
+	AssemblyCenterOfMass=true, WorldCFrame=true, WorldPosition=true, WorldAxis=true, WorldSecondaryAxis=true,
+	Axis=true, SecondaryAxis=true, TransformedCFrame=true, TransformedWorldCFrame=true}
 function Instance:__index(key)
 	if key == "Parent" then return rawget(self, "__parent") end
 	local known = direct[key]
@@ -806,9 +825,20 @@ function Instance:__index(key)
 		end
 		return if key == "AssemblyMass" then mass else moment / mass
 	end
-	if key == "WorldCFrame" or key == "WorldPosition" then
-		local cf = (if self.Parent and self.Parent:IsA("BasePart") then self.Parent.CFrame else CF.identity) * props.CFrame
-		return if key == "WorldCFrame" then cf else cf.Position
+	if self.__className == "Bone" then
+		if key == "TransformedCFrame" then return props.CFrame * props.Transform end
+		if key == "TransformedWorldCFrame" then return attachmentWorld(self, true) end
+	end
+	if self.__className == "Attachment" or self.__className == "Bone" then
+		if key == "Axis" then return props.CFrame.RightVector end
+		if key == "SecondaryAxis" then return props.CFrame.UpVector end
+		if key == "WorldCFrame" or key == "WorldPosition" or key == "WorldAxis" or key == "WorldSecondaryAxis" then
+			local cf = attachmentWorld(self, self.__className ~= "Bone")
+			if key == "WorldCFrame" then return cf end
+			if key == "WorldAxis" then return cf.RightVector end
+			if key == "WorldSecondaryAxis" then return cf.UpVector end
+			return cf.Position
+		end
 	end
 	local value = readProp(props, key)
 	if value ~= nil then
@@ -921,7 +951,7 @@ local function announceMove(self)
 	if not self.__signals.Changed and next(self.__propSignals) == nil then return end
 	changed(self, "CFrame")
 	changed(self, "Position")
-	for _, name in if self.__className == "Attachment" then attachmentMoved else partMoved do
+	for _, name in if self:IsA("Attachment") then attachmentMoved else partMoved do
 		if self.__signals.Changed or self.__propSignals[name] then changed(self, name) end
 	end
 end
@@ -961,13 +991,34 @@ function Methods:_rawSet(key, value, silent)
 	if key == "Parent" then return setParent(self, value, silent) end
 	local props = self.__props
 	local kind = setKind(self.__className)
+	if self.__className == "Attachment" or self.__className == "Bone" then
+		if key == "WorldCFrame" or key == "WorldPosition" or key == "WorldAxis" or key == "WorldSecondaryAxis" then
+			local parent = attachmentWorld(self, self.__className ~= "Bone") * props.CFrame:Inverse()
+			if key == "WorldCFrame" then key, value = "CFrame", parent:ToObjectSpace(value)
+			elseif key == "WorldPosition" then key, value = "Position", parent:PointToObjectSpace(value)
+			else key, value = key:sub(6), parent:VectorToObjectSpace(value) end
+		end
+		if key == "Axis" or key == "SecondaryAxis" then
+			local cf = props.CFrame
+			if key == "SecondaryAxis" then value -= cf.RightVector * cf.RightVector:Dot(value) end
+			if value.Magnitude < 1e-6 then return end
+			value = if key == "Axis" then CF.fromRotationBetweenVectors(cf.RightVector, value) * cf.Rotation + cf.Position
+				else CF.fromMatrix(cf.Position, cf.RightVector, value.Unit, cf.RightVector:Cross(value.Unit))
+			key = "CFrame"
+		end
+	end
 	if not kind[key] then
 		local old = props[key]
 		if item and rawequal(old, value) or old == value then return end
 		props[key] = value
 		if kind == guiKind or kind == textKind then invalidate(self, key) end
 		if silent then return end
-		replicate(self, "prop", key, value, old)
+		if self.__className == "Bone" and key == "Transform" then
+			replicate(self, "pose", key, value, old)
+			if self.__ctx.vmRole == "client" then self.__ctx._animDirty = true end
+		else
+			replicate(self, "prop", key, value, old)
+		end
 		changed(self, key, value, old)
 		mutate(self, "prop", key, value, old)
 		return
@@ -1052,11 +1103,15 @@ end
 function Instance:__newindex(key, value)
 	if type(key) ~= "string" then key:sub(1, 2) end
 	if string.byte(key, 1) == 95 and string.byte(key, 2) == 95 then rawset(self,key,value) return end
-	if key == "ClassName" then error("Unable to assign property ClassName. Property is read only", 2) end
+	if key == "ClassName" or (key == "CurrentAngle" and self.__className == "HingeConstraint")
+		or (key == "CurrentPosition" and self.__className == "PrismaticConstraint")
+		or ((key == "TransformedCFrame" or key == "TransformedWorldCFrame") and self.__className == "Bone") then
+		error("Unable to assign property "..key..". Property is read only", 2)
+	end
 	if getmetatable(value) == CF then
 		if key == "Transform" then
 			local class = self.__className
-			if class == "Motor6D" or class == "AnimationConstraint" then return Methods._rawSet(self, key, value) end
+			if class == "Motor6D" or class == "AnimationConstraint" or class == "Bone" then return Methods._rawSet(self, key, value) end
 		elseif key == "CFrame" and setKind(self.__className) == spatialKind then
 			return Methods._rawSet(self, key, value)
 		end
@@ -1268,11 +1323,31 @@ function Methods:SetStateEnabled(state, enabled)
 	disabled[state] = if enabled then nil else true
 	fire(self.__signals, "StateEnabledChanged", state, enabled)
 end
+local states = E.HumanoidStateType
+local recoveryTime = {[states.Ragdoll]=1, [states.FallingDown]=3, [states.GettingUp]=0.25}
 function Methods:ChangeState(state)
 	if state ~= E.HumanoidStateType.Dead and not self:GetStateEnabled(state) then return end
 	local old = self:GetState()
+	if old == state then return end
 	self.__state = state
-	if old ~= state then fire(self.__signals, "StateChanged", old, state) end
+	local ctx = self.__ctx
+	if recoveryTime[state] then ctx.recovering = ctx.recovering or {} end
+	if ctx.recovering then ctx.recovering[self] = recoveryTime[state] end
+	if recoveryTime[old] then fire(self.__signals, old.Name, false) end
+	fire(self.__signals, "StateChanged", old, state)
+	if recoveryTime[state] and self.__state == state then fire(self.__signals, state.Name, true) end
+end
+function Instance.stepHumanoids(ctx, dt)
+	local active = ctx and ctx.recovering
+	if not active then return end
+	for h, remaining in active do
+		if h.__destroyed or h.Health <= 0 then active[h] = nil continue end
+		active[h] = remaining - dt
+		if active[h] <= 1e-8 then
+			h:ChangeState(if h:GetState() == states.GettingUp then states.Running else states.GettingUp)
+		end
+	end
+	if not next(active) then ctx.recovering = nil end
 end
 -- AnimationTrack ------------------------------------------------------------
 -- Tracks sample a KeyframeSequence (the Animation itself, a descendant of it, or
@@ -1317,6 +1392,7 @@ local function ease(style, direction, t)
 	if name == "Linear" or name == "Constant" then return easeIn[name](t) end
 	local fn = easeIn[name] or easeIn.Linear
 	local dir = enumName(direction, "In")
+	if name == "Cubic" and dir ~= "InOut" then dir = if dir == "In" then "Out" else "In" end
 	if dir == "Out" then return 1 - fn(1 - t) end
 	if dir == "InOut" then
 		return if t < 0.5 then fn(t*2)/2 else 1 - fn((1 - t)*2)/2
@@ -1341,7 +1417,7 @@ end
 
 -- Flatten a KeyframeSequence into sorted keyframes, markers and per-part pose curves.
 local function compile(sequence)
-	local frames, curves = {}, {}
+	local frames, curves, roots = {}, {}, {}
 	for _, kf in sequence.__children do
 		if kf:IsA("Keyframe") then table.insert(frames, kf) end
 	end
@@ -1349,16 +1425,21 @@ local function compile(sequence)
 	local out = {}
 	for _, kf in frames do
 		local time = kf.__props.Time or 0
-		local markers = {}
+		local markers, paths = {}, {}
 		table.insert(out, {time=time, name=kf.__props.Name, markers=markers})
 		for _, node in collect(kf, {}) do
 			if node:IsA("Pose") then
 				local props = node.__props
-				local curve = curves[props.Name]
+				local parent = paths[node.Parent]
+				local siblings = if parent then parent.children else roots
+				local curve = siblings[props.Name]
 				if not curve then
-					curve = {}
-					curves[props.Name] = curve
+					curve = {name=props.Name, parent=parent, children={}}
+					siblings[props.Name] = curve
+					table.insert(curves, curve)
 				end
+				paths[node] = curve
+				if #curve > 0 and curve[#curve].time == time then table.remove(curve) end
 				table.insert(curve, {time=time, cframe=props.CFrame or CF.identity, weight=props.Weight or 1,
 					style=props.EasingStyle, direction=props.EasingDirection})
 			elseif node:IsA("KeyframeMarker") then
@@ -1378,6 +1459,7 @@ local function sampleCurve(curve, t)
 	for i = 1, n - 1 do
 		local a, b = curve[i], curve[i + 1]
 		if t >= a.time and t < b.time then
+			if t == a.time or a.style == E.PoseEasingStyle.Constant or a.cframe == b.cframe then return a.cframe end
 			local span = b.time - a.time
 			local alpha = if span > 0 then (t - a.time) / span else 1
 			return a.cframe:Lerp(b.cframe, ease(a.style, a.direction, alpha))
@@ -1567,8 +1649,8 @@ function Track:_samplePoses()
 	local poses = {}
 	local clip = self._clip
 	if clip then
-		for partName, curve in clip.curves do
-			poses[partName] = sampleCurve(curve, self.TimePosition)
+		for i, curve in clip.curves do
+			poses[i] = sampleCurve(curve, self.TimePosition)
 		end
 	end
 	self._currentPoses = poses
@@ -1592,31 +1674,57 @@ local function applyRig(ctx, rig)
 		ctx._animatedMotors[rig] = nil
 		return
 	end
-	local joints = {}
+	local joints, parents, edges = {}, {}, nil
 	for _, node in collect(rig, {}) do
-		if node.__className == "Motor6D" or node.__className == "AnimationConstraint" then
-			local attachment = node.__props.Attachment1
-			local part1 = if attachment then attachment.Parent else node.__props.Part1
-			if part1 then
-				local name = part1.__props.Name
-				local bucket = joints[name]
-				if bucket then
-					table.insert(bucket, node)
-				else
-					joints[name] = { node }
+		local target, parent
+		if node.__className == "Bone" then
+			target, parent = node, node.Parent
+		elseif node.__className == "Motor6D" then
+			target, parent = node.__props.Part1, node.__props.Part0
+		elseif node.__className == "AnimationConstraint" then
+			if not edges and ctx.workspace and ctx.physicsProvider then
+				edges = ctx.physicsProvider:getAnimationEdges(ctx.workspace)
+			end
+			local edge = edges and edges[node]
+			if edge then
+				target, parent = edge.child, edge.parent
+			else
+				parent = Instance.attachmentFrame(node.__props.Attachment0)
+				target = Instance.attachmentFrame(node.__props.Attachment1)
+				if target and parent and ((target.Anchored and not parent.Anchored)
+					or (target.Anchored == parent.Anchored and (target == rig.PrimaryPart or target.Name == "HumanoidRootPart"))) then
+					target, parent = parent, target
 				end
 			end
 		end
+		if target then
+			local name = target.__props.Name
+			joints[name] = joints[name] or {}
+			table.insert(joints[name], {joint=node, target=target})
+			parents[target] = parent
+		end
+	end
+	local function matches(curve, target)
+		while curve and target do
+			if target.Name ~= curve.name then return false end
+			curve, target = curve.parent, parents[target]
+		end
+		return true
 	end
 	local best = {}
 	for _, track in ctx.activeAnimTracks or {} do
 		if track._rig == rig and track.WeightCurrent > 0 then
 			local rank = rankOf(track.Priority)
-			for partName, cf in track._currentPoses do
-				if joints[partName] then
-					local entry = best[partName]
+			for i, cf in track._currentPoses do
+				local curve = track._clip.curves[i]
+				local bucket = joints[curve.name]
+				if not bucket then continue end
+				for _, binding in bucket do
+					if #bucket > 1 and not matches(curve.parent, parents[binding.target]) then continue end
+					local joint = binding.joint
+					local entry = best[joint]
 					if not entry or rank > entry.rank then
-						best[partName] = {rank=rank, cf=cf, weight=track.WeightCurrent}
+						best[joint] = {rank=rank, cf=cf, weight=track.WeightCurrent}
 					elseif rank == entry.rank then
 						local total = entry.weight + track.WeightCurrent
 						entry.cf = entry.cf:Lerp(cf, track.WeightCurrent / total)
@@ -1627,12 +1735,9 @@ local function applyRig(ctx, rig)
 		end
 	end
 	local driven = {}
-	for partName, entry in best do
-		local blended = CF.identity:Lerp(entry.cf, math.min(1, entry.weight))
-		for _, joint in joints[partName] do
-			driven[joint] = true
-			pose(joint, blended)
-		end
+	for joint, entry in best do
+		driven[joint] = true
+		pose(joint, if entry.weight >= 1 then entry.cf else CF.identity:Lerp(entry.cf, entry.weight))
 	end
 	for joint in previous do
 		if not driven[joint] and not joint.__destroyed then
@@ -1653,6 +1758,7 @@ end
 
 -- Step every active track in a deterministic order, then pose each rig once.
 function Instance.stepAnimations(ctx, dt)
+	if ctx.vmRole == "client" and ctx.recovering then Instance.stepHumanoids(ctx, dt) end
 	local list = ctx.activeAnimTracks
 	if (not list or #list == 0) and (not ctx._animatedMotors or not next(ctx._animatedMotors)) then return end
 	local rigs, order = {}, {}
