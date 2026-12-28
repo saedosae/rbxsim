@@ -1160,18 +1160,20 @@ end
 
 local RIGID_JOINTS = { "Motor6D", "Weld", "ManualWeld", "Snap", "Glue" }
 
-function Physics.jointEndpoints(joint)
+function Physics.jointEndpoints(joint, linked)
 	if joint.ClassName == "AnimationConstraint" then
-		local a,b = joint.Attachment0,joint.Attachment1
-		return a and a.Parent, b and b.Parent
+		local a = Instance.attachmentFrame(joint.Attachment0, false, linked)
+		local b = Instance.attachmentFrame(joint.Attachment1, false, linked)
+		return a, b
 	end
 	return get(joint,"Part0"), get(joint,"Part1")
 end
 
 function Physics.jointFrames(joint)
 	if joint.ClassName == "AnimationConstraint" then
-		local a,b = joint.Attachment0,joint.Attachment1
-		return a and a.CFrame, b and b.CFrame
+		local _,a = Instance.attachmentFrame(joint.Attachment0, true)
+		local _,b = Instance.attachmentFrame(joint.Attachment1, true)
+		return a,b
 	end
 	return get(joint,"C0",CFrame.identity), get(joint,"C1",CFrame.identity)
 end
@@ -1186,6 +1188,10 @@ local function isRigidJoint(inst: any): boolean
 end
 
 local function attachmentWorldCFrame(att: any): any?
+	if type(att) == "table" and rawget(att,"__rbxType") == "Instance" then
+		local owner, cf = Instance.attachmentFrame(att, true)
+		return if owner then owner.CFrame * cf else nil
+	end
 	local parent = get(att, "Parent")
 	if parent == nil then
 		return nil
@@ -1209,6 +1215,7 @@ local movers = {
 	LinearVelocity=true, VectorForce=true, BodyVelocity=true,
 	BodyPosition=true, BodyGyro=true, BodyForce=true,
 }
+local mechanical = {HingeConstraint=true, PrismaticConstraint=true, BallSocketConstraint=true}
 
 -- Cache classification by class, never by instance.
 local kinds = {}
@@ -1219,6 +1226,7 @@ local function kindOf(d)
 		-- Terrain is a BasePart, but its box is the voxel limits, not geometry: no voxels are stored.
 		kind = if class == "Terrain" then false elseif isA(d, "BasePart") then "Part"
 			elseif movers[class] then "Mover"
+			elseif mechanical[class] then "Mechanical"
 			elseif class == "AlignPosition" or class == "AlignOrientation" then "Align"
 			elseif class == "WeldConstraint" then class
 			elseif class == "AnimationConstraint" or isRigidJoint(d) then "Rigid" else false
@@ -1321,7 +1329,7 @@ end
 -- Mark on enqueue so a cycle or redundant weld cannot drive a part twice.
 function Physics:_jointOrder(index)
 	local adj = self:_jointGraph(index.joints, index.vm and index.vm.clientToServer)
-	index.adjacency = adj
+	index.adjacency, index.animationEdges = adj, {}
 	local visited, order = {}, {}
 	index.rigs = {}
 	for part in index.jointed do
@@ -1349,8 +1357,10 @@ function Physics:_jointOrder(index)
 				visited[child] = true
 				table.insert(queue, child)
 				local childProps = propsOf(child)
-				table.insert(order, {joint=joint, parent=part, child=child, reverse=reverse, weld=if joint.kind == "WeldConstraint" then joint.inst else nil,
-					animation=joint.inst.ClassName == "AnimationConstraint", source=propsOf(joint.inst), parentProps=propsOf(part), childProps=childProps, write=if childProps then child._rawSet else nil})
+				local edge = {joint=joint, parent=part, child=child, reverse=reverse, weld=if joint.kind == "WeldConstraint" then joint.inst else nil,
+					animation=joint.inst.ClassName == "AnimationConstraint", source=propsOf(joint.inst), parentProps=propsOf(part), childProps=childProps, write=if childProps then child._rawSet else nil}
+				table.insert(order, edge)
+				if edge.animation then index.animationEdges[joint.inst] = edge end
 			end
 		end
 	end
@@ -1412,10 +1422,25 @@ end
 -- On a client, a part the server sent leads the parts and joints the client made.
 local function chooseRoots(assemblies: any, joints: { any }, sent: any)
 	local isChild = {}
+	local animationParts = {}
 	for _, j in joints do
 		if not sent or sent[j.inst] or not sent[j.p1] then isChild[j.p1] = true end
+		if j.inst.ClassName == "AnimationConstraint" then
+			animationParts[j.p0], animationParts[j.p1] = true, true
+		end
 	end
 	for _, asm in assemblies do
+		if next(animationParts) then
+			for _, part in asm.parts do
+				if not animationParts[part] or (asm.anchored and not part.Anchored) or (sent and not sent[part]) then continue end
+				local model = part:FindFirstAncestorWhichIsA("Model")
+				if part.Name == "HumanoidRootPart" or (model and model.PrimaryPart == part) then
+					asm.root = part
+					break
+				end
+			end
+			if asm.root then continue end
+		end
 		if asm.anchoredPart then
 			asm.root = asm.anchoredPart
 		else
@@ -1452,7 +1477,7 @@ function Physics:_applyAligns(aligns: { any }, partToAsm: any, dt: number, align
 		if att0 == nil then
 			continue
 		end
-		local part = get(att0, "Parent")
+		local part = Instance.attachmentFrame(att0, false)
 		if part == nil or not isA(part, "BasePart") then
 			continue
 		end
@@ -1671,7 +1696,7 @@ end
 function Physics:_enter(index,node,kind)
 	index.kinds[kind][node] = true
 	if kind ~= "Part" then
-		if kind ~= "Mover" and kind ~= "Align" then index.constraints[node] = true end
+		if kind == "WeldConstraint" or kind == "Rigid" then index.constraints[node] = true end
 		index.rejoin = true
 		return
 	end
@@ -1697,17 +1722,16 @@ end
 function Physics:_rejoin(index)
 	index.rejoin = false
 	index.aligns, index.forces = ranked(index,index.kinds.Align), ranked(index,index.kinds.Mover)
+	index.mechanical = ranked(index,index.kinds.Mechanical)
 	local joints, linked, jointed = {}, {}, {}
 	for _, inst in ranked(index,index.constraints) do
 		if inst.ClassName == "AnimationConstraint" then
-			if inst.Attachment0 then linked[inst.Attachment0] = true end
-			if inst.Attachment1 then linked[inst.Attachment1] = true end
 			if not inst.IsKinematic then
 				Instance.recordDynamicAnimationConstraint(inst)
 				continue
 			end
 		end
-		local p0, p1 = Physics.jointEndpoints(inst)
+		local p0, p1 = Physics.jointEndpoints(inst, linked)
 		if p0 then linked[p0] = true end
 		if p1 then linked[p1] = true end
 		-- Ignore dangling endpoints, including parts stored outside this workspace.
@@ -1755,7 +1779,7 @@ end
 function Physics:_build(ws)
 	local isPart, constraints = {}, {}
 	local index = {owner=self,vm=type(ws)=="table" and rawget(ws,"__ctx") and ws.__ctx.vm,pending={},pendingCount=0,checked=0,size=0,rejoin=true,
-		order={},next={},prev={},isPart=isPart,constraints=constraints,kinds={Part=isPart,Mover={},Align={},WeldConstraint={},Rigid={}},
+		order={},next={},prev={},isPart=isPart,constraints=constraints,kinds={Part=isPart,Mover={},Align={},Mechanical={},WeldConstraint={},Rigid={}},
 		grid={},static={},movingSet={},shifted={},anchored={},loose={},linked={},jointed={},partToAsm={}}
 	index.order[index] = 0
 	local last = index
@@ -1849,6 +1873,10 @@ function Physics:getJoints(workspace, part)
 	return result
 end
 
+function Physics:getAnimationEdges(workspace)
+	return self:_jointIndex(workspace).animationEdges
+end
+
 function Physics:getConnectedParts(workspace, part, recursive)
 	local index = self:_jointIndex(workspace)
 	local result, seen = {}, {[part]=true}
@@ -1893,11 +1921,45 @@ local function limited(v, cap)
 	return v
 end
 
-local function worldVector(m, v)
+local function referenceFrame(m)
 	local space = enumName(m.RelativeTo)
 	local att = if space == "Attachment0" then m.Attachment0 elseif space == "Attachment1" then m.Attachment1 else nil
-	local cf = att and attachmentWorldCFrame(att)
-	return if cf then cf:VectorToWorldSpace(v) else v
+	return att and attachmentWorldCFrame(att)
+end
+
+local function linearVelocity(m, v, scale)
+	local cf = referenceFrame(m)
+	if not cf and enumName(m.RelativeTo) == "Attachment1" then return v end
+	local velocity = if cf then cf:VectorToObjectSpace(v) else v
+	local mode = enumName(m.VelocityConstraintMode)
+	local perAxis = m.ForceLimitsEnabled and enumName(m.ForceLimitMode) == "PerAxis"
+	local delta
+	if mode == "Line" then
+		if m.LineDirection.Magnitude < EPS then return v end
+		local axis = m.LineDirection.Unit
+		delta = axis * (m.LineVelocity - velocity:Dot(axis))
+	elseif mode == "Plane" then
+		if m.PrimaryTangentAxis.Magnitude < EPS then return v end
+		local x = m.PrimaryTangentAxis.Unit
+		local y = m.SecondaryTangentAxis - x * x:Dot(m.SecondaryTangentAxis)
+		if y.Magnitude < 1e-6 then return v end
+		y = y.Unit
+		local dx = m.PlaneVelocity.X - velocity:Dot(x)
+		local dy = m.PlaneVelocity.Y - velocity:Dot(y)
+		if perAxis then
+			local cap = m.MaxPlanarAxesForce * scale
+			dx = math.clamp(dx, -math.abs(cap.X), math.abs(cap.X))
+			dy = math.clamp(dy, -math.abs(cap.Y), math.abs(cap.Y))
+		end
+		delta = x * dx + y * dy
+	else
+		delta = m.VectorVelocity - velocity
+		if perAxis then delta = limited(delta, m.MaxAxesForce * scale) end
+	end
+	if m.ForceLimitsEnabled and (not perAxis or mode == "Line") then
+		delta = limited(delta, m.MaxForce * scale)
+	end
+	return v + (if cf then cf:VectorToWorldSpace(delta) else delta)
 end
 
 -- Implicit spring update stays bounded for the legacy movers' high P and D.
@@ -1907,26 +1969,35 @@ local function spring(errorVector, velocity, m, mass, dt, limit)
 	return velocity + limited(force, limit) * (dt / mass)
 end
 
-local function applyMovers(asm, controls, v, w, dt)
-	if not controls then return v, w end
+local function assemblyMass(asm, axis, pivot)
 	local mass = 0
 	for _, part in asm.parts do
 		if part == asm.root or not get(part, "Massless", false) then
-			mass += get(part, "Mass", 1)
+			local m = get(part, "Mass", 1)
+			if axis then
+				local dir = part.CFrame:VectorToObjectSpace(axis)
+				local size = part.Size
+				local offset = (part.CFrame.Position - pivot):Cross(axis)
+				m *= (size:Dot(size) - (dir * size):Dot(dir * size)) / 12 + offset:Dot(offset)
+			end
+			mass += m
 		end
 	end
-	mass = math.max(1e-6, mass)
+	return math.max(1e-6, mass)
+end
+
+local function applyMovers(asm, controls, v, w, dt)
+	if not controls then return v, w end
+	local mass = assemblyMass(asm)
 	for _, mover in controls do
 		local m = mover.__props or mover
 		local class = mover.ClassName
 		if class == "VectorForce" or class == "BodyForce" then
-			local force = if class == "VectorForce" then worldVector(m, m.Force) else m.Force
+			local cf = if class == "VectorForce" then referenceFrame(m) else nil
+			local force = if cf then cf:VectorToWorldSpace(m.Force) else m.Force
 			v += force * (dt / mass)
 		elseif class == "LinearVelocity" then
-			local target = worldVector(m, m.VectorVelocity)
-			local cap = if m.ForceLimitsEnabled == false then INF
-				elseif enumName(m.ForceLimitMode) == "PerAxis" then m.MaxAxesForce else m.MaxForce
-			v += limited(target - v, cap * (dt / mass))
+			v = linearVelocity(m, v, dt / mass)
 		elseif class == "BodyVelocity" then
 			local gain = math.clamp((m.P or INF) * dt / mass, 0, 1)
 			v += limited((m.Velocity - v) * gain, m.MaxForce * (dt / mass))
@@ -1940,6 +2011,115 @@ local function applyMovers(asm, controls, v, w, dt)
 		end
 	end
 	return v, w
+end
+
+local function mechanisms(index)
+	if #index.mechanical == 0 then return nil end
+	local driven, order = {}, {}
+	for _, joint in index.mechanical do
+		if not joint.Enabled then continue end
+		local a, c0 = Instance.attachmentFrame(joint.Attachment0, true)
+		local b, c1 = Instance.attachmentFrame(joint.Attachment1, true)
+		local asm = index.partToAsm[b]
+		if not index.isPart[a] or not asm or asm.anchored or asm == index.partToAsm[a] or driven[asm] then continue end
+		local link = {joint=joint, a=a, b=b, c0=c0, c1=c1, asm=asm, parent=index.partToAsm[a],
+			start=(a.CFrame * c0):ToObjectSpace(b.CFrame * c1)}
+		driven[asm] = link
+		table.insert(order, link)
+	end
+	return driven, order
+end
+
+local function actuate(link, frame, rate, dt)
+	local joint, start, asm = link.joint, link.start, link.asm
+	local hinge = joint.ClassName == "HingeConstraint"
+	local pos = if hinge then math.atan2(start.UpVector.Z, start.UpVector.Y) else start.Position.X
+	local mode = enumName(joint.ActuatorType)
+	if mode == "Motor" or mode == "Servo" then
+		local motor = mode == "Motor"
+		local acceleration = if motor then joint.MotorMaxAcceleration else INF
+		if hinge then
+			local torque = if motor then joint.MotorMaxTorque else joint.ServoMaxTorque
+			local inertia = assemblyMass(asm, frame.RightVector, link.b.CFrame:PointToWorldSpace(link.c1.Position))
+			acceleration = math.min(acceleration, torque / inertia)
+		else
+			local force = if motor then joint.MotorMaxForce else joint.ServoMaxForce
+			if force > 0 then acceleration = math.min(acceleration, force / assemblyMass(asm)) end
+		end
+		local goal
+		if motor then
+			goal = if hinge then joint.AngularVelocity else joint.Velocity
+		else
+			local diff = (if hinge then math.rad(joint.TargetAngle) else joint.TargetPosition) - pos
+			local speed = if hinge then joint.AngularSpeed else joint.Speed
+			local response = if hinge then joint.AngularResponsiveness else joint.LinearResponsiveness
+			goal = diff * (1 - math.exp(-response * dt)) / dt
+			if speed > 0 then goal = math.clamp(goal, -speed, speed) end
+		end
+		local change = math.max(0, acceleration) * dt
+		rate += math.clamp(goal - rate, -change, change)
+	end
+	pos += rate * dt
+	if joint.LimitsEnabled then
+		local lo = if hinge then math.rad(joint.LowerAngle) else joint.LowerLimit
+		local hi = if hinge then math.rad(joint.UpperAngle) else joint.UpperLimit
+		if pos <= lo and rate < 0 or pos >= hi and rate > 0 then rate = 0 end
+		pos = math.clamp(pos, lo, math.max(lo, hi))
+	elseif hinge then
+		pos = (pos + math.pi) % (2 * math.pi) - math.pi
+	end
+	if hinge then joint:_rawSet("CurrentAngle", math.deg(pos)) else joint:_rawSet("CurrentPosition", pos) end
+	return pos, rate
+end
+
+local function socket(joint, frame, rotation, spin, baseSpin, dt)
+	local speed = spin.Magnitude
+	if speed > EPS then rotation = CFrame.fromAxisAngle(spin / speed, speed * dt) * rotation end
+	if joint.LimitsEnabled then
+		local from, to = rotation.RightVector, frame.RightVector
+		local angle = math.acos(math.clamp(from:Dot(to), -1, 1))
+		local limit = math.rad(math.clamp(joint.UpperAngle, 0, 180))
+		if angle > limit then
+			local cross = from:Cross(to)
+			local inward = if cross.Magnitude > 1e-6 then cross.Unit else frame.UpVector
+			rotation = CFrame.fromAxisAngle(inward, angle - limit) * rotation
+			spin -= inward * math.min(0, (spin - baseSpin):Dot(inward))
+		end
+	end
+	return rotation + frame.Position, spin
+end
+
+local function solveMechanism(link, driven, dt)
+	if link.done or not link.v then return end
+	link.done = true
+	local parent = driven[link.parent]
+	if parent then solveMechanism(parent, driven, dt) end
+	local a, b, joint, asm = link.a, link.b, link.joint, link.asm
+	local frame = a.CFrame * link.c0
+	local axis, spin = frame.RightVector, a.AssemblyAngularVelocity
+	local origin = if link.parent then link.parent.root else a
+	local velocity = a.AssemblyLinearVelocity + spin:Cross(frame.Position - origin.CFrame.Position)
+	local target
+	if joint.ClassName == "BallSocketConstraint" then
+		target, spin = socket(joint, frame, (b.CFrame * link.c1).Rotation, link.w, spin, dt)
+	elseif joint.ClassName == "HingeConstraint" then
+		local angle, rate = actuate(link, frame, (link.w - spin):Dot(axis), dt)
+		target = frame * CFrame.Angles(angle, 0, 0)
+		spin += axis * rate
+	else
+		local pos, rate = actuate(link, frame, (link.v - velocity):Dot(axis), dt)
+		target = frame + axis * pos
+		velocity += axis * rate + spin:Cross(axis * pos)
+	end
+	local partFrame = target * link.c1:Inverse()
+	local delta = partFrame * b.CFrame:Inverse()
+	local rootFrame = if b == asm.root then partFrame else delta * asm.root.CFrame
+	velocity += spin:Cross(rootFrame.Position - target.Position)
+	for _, part in asm.parts do
+		part.CFrame = if part == b then partFrame else delta * part.CFrame
+		part.AssemblyLinearVelocity = velocity
+		part.AssemblyAngularVelocity = spin
+	end
 end
 
 local function combine(a, b, key, fallback)
@@ -2091,6 +2271,7 @@ end
 
 function Physics:step(workspace: any, dt: number)
 	if dt <= 0 then return end
+	if type(workspace) == "table" then Instance.stepHumanoids(rawget(workspace,"__ctx"), dt) end
 	local index = self:_index(workspace)
 	if not next(index.assemblies) then return end
 	index.stepping = true
@@ -2098,6 +2279,7 @@ function Physics:step(workspace: any, dt: number)
 	local aligned = {}
 	self:_applyAligns(index.aligns, index.partToAsm, dt, aligned)
 	if #index.aligns > 0 then self:_solveJoints(index) end
+	local driven, order = mechanisms(index)
 
 	-- Resolve attachments every step so retargeting a mover needs no rebuild.
 	local controls = {}
@@ -2106,7 +2288,7 @@ function Physics:step(workspace: any, dt: number)
 		if props.Enabled == false then continue end
 		local part = mover.Parent
 		if mover.ClassName == "LinearVelocity" or mover.ClassName == "VectorForce" then
-			part = props.Attachment0 and props.Attachment0.Parent
+			part = Instance.attachmentFrame(props.Attachment0, false)
 		end
 		local asm = index.partToAsm[part]
 		if asm then
@@ -2128,11 +2310,16 @@ function Physics:step(workspace: any, dt: number)
 			for _, p in asm.parts do table.insert(fallen, p) end
 			continue
 		end
-		if aligned[asm] then continue end
+		local link = driven and driven[asm]
+		if aligned[asm] and not link then continue end
 		local root = asm.root
 		local v = get(root, "AssemblyLinearVelocity", Vector3.zero) + dv
 		local w = get(root, "AssemblyAngularVelocity", Vector3.zero)
 		v, w = applyMovers(asm, controls[asm], v, w, dt)
+		if link then
+			link.v, link.w = v, w
+			continue
+		end
 		local speed = w.Magnitude
 		if speed > 1e-5 then
 			local pivot = root.CFrame.Position
@@ -2147,6 +2334,9 @@ function Physics:step(workspace: any, dt: number)
 			set(p, "AssemblyLinearVelocity", v)
 			set(p, "AssemblyAngularVelocity", w)
 		end
+	end
+	if order then
+		for _, link in order do solveMechanism(link, driven, dt) end
 	end
 	index.stepping = nil
 	for _, p in fallen do
