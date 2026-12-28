@@ -501,6 +501,22 @@ end
 function Services.character(ctx,name,opts)
 	local starter=ctx.vm and ctx.vm.services and ctx.vm.services.StarterPlayer
 	local template=starter and starter:FindFirstChild("StarterCharacter")
+	local spawn=ctx.workspace:FindFirstChildWhichIsA("SpawnLocation",true)
+	local origin=if spawn then spawn.Position+V.new(0,spawn.Size.Y/2+3,0) else V.new(0,3,0)
+	if template and template:IsA("Model") and not (opts and opts.rigType) and template:FindFirstChildWhichIsA("BasePart",true) then
+		local clone=template:Clone()
+		if clone then
+			clone.Name=name or "Character"
+			local hrp=clone:FindFirstChild("HumanoidRootPart") or clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart",true)
+			if clone.PrimaryPart==nil and hrp then clone.PrimaryPart=hrp end
+			local hum=clone:FindFirstChildOfClass("Humanoid") or create(ctx,"Humanoid",clone)
+			if hrp then hum.RootPart=hrp end
+			if not hum:FindFirstChildOfClass("Animator") then create(ctx,"Animator",hum) end
+			local pivot=clone:GetPivot()
+			clone:PivotTo(CF.new(origin)*pivot.Rotation)
+			return clone
+		end
+	end
 	local templateHum=template and template:FindFirstChildOfClass("Humanoid")
 	local templateType=templateHum and templateHum.RigType
 	if template and template:FindFirstChild("UpperTorso") and template:FindFirstChild("LowerTorso") then
@@ -509,8 +525,6 @@ function Services.character(ctx,name,opts)
 	local rigType=(opts and opts.rigType) or templateType or (starter and starter.HumanoidRigType)
 	local r15=rigType=="R15" or rigType==E.HumanoidRigType.R15
 	local model=create(ctx,"Model",nil,name or "Character")
-	local spawn=ctx.workspace:FindFirstChildWhichIsA("SpawnLocation",true)
-	local origin=if spawn then spawn.Position+V.new(0,spawn.Size.Y/2+3,0) else V.new(0,3,0)
 	local offsets={}
 	local function part(label,size,offset)
 		local p=create(ctx,"Part",model,label)

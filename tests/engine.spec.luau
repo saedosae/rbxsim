@@ -4527,4 +4527,38 @@ return camMod ~= nil and camIn ~= nil and type(require(camIn).getRotation) == "f
 		t.eq(#hits, 1)
 		t.eq(hits[1], p)
 	end)
+
+	t.test("StarterPlayer.StarterCharacter model is cloned on spawn with Animator and placed at spawn", function()
+		sandbox({ players = 0 }, function(sim)
+			sim:evalServer([[
+				local sp = Instance.new("SpawnLocation")
+				sp.Anchored = true
+				sp.Size = Vector3.new(6, 2, 6)
+				sp.CFrame = CFrame.new(12, 0, -8)
+				sp.Parent = workspace
+				local starter = Instance.new("Model")
+				starter.Name = "StarterCharacter"
+				local hrp = Instance.new("Part")
+				hrp.Name, hrp.Anchored, hrp.Size = "HumanoidRootPart", true, Vector3.new(2, 2, 1)
+				hrp.CFrame = CFrame.new(0, 5, 0)
+				hrp.Parent = starter
+				local crest = Instance.new("Part")
+				crest.Name, crest.Anchored, crest.Size = "CustomCrest", true, Vector3.new(1, 1, 1)
+				crest.CFrame = CFrame.new(0, 7, 0)
+				crest.Parent = starter
+				starter.PrimaryPart = hrp
+				local hum = Instance.new("Humanoid")
+				hum.Parent = starter
+				starter.Parent = game:GetService("StarterPlayer")
+			]])
+			sim:addPlayer("Knight")
+			sim:step(1 / 60)
+			local hasCrest = sim:evalServer("return game.Players.Knight.Character:FindFirstChild('CustomCrest') ~= nil")
+			local hasAnim = sim:evalServer("return game.Players.Knight.Character.Humanoid:FindFirstChildOfClass('Animator') ~= nil")
+			local pos = sim:evalServer("local p = game.Players.Knight.Character.HumanoidRootPart.Position return { p.X, p.Y, p.Z }")
+			t.eq(hasCrest, true)
+			t.eq(hasAnim, true)
+			t.eq(pos, { 12, 4, -8 })
+		end)
+	end)
 end
